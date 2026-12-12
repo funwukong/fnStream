@@ -171,7 +171,16 @@ button,summary{cursor:pointer}
 .nav-item{min-height:42px;padding:7px 11px}
 .nav-item:hover,.theme-trigger:hover,.menu-trigger:hover{background:var(--inset);color:var(--text)}
 .nav-item.active{background:var(--accent-soft);color:var(--accent);font-weight:700}
-.nav-icon{display:inline-grid;place-items:center;font-size:17px;line-height:1;width:20px;flex:none}
+.nav-icon{display:inline-grid;place-items:center;width:28px;height:28px;flex:none;border-radius:8px;color:#fff;background:linear-gradient(135deg,#5e5ce6,#bf5af2);box-shadow:0 2px 6px rgba(94,92,230,.35)}
+.nav-item:nth-child(1) .nav-icon{background:linear-gradient(135deg,#0a84ff,#64d2ff)}
+.nav-item:nth-child(2) .nav-icon{background:linear-gradient(135deg,#bf5af2,#ff375f)}
+.nav-item:nth-child(3) .nav-icon{background:linear-gradient(135deg,#30d158,#64d2ff)}
+.nav-item:nth-child(4) .nav-icon{background:linear-gradient(135deg,#ff9f0a,#ff375f)}
+.nav-item:nth-child(5) .nav-icon{background:linear-gradient(135deg,#64d2ff,#0a84ff)}
+.nav-item:nth-child(6) .nav-icon{background:linear-gradient(135deg,#5e5ce6,#bf5af2)}
+.nav-item:nth-child(7) .nav-icon{background:linear-gradient(135deg,#ff375f,#ff9f0a)}
+.nav-item:nth-child(8) .nav-icon{background:linear-gradient(135deg,#8e8e93,#636366)}
+
 .sidebar-tools{display:grid;gap:12px;margin-top:auto}
 .theme-trigger,.menu-trigger{min-height:44px;padding:7px 10px;border-color:var(--line);color:var(--text)}
 .theme-trigger::before{content:"";width:16px;height:16px;flex:none;border-radius:50%;
