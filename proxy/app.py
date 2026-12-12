@@ -4778,9 +4778,11 @@ async def item_list(request: Request):
         rows = _catalog_filter([_catalog_card(b, ccat) for b in briefs], body)
         if offset == 0 and ccat in catalogmod.SUBCAT_CATS:
             for genre in catalog.subcat_genres(ccat):
+                _gp = catalog.cached_page_posters(
+                    f"{ccat}{catalogmod.SUBCAT_SEP}{genre}", 1)
                 grow = inj._base_item(
                     guid=_cat_folder_guid(ccat, genre), type="Directory",
-                    title=genre, poster="",
+                    title=genre, poster=inj._poster(_gp[0]) if _gp else "",
                     ancestor_guid=CATALOG_LIB_GUIDS[ccat],
                     ancestor_name=mdb_name, ancestor_category=mdb_cat,
                     can_play=0, play_item_guid="", play_error="",
