@@ -106,7 +106,7 @@ NOT_WRITABLE = {
     "source_domain_backups",
     # （红果剧场三键已移入 WHITELIST：管理页开关/地址/缓存上限）
     # TMDB元数据：默认关闭，API Key只从环境变量注入，不能通过配置接口写入。
-    "tmdb_enabled", "tmdb_language", "tmdb_timeout", "tmdb_api_base", "tmdb_image_base",
+    "tmdb_enabled", "tmdb_language", "tmdb_timeout", "tmdb_api_base", "tmdb_image_base", "tmdb_api_key",
     # 标题缓存性能调参：无管理端写入口，改动需改代码/默认值
     "titles_cache_max_entries", "titles_cache_max_mb",
     "titles_flush_debounce",
@@ -161,7 +161,7 @@ def test_defaults_fully_classified():
     # 106 → 107：P1-B2 新增 acl_v2_auto（v1→v2 自动翻转标记）。
     # 107 → 108：P1-A10 新增 updater_include_prerelease（自更新是否提示预发布版）。
     # 108 → 109：红果剧场内嵌引擎新增 hgdj_cache_max_mb（解密缓存上限）。
-    assert len(keys) == 109
+    assert len(keys) == 110
     assert WHITELIST & DEDICATED == set()
     assert WHITELIST & NOT_WRITABLE == set()
     assert DEDICATED & NOT_WRITABLE == set()

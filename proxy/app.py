@@ -5419,7 +5419,7 @@ async def item_detail(guid: str, request: Request):
         try:
             import os as _os
             import tmdb_client as _tmdb
-            key = _os.environ.get("TMDB_API_KEY", "")
+            key = _os.environ.get("TMDB_API_KEY", "") or config.read("tmdb_api_key", "")
             if key:
                 kind = "tv" if inj.is_tv(brief) else "movie"
                 year = brief.get("year") or ""

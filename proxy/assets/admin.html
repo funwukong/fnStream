@@ -1192,8 +1192,10 @@ html[data-hide-score] .qbadge{font-size:10px}
         <label class="switch-row"><input type="checkbox" id="advRelated" onchange="saveAdv('related_enabled',this.checked)"/>
           <span>关联作品<span class="sub">详情页下方挂同系列/同分类推荐</span></span></label>
         <label class="switch-row"><input type="checkbox" id="advTmdb" onchange="saveAdv('tmdb_enabled',this.checked)"/>
-          <span>TMDB 元数据补全<span class="sub">需另配 TMDB_API_KEY 环境变量；不参与搜索与首屏</span></span></label>
+          <span>TMDB 元数据补全<span class="sub">在下方填 API Key；不参与搜索与首屏</span></span></label>
         <div class="row">
+          <label class="field" style="max-width:280px"><span>TMDB API Key</span>
+            <input type="password" id="advTmdbKey" placeholder="填入 TMDB API Key" autocomplete="off"/></label>
           <label class="field" style="max-width:200px"><span>TMDB 语言</span>
             <input type="text" id="advTmdbLang" placeholder="zh-CN"/></label>
           <label class="field" style="max-width:160px"><span>TMDB 超时（秒）</span>
@@ -2199,7 +2201,8 @@ async function saveAdv(key,val){
   if(r.code===0){CFG[key]=val;toast("已保存");}else{toast(r.msg||"保存失败","fail");renderAdvanced();}
 }
 async function saveAdvTmdb(){
-  const body={tmdb_language:$("advTmdbLang").value.trim()||"zh-CN",
+  const body={tmdb_api_key:$("advTmdbKey").value.trim(),
+              tmdb_language:$("advTmdbLang").value.trim()||"zh-CN",
               tmdb_timeout:Math.max(1,Math.min(30,parseInt($("advTmdbTimeout").value,10)||5))};
   const r=await jpost("/v/api/ext/config",body);
   if(r.code===0){Object.assign(CFG,body);toast("已保存");markClean($("advTmdbLang"));}

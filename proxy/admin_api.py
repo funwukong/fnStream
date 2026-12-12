@@ -774,7 +774,7 @@ async def ext_status(request: Request):
             "catalog_poster_metrics": _catalog_poster_metrics(),
             "pansou_metrics": __import__("pansou")._pansou_metrics_snapshot(),
             "tmdb": {"enabled": bool(config.read("tmdb_enabled", False)),
-                     "api_key_configured": bool(os.environ.get("TMDB_API_KEY")),
+                     "api_key_configured": bool(os.environ.get("TMDB_API_KEY") or config.read("tmdb_api_key", "")),
                      "language": config.read("tmdb_language", "zh-CN"),
                      "timeout": config.read("tmdb_timeout", 5)},
             "sidecar": __import__("drpy").sidecar_stats(),
@@ -1353,7 +1353,7 @@ async def ext_set_config(request: Request):
         # 高级设置（原无 UI 的开关，管理页高级设置卡）
         "follow_enabled", "source_health_enabled", "domain_heal_enabled",
         "metadata_enabled", "related_enabled",
-        "tmdb_enabled", "tmdb_language", "tmdb_timeout",
+        "tmdb_enabled", "tmdb_language", "tmdb_timeout", "tmdb_api_key",
     }
     # >>> PRIVATE:CATVOD
     allowed.add("pan_lib_enabled")

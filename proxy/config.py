@@ -440,6 +440,7 @@ DEFAULTS = {
     "metadata_enabled": True,
     # TMDB 外部元数据补全，默认关闭；不参与搜索、分类和首页首屏。
     "tmdb_enabled": False,
+    "tmdb_api_key": "",
     "tmdb_language": "zh-CN",
     "tmdb_timeout": 5,
     "tmdb_api_base": "https://api.themoviedb.org/3",
@@ -449,7 +450,7 @@ DEFAULTS = {
 }
 
 # 已废弃、需从旧配置里清除的键
-_DEPRECATED = {"public_base", "strm_root", "library_visible_users", "t4_sources", "tmdb_api_key",
+_DEPRECATED = {"public_base", "strm_root", "library_visible_users", "t4_sources",
                # P2-11：已删键。旧磁盘文件里的残留键若不进 _DEPRECATED，会被
                # load() 原样带入内存、后续任一次 _persist 写回，永久保留。
                "catalog_subcat_enabled",  # v1.2.30 二级库目录整体下线时已删
