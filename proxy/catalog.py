@@ -1074,11 +1074,16 @@ class Catalog:
                                 "type_name": cl["type_name"],
                                 "pagecount": int(pc or 0)}
 
-                # 第一轮：每个 (源,类) 只探首选
-                first = await asyncio.gather(
-                    *[probe_one(sid, cat, all_by_cat[(sid, cat)][0])
-                      for sid, cat in order],
-                    return_exceptions=True)
+                # 第一轮：每个 (源,类) 只探首选（总时限 150s，超时用已探结果建库，
+                # 不让管理页长期停在“建库中”）
+                try:
+                    first = await asyncio.wait_for(asyncio.gather(
+                        *[probe_one(sid, cat, all_by_cat[(sid, cat)][0])
+                          for sid, cat in order],
+                        return_exceptions=True), timeout=150)
+                except asyncio.TimeoutError:
+                    _log.warning("catalog probe round1 timeout, partial routes")
+                    first = [None] * len(order)
                 missing: list[tuple[str, str]] = []
                 for (sid, cat), res in zip(order, first):
                     if isinstance(res, dict):
@@ -1100,8 +1105,12 @@ class Catalog:
                         probed[(cat, sid)] = ok[0]
                         # 记录备用叶子，供翻页超时/空页时同类并发竞速回退
                         self._fallbacks[(sid, cat)] = ok[1:7]
-                await asyncio.gather(*[rescue(s, c) for s, c in missing],
-                                     return_exceptions=True)
+                try:
+                    await asyncio.wait_for(asyncio.gather(
+                        *[rescue(s, c) for s, c in missing],
+                        return_exceptions=True), timeout=90)
+                except asyncio.TimeoutError:
+                    _log.warning("catalog probe rescue timeout, partial routes")
 
             def routes_for_scope(scope: str) -> dict[str, list[dict]]:
                 out: dict[str, list[dict]] = {}
