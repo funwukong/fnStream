@@ -141,18 +141,8 @@ def _background_task_history() -> list[dict]:
 
 
 def _dedupe_media_cards(cards):
-    seen = set()
-    out = []
-    for card in cards or ():
-        if not isinstance(card, dict):
-            continue
-        guid = card.get("guid")
-        if guid and guid in seen:
-            continue
-        if guid:
-            seen.add(guid)
-        out.append(card)
-    return out
+    import app_util
+    return app_util._dedupe_media_cards(cards)
 
 t4_media = T4Media()
 t4_browser = T4Browser(store, config)
@@ -1583,10 +1573,8 @@ _LOG_SAMPLE_MAX = 1000  # 兜底上限：key 数量实际有限，防异常路�
 
 
 def _bounded_put(d: dict, key, value, cap: int) -> None:
-    """有界写：dict 按插入序淘汰最旧条目至 cap（分摊 O(1)，见 hls_race 同名函数）。"""
-    d[key] = value
-    while len(d) > cap:
-        d.pop(next(iter(d)), None)
+    import app_util
+    return app_util._bounded_put(d, key, value, cap)
 
 
 def _sampled_log(key: str, every: int = 100) -> bool:
