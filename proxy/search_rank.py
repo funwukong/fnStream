@@ -76,12 +76,3 @@ def has_exact(titles, keyword):
         if norm(str(title or "")) == nk:
             return True
     return False
-
-
-def match_rank(title, keyword):
-    nt, nk = norm(title), norm(keyword)
-    if not nt or not nk:
-        return 2
-    if nt == nk:
-        return 0
-    return 1 if nk in nt else 2

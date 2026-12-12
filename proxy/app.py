@@ -141,8 +141,18 @@ def _background_task_history() -> list[dict]:
 
 
 def _dedupe_media_cards(cards):
-    import app_util
-    return app_util._dedupe_media_cards(cards)
+    seen = set()
+    out = []
+    for card in cards or ():
+        if not isinstance(card, dict):
+            continue
+        guid = card.get("guid")
+        if guid and guid in seen:
+            continue
+        if guid:
+            seen.add(guid)
+        out.append(card)
+    return out
 
 t4_media = T4Media()
 t4_browser = T4Browser(store, config)
@@ -1573,8 +1583,10 @@ _LOG_SAMPLE_MAX = 1000  # 兜底上限：key 数量实际有限，防异常路�
 
 
 def _bounded_put(d: dict, key, value, cap: int) -> None:
-    import app_util
-    return app_util._bounded_put(d, key, value, cap)
+    """有界写：dict 按插入序淘汰最旧条目至 cap（分摊 O(1)，见 hls_race 同名函数）。"""
+    d[key] = value
+    while len(d) > cap:
+        d.pop(next(iter(d)), None)
 
 
 def _sampled_log(key: str, every: int = 100) -> bool:
@@ -2374,8 +2386,19 @@ def _norm_title(t: str) -> str:
 
 
 def _match_rank(title: str, keyword: str) -> int:
-    import search_rank
-    return search_rank.match_rank(title, keyword)
+    """片名与搜索词的匹配档位：0=完全同名，1=包含，2=不相关。
+
+    只用于把“用户真正要找的那部”排到前面，不改收录与去重。
+    """
+    nt = _norm_title(title)
+    nk = _norm_title(keyword)
+    if not nt or not nk:
+        return 2
+    if nt == nk:
+        return 0
+    if nk in nt:
+        return 1
+    return 2
 
 
 def _rank_briefs(briefs: list[dict], keyword: str) -> list[dict]:
