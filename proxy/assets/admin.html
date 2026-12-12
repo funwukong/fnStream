@@ -100,6 +100,15 @@ const adminTheme = (() => {
     subscribe: listener => { onChange = listener; }
   };
 })();
+
+async function loadViewingStats(){
+  const el=document.getElementById('viewingStats'); el.textContent='加载中…';
+  try{
+    const r=await fetch('/v/api/ext/stats/viewing?days=30'); const j=await r.json(); const d=j.data||{};
+    const top=(d.top||[]).map(x=>x[0]+'×'+x[1]).join('、');
+    el.textContent='近'+d.days+'天：'+d.total+' 条，约 '+d.hours+' 小时。最常看：'+(top||'暂无');
+  }catch(e){ el.textContent='统计加载失败'; }
+}
 </script>
 <style>
 /* Dashboard shell */
@@ -650,6 +659,12 @@ html[data-hide-score] .qbadge{font-size:10px}
         </div>
         <div class="hint" id="hgdjStatus"></div>
         <div id="hgdjDiag" style="margin-top:8px"></div>
+      </div>
+      <div class="card">
+        <h3>观影统计</h3>
+        <p class="card-sub">近 30 天观看条数、时长、最常看。</p>
+        <div class="btn-row"><button class="small" onclick="loadViewingStats()">刷新统计</button></div>
+        <div class="hint" id="viewingStats"></div>
       </div>
     </section>
 

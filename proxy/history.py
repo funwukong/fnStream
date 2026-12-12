@@ -867,3 +867,32 @@ class History:
 
 
 history = History()
+
+
+def viewing_stats(days=30):
+    """观影统计：近 N 天观看条数/时长/最常看/按天分布（只读）。"""
+    import time as _t
+    from collections import Counter
+    now = _t.time(); since = now - days * 86400
+    hist = globals().get("history") or globals().get("HISTORY")
+    users = getattr(hist, "_users", {}) if hist else {}
+    total = 0; seconds = 0; titles = Counter(); per_day = Counter(); recent = []
+    for u, recs in users.items():
+        for k, r in (recs or {}).items():
+            if not isinstance(r, dict):
+                continue
+            up = float(r.get("updated_at", 0) or 0)
+            if up < since:
+                continue
+            total += 1
+            ts = float(r.get("ts", 0) or 0)
+            seconds += min(ts, 4 * 3600)
+            title = str((r.get("brief") or {}).get("title") or r.get("title") or "")
+            if title:
+                titles[title] += 1
+            per_day[_t.strftime("%m-%d", _t.localtime(up))] += 1
+            recent.append({"title": title, "at": int(up), "ts": int(ts)})
+    recent.sort(key=lambda x: -x["at"])
+    return {"days": days, "total": total, "hours": round(seconds / 3600, 1),
+            "top": titles.most_common(10), "per_day": sorted(per_day.items()),
+            "recent": recent[:20]}

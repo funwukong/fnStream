@@ -1179,6 +1179,12 @@ async def ext_hot_refresh(request: Request):
     return {"code": 0, "msg": "", "data": chart_cache.status()}
 
 
+@admin_router.get("/v/api/ext/stats/viewing")
+async def ext_viewing_stats(days: int = 30):
+    import history as historymod
+    return {"code": 0, "msg": "", "data": historymod.viewing_stats(max(1, min(days, 365)))}
+
+
 @admin_router.post("/v/api/ext/hgdj/diagnose")
 async def ext_hgdj_diagnose(request: Request):
     """红果环境全通检测：开关/Node/引擎/上游列表/剧集/取流逐项实测。"""
