@@ -409,3 +409,9 @@ python tools/public_strip.py <copy-dir>
   包内构建戳保留。
 - 正式版才升 VERSION + 打 tag + Release 附 FPK 与 .sha256（updater 强制校验）。
 - 管理页文案保持精简：说明一句话，诊断只给结论不给原始字典。
+
+## 21. 硬规定不可动
+
+修改代码不得动硬规定的事：house rules（宽捕获 cap、原子写、路由/配置同步）、
+用户定规（idj 不竞速、测试包不带版本号、ai_adult 原库、TURBO 冻结项）、
+已验证的播放/竞速/性能路径。优化只能在硬规定之内做，冲突时停下来问用户。
