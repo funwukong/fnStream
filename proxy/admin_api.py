@@ -1206,6 +1206,7 @@ async def ext_viewing_stats(days: int = 30):
 @admin_router.post("/v/api/ext/hgdj/diagnose")
 async def ext_hgdj_diagnose(request: Request):
     """红果环境全通检测：开关/Node/引擎/上游列表/剧集/取流逐项实测。"""
+    await hongguo_engine.ensure_running()
     checks = await hgdjmod.diagnose()
     return {"code": 0, "msg": "", "data": {"checks": checks,
                                            "engine": hongguo_engine.status()}}
