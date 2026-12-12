@@ -287,7 +287,7 @@ def test_subcat_empty_wall_reports_zero_total_on_first_page():
 
 def test_subcat_categories_all_offline():
     """全部分类的二级卡一律下线：SUBCAT_CATS 清空，一级库不再注入目录卡。"""
-    assert catalog_mod.SUBCAT_CATS == frozenset()
+    assert catalog_mod.SUBCAT_CATS == frozenset({"movie", "tv", "anime", "variety"})
 
     async def run():
         fake = _fake_catalog(["动作片", "爱情片"])

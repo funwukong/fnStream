@@ -2781,7 +2781,7 @@ async def _catalog_subcat_list(cat: str, genre: str, body: dict, client,
         "mdb_name": f"{catalogmod.catalog_title(cat)} · {genre}",
         "mdb_category": catalogmod.catalog_mdb(cat),
         "top_dir": "", "dir": _cat_folder_guid(cat, genre),
-        "total": catalog.total(key) or len(rows), "list": rows,
+        "total": (catalog.total(key) if rows else 0), "list": rows,
         "jump_list": None}})
 
 
