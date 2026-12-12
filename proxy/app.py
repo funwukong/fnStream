@@ -2386,19 +2386,8 @@ def _norm_title(t: str) -> str:
 
 
 def _match_rank(title: str, keyword: str) -> int:
-    """片名与搜索词的匹配档位：0=完全同名，1=包含，2=不相关。
-
-    只用于把“用户真正要找的那部”排到前面，不改收录与去重。
-    """
-    nt = _norm_title(title)
-    nk = _norm_title(keyword)
-    if not nt or not nk:
-        return 2
-    if nt == nk:
-        return 0
-    if nk in nt:
-        return 1
-    return 2
+    import search_rank
+    return search_rank.match_rank(title, keyword)
 
 
 def _rank_briefs(briefs: list[dict], keyword: str) -> list[dict]:
