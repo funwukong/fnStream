@@ -114,11 +114,11 @@ function videoArgs(enc, gop) {
   // 与真实媒体对不上，真机就表现为隔一会儿卡一下。gop = round(fps * SEG_SEC)。
   const g = String(Math.max(SEG_SEC, Math.round(Number(gop) || 30 * SEG_SEC)));
   if (enc === 'qsv') {
-    return ['-c:v', 'h264_qsv', '-global_quality', '24', '-preset', 'veryfast',
+    return ['-vf', 'scale_qsv=w=1280:h=-2', '-c:v', 'h264_qsv', '-global_quality', '24', '-preset', 'veryfast',
       '-forced_idr', '1', '-g', g];
   }
   if (enc === 'vaapi') {
-    return ['-vaapi_device', VAAPI_DEVICE, '-vf', 'format=nv12,hwupload',
+    return ['-vf', 'scale_vaapi=w=1280:h=-2',
       '-c:v', 'h264_vaapi', '-qp', '24', '-g', g];
   }
   // ARM 无硬编：ultrafast 保实时，画质让位于不卡/不打满。
@@ -306,7 +306,13 @@ async function startWorker(vid, quality, startIdx) {
   // 清掉上一轮的清单，避免「新位置的分片名恰好和旧清单一模一样」时误判已产出
   try { fs.rmSync(path.join(dir, '_worker.m3u8'), { force: true }); } catch (e) { /* ignore */ }
   const enc = encoderInfo().active;
+  const hwDec = enc === 'qsv'
+    ? ['-hwaccel', 'qsv', '-hwaccel_output_format', 'qsv']
+    : enc === 'vaapi'
+      ? ['-hwaccel', 'vaapi', '-hwaccel_device', VAAPI_DEVICE, '-hwaccel_output_format', 'vaapi']
+      : [];
   const args = ['-hide_banner', '-v', 'error', '-nostdin',
+    ...hwDec,
     '-ss', String((startIdx * SEG_SEC).toFixed(3)),
     '-i', streamUrl(vid),
     '-map', '0:v:0', '-map', '0:a:0?',
