@@ -1179,6 +1179,24 @@ async def ext_hot_refresh(request: Request):
     return {"code": 0, "msg": "", "data": chart_cache.status()}
 
 
+@admin_router.get("/v/api/ext/stats/library-checkup")
+async def ext_library_checkup():
+    """媒体库体检：各库可用/总量/子类、源启用与熔断、红果状态。"""
+    import hongguo_engine
+    libs = []
+    for cat, title, _mdb in catalogmod.CATALOG_CATEGORIES:
+        libs.append({"cat": cat, "title": title,
+                     "available": bool(catalog.available(cat)),
+                     "total": catalog.total(cat),
+                     "genres": len(catalog.subcat_genres(cat))})
+    srcs = cfgmod.all_sources()
+    return {"code": 0, "msg": "", "data": {
+        "libraries": libs,
+        "sources_total": len(srcs),
+        "sources_enabled": sum(1 for x in srcs if x.get("enabled")),
+        "hongguo": hongguo_engine.status()}}
+
+
 @admin_router.get("/v/api/ext/stats/viewing")
 async def ext_viewing_stats(days: int = 30):
     import history as historymod

@@ -233,7 +233,7 @@ def test_split_modules_import_standalone():
     import lib_inject
     assert admin_api.admin_router is not None
     assert len(hls_race.hls_router.routes) == 6
-    assert len(admin_api.admin_router.routes) == 136  # +4 验收 +1 源质量 +1 自动清理状态 +4 idj1 插件管理 +6 idj 订阅优化 +3 红果检测/补装/重建
+    assert len(admin_api.admin_router.routes) == 137  # +4 验收 +1 源质量 +1 自动清理状态 +4 idj1 插件管理 +6 idj 订阅优化 +3 红果检测/补装/重建
     assert panmatch._pan_match is appmod._pan_match
     assert lib_inject._all_virtual_lib_guids is appmod._all_virtual_lib_guids
     assert hls_race._ensure_playable is appmod._ensure_playable

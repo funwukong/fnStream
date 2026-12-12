@@ -109,6 +109,15 @@ async function loadViewingStats(){
     el.textContent='近'+d.days+'天：'+d.total+' 条，约 '+d.hours+' 小时。最常看：'+(top||'暂无');
   }catch(e){ el.textContent='统计加载失败'; }
 }
+
+async function loadLibraryCheckup(){
+  const el=document.getElementById('libraryCheckup'); el.textContent='体检中…';
+  try{
+    const r=await fetch('/v/api/ext/stats/library-checkup'); const j=await r.json(); const d=j.data||{};
+    const bad=(d.libraries||[]).filter(x=>!x.available).map(x=>x.title);
+    el.textContent='源 '+d.sources_enabled+'/'+d.sources_total+' 启用；不可用库：'+(bad.join('、')||'无');
+  }catch(e){ el.textContent='体检失败'; }
+}
 </script>
 <style>
 /* Dashboard shell */
@@ -663,8 +672,9 @@ html[data-hide-score] .qbadge{font-size:10px}
       <div class="card">
         <h3>观影统计</h3>
         <p class="card-sub">近 30 天观看条数、时长、最常看。</p>
-        <div class="btn-row"><button class="small" onclick="loadViewingStats()">刷新统计</button></div>
+        <div class="btn-row"><button class="small" onclick="loadViewingStats()">刷新统计</button><button class="small" onclick="loadLibraryCheckup()">媒体库体检</button></div>
         <div class="hint" id="viewingStats"></div>
+        <div class="hint" id="libraryCheckup"></div>
       </div>
     </section>
 
