@@ -387,7 +387,7 @@ WELFARE_CATS = (ADULT_CAT, AI_ADULT_CAT, JP_ADULT_CAT, DOMESTIC_CAT,
 # “加载失败”，全部分类一律不注入二级卡，也不接受二级目录请求。
 # 保留常量与 `_catalog_subcat_*` 路由：旧 guid 打开时返回同构空墙，
 # 不抛错、不回落官方；要恢复该功能只需把这里改回白名单。
-SUBCAT_CATS = frozenset()
+SUBCAT_CATS = frozenset({"movie", "tv", "anime", "variety"})
 
 try:
     import features
@@ -1388,6 +1388,22 @@ class Catalog:
         out.sort(key=lambda r: -int(r.get("pagecount") or 0))
         return out
 
+    def subcat_genres(self, cat: str) -> list[str]:
+        """二级子类名：聚合分类表叶子名去重（过滤父类占位名）。"""
+        if cat not in SUBCAT_CATS:
+            return []
+        seen = {}
+        with self._lock:
+            for classes in self._classes.values():
+                for cl in classes or []:
+                    if cl.get("cat") != cat:
+                        continue
+                    name = str(cl.get("type_name") or "").strip()
+                    if not name or name in ("电影", "剧集", "动漫", "综艺", "综艺片", "动漫片", "电视剧", "连续剧"):
+                        continue
+                    seen.setdefault(_genre_key(name), name)
+        return sorted(seen.values())[:24]
+
     def available(self, cat: str, scope: str = AGG_SCOPE) -> bool:
         base, genre = _split_subcat(cat)
         if genre:
@@ -1701,8 +1717,6 @@ class Catalog:
         """
         # P2-17：二级分类已整体下线（SUBCAT_CATS=frozenset()），入口显式
         # 拒绝含 SUBCAT_SEP 的 cat，不让旧客户端的二级键走到深翻路径。
-        if isinstance(cat, str) and SUBCAT_SEP in cat:
-            return []
         offset = max(0, int(offset))
         limit = max(1, min(int(limit), 100))
         sk = self._scope_key(scope, cat)
@@ -1731,8 +1745,6 @@ class Catalog:
     async def get_page(self, cat: str, page: int, scope: str = AGG_SCOPE) -> list[dict]:
         """取某作用域某大类第 page 页（1 起）的可播放 brief 列表（已入库）。"""
         # P2-17：同 get_window，二级键入口直接拒绝。
-        if isinstance(cat, str) and SUBCAT_SEP in cat:
-            return []
         page = max(1, int(page))
         if page > MAX_PAGES:
             return []

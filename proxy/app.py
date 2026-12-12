@@ -2765,7 +2765,24 @@ async def _catalog_subcat_list(cat: str, genre: str, body: dict, client,
     二级卡从全部分类移除；旧 guid 仍命中本路由，返回 total=0 的空墙，
     客户端显示“暂无内容”，不抛错、不回落官方后端。
     """
-    return JSONResponse(_catalog_subcat_empty(cat, genre))
+    page = max(1, int(body.get("page") or body.get("page_index") or 1))
+    page_size = max(1, min(int(body.get("page_size") or 22), 100))
+    offset = (page - 1) * page_size
+    key = f"{cat}{catalogmod.SUBCAT_SEP}{genre}"
+    try:
+        briefs = await asyncio.wait_for(
+            asyncio.shield(asyncio.ensure_future(catalog.get_window(key, offset, page_size))),
+            timeout=_CATALOG_WINDOW_WAIT)
+    except (asyncio.TimeoutError, asyncio.CancelledError):
+        briefs = []
+    rows = _catalog_filter([_catalog_card(b, cat) for b in briefs], body)
+    rows = clientmod.normalize_cards(rows, client)
+    return JSONResponse({"code": 0, "msg": "", "data": {
+        "mdb_name": f"{catalogmod.catalog_title(cat)} · {genre}",
+        "mdb_category": catalogmod.catalog_mdb(cat),
+        "top_dir": "", "dir": _cat_folder_guid(cat, genre),
+        "total": catalog.total(key) or len(rows), "list": rows,
+        "jump_list": None}})
 
 
 def _catalog_subcat_detail(cat: str, genre: str, client) -> JSONResponse | None:
@@ -4759,6 +4776,17 @@ async def item_list(request: Request):
         # 先按旧总数翻、再按找到的数报，前端才不会对着空库一直翻页。
         total = catalog.total(ccat)
         rows = _catalog_filter([_catalog_card(b, ccat) for b in briefs], body)
+        if offset == 0 and ccat in catalogmod.SUBCAT_CATS:
+            for genre in catalog.subcat_genres(ccat):
+                grow = inj._base_item(
+                    guid=_cat_folder_guid(ccat, genre), type="Directory",
+                    title=genre, poster="",
+                    ancestor_guid=CATALOG_LIB_GUIDS[ccat],
+                    ancestor_name=mdb_name, ancestor_category=mdb_cat,
+                    can_play=0, play_item_guid="", play_error="",
+                    status="1", path="", file_name="", video_guid="",
+                    runtime=0, season_number=0)
+                rows.insert(0, grow)
         rows = clientmod.normalize_cards(rows, client)
         _schedule_browse_probe(rows, request)
         return JSONResponse({"code": 0, "msg": "", "data": {
