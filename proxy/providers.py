@@ -1512,7 +1512,18 @@ async def search_all(keyword: str, sources=None,
                     total = visible_total
                 else:
                     total = sum(len(x) for x in results if isinstance(x, list))
-                if loop.time() >= early_gate and total >= early_min_results \
+                # 质量门：凑满条数还不够，已有同名命中才早返回，
+                # 否则等满预算，避免慢源里的同名片被取消。
+                _exact = True
+                if total >= early_min_results:
+                    try:
+                        import search_rank as _sr
+                        _flat = [t for r in results if isinstance(r, list) for t in r]
+                        _exact = _sr.has_exact(_flat, keyword)
+                    except (ImportError, AttributeError, TypeError):
+                        _log.debug("search quality gate failed", exc_info=True)
+                        _exact = True
+                if loop.time() >= early_gate and total >= early_min_results and _exact \
                         and (not idj_gate or idj_done or loop.time() >= idj_gate):
                     break
             for t in pending:

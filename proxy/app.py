@@ -2402,10 +2402,11 @@ def _match_rank(title: str, keyword: str) -> int:
 
 
 def _rank_briefs(briefs: list[dict], keyword: str) -> list[dict]:
-    """按匹配档位稳定排序：完全同名 → 包含 → 其他（其余保持原聚合顺序）。"""
+    """加权打分排序（search_rank）：同名/开头/包含/别名+年份+线路数。"""
     if not briefs or not keyword:
         return briefs
-    return sorted(briefs, key=lambda b: _match_rank(b.get("title", ""), keyword))
+    import search_rank
+    return search_rank.rank(briefs, keyword)
 
 
 def _has_title_match(briefs: list[dict], keyword: str, max_rank: int = 1) -> bool:
