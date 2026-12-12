@@ -387,7 +387,7 @@ WELFARE_CATS = (ADULT_CAT, AI_ADULT_CAT, JP_ADULT_CAT, DOMESTIC_CAT,
 # “加载失败”，全部分类一律不注入二级卡，也不接受二级目录请求。
 # 保留常量与 `_catalog_subcat_*` 路由：旧 guid 打开时返回同构空墙，
 # 不抛错、不回落官方；要恢复该功能只需把这里改回白名单。
-SUBCAT_CATS = frozenset({"movie", "tv", "anime", "variety"})
+SUBCAT_CATS = frozenset({"movie", "tv", "anime", "variety"}) | frozenset(WELFARE_CATS)
 
 try:
     import features
@@ -1412,7 +1412,9 @@ class Catalog:
                     name = str(cl.get("type_name") or "").strip()
                     if not name or name in ("电影", "剧集", "动漫", "综艺", "综艺片", "动漫片", "电视剧", "连续剧"):
                         continue
-                    if any(k in name for k in ("图片", "写真", "图集", "伦理", "成人", "福利", "其他", "其它")):
+                    if any(k in name for k in ("图片", "写真", "图集", "其他", "其它")):
+                        continue
+                    if cat not in WELFARE_CATS and any(k in name for k in ("伦理", "成人", "福利")):
                         continue
                     seen.setdefault(_genre_key(name), name)
         return sorted(seen.values())[:24]
