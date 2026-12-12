@@ -243,7 +243,7 @@ _AI_COMIC_KW = ("AI漫剧", "AI动漫", "AI漫画", "动态漫画", "漫剧")
 # 判定必须在 _AI_COMIC_KW 之前（否则「AI成人漫剧」会被「漫剧」抢进 AI 漫剧库），
 # 也必须在 _EXCLUDE_KW 之前（排除表里有裸词「AI」）。
 # 全小写 + n.lower() 匹配：源站分类名 AI/ai/Ai 混写、带空格都能命中。
-_AI_ADULT_KW = ("ai成人", "ai 成人", "ai短剧", "ai 短剧", "ai伦理", "ai 伦理",
+_AI_ADULT_KW = ("ai成人", "ai 成人", "ai伦理", "ai 伦理",
                 "ai情色", "ai色情", "ai福利", "ai擦边",
                 "ai成人短剧", "ai成人漫剧", "ai成人动漫", "ai成人动画",
                 "成人短剧", "成人漫剧", "成人微短剧")
@@ -387,7 +387,7 @@ WELFARE_CATS = (ADULT_CAT, AI_ADULT_CAT, JP_ADULT_CAT, DOMESTIC_CAT,
 # “加载失败”，全部分类一律不注入二级卡，也不接受二级目录请求。
 # 保留常量与 `_catalog_subcat_*` 路由：旧 guid 打开时返回同构空墙，
 # 不抛错、不回落官方；要恢复该功能只需把这里改回白名单。
-SUBCAT_CATS = frozenset({"movie", "tv", "anime", "variety"}) | frozenset(WELFARE_CATS)
+SUBCAT_CATS = frozenset({"movie", "tv", "anime", "variety"}) | (frozenset(WELFARE_CATS) - {AI_ADULT_CAT})
 
 try:
     import features
