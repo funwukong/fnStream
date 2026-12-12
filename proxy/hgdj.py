@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""红果剧场（HGDJ）虚拟媒体库：只分流红果数据，不与其它源聚合。
+"""红果短剧（HGDJ）虚拟媒体库：只分流红果数据，不与其它源聚合。
 
 数据引擎是内嵌的 hongguo-web 核心（Node 子进程，见 hongguo_engine.py
 与 assets/hongguo/NOTICE.md），监听 ``http://127.0.0.1:18099``，提供：
@@ -50,7 +50,7 @@ ONLINE_PREFIX = "/v/media/online"
 # 旧版外置 companion 的默认地址：配置里残留此值时按内嵌引擎处理。
 HGDJ_LEGACY_URL = "http://127.0.0.1:18098"
 HGDJ_LIB_GUID = "on" + hashlib.md5(b"fnv-hgdj-lib").hexdigest()[:30]
-HGDJ_LIB_NAME = "红果剧场"
+HGDJ_LIB_NAME = "红果短剧"
 HGDJ_TTL = 6 * 3600        # 库刷新间隔（秒）：全量建库要打几十个上游签名请求，太频繁会拖卡整机
 HGDJ_DETAIL_TTL = 3600     # 单部详情解析缓存时长（秒）
 # 引擎分类（hongguo-web genre）：真人短剧 / 漫剧 / AI短剧
@@ -966,7 +966,7 @@ async def diagnose() -> list[dict]:
         _detail = (f"全局隐藏={_hidden}，未配置账号默认可见={_default_vis}，"
                    f"已配置账号 {len(_acl)} 个，其中未授权红果 {len(_missing)} 个")
         if not _acl_ok:
-            _detail += ("；去管理页「子账号授权」给账号勾上红果剧场，"
+            _detail += ("；去管理页「子账号授权」给账号勾上红果短剧，"
                         "或把未配置账号默认改回可见")
         checks.append({"name": "库权限", "ok": _acl_ok, "detail": _detail})
     except Exception as e:  # noqa: BLE001 诊断不抛

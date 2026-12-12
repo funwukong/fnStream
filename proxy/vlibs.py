@@ -44,14 +44,14 @@ CHART_LIB_GUIDS = {
 CATALOG_LIB_GUIDS = dict(catalogmod.CATALOG_GUIDS)
 CHART_CAT_LABEL = {"movie": "电影榜", "tv": "剧集榜", "anime": "动漫榜", "variety": "综艺榜"}
 CATALOG_CAT_LABEL = {
-    "movie": "海量电影", "tv": "海量剧集", "anime": "海量动漫", "variety": "海量综艺",
+    "movie": "电影", "tv": "剧集", "anime": "动漫", "variety": "综艺",
     "documentary": "纪录片", "uhd": "4K影视", "shortdrama": "热门短剧",
     "overseas": "海外剧集", "ai_comic": "AI漫剧", "ted": "教育",
     "adult": "扩展资源",
     "jp_adult": "日韩成人", "domestic": "国产系列", "europe_adult": "欧美专区",
     "ai_adult": "AI成人短剧",
     "sports": "体育节目", "live": "直播", "kids": "少儿",
-    "opera": "戏曲", "music": "音乐MV",
+"music": "音乐MV",
 }
 
 _STANDALONE_PREFIX = "fnmedia-standalone:"

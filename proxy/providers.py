@@ -116,7 +116,7 @@ DEFAULT_SOURCES: list[dict] = [
     {"id": "s360", "name": "360资源", "api": "https://360zy.com/api.php/provide/vod/at/json", "enabled": False},
     # 红果短剧：内嵌引擎的 MacCMS 兼容层（官方路线），独立成库；
     # 引擎未启动时该源取数为空，不影响其它源。
-    {"id": "hongguo", "name": "红果剧场",
+    {"id": "hongguo", "name": "红果短剧",
      "api": "http://127.0.0.1:18821/s/hongguo_web/provide/vod/at/json",
      "enabled": True, "standalone": True, "builtin": True},
 ]

@@ -554,7 +554,7 @@ html[data-hide-score] .qbadge{font-size:10px}
         <label class="switch-row">
           <input type="checkbox" id="catEnabled"/>
           <span>在飞牛影视媒体库显示海量四库
-            <span class="sub">🎞海量电影 · 📺海量剧集 · 🌸海量动漫 · 🎤海量综艺（独立开关，不影响热门四库）</span></span>
+            <span class="sub">电影 · 剧集 · 动漫 · 综艺（独立开关，不影响热门四库）</span></span>
         </label>
         <div class="btn-row">
           <button class="primary small" onclick="saveCatCfg()">保存海量设置</button>
@@ -564,7 +564,7 @@ html[data-hide-score] .qbadge{font-size:10px}
 
       <div class="card">
         <div class="card-title">③ 其他注入库</div>
-        <p class="card-sub">独立源库 / 小雅 / 红果剧场。每张卡可单独置顶或隐藏（隐藏后所有账号都看不到）。</p>
+        <p class="card-sub">独立源库 / 小雅 / 红果短剧。每张卡可单独置顶或隐藏（隐藏后所有账号都看不到）。</p>
         <div class="lib-grid" id="otherLibs"></div>
       </div>
 
@@ -631,11 +631,11 @@ html[data-hide-score] .qbadge{font-size:10px}
       </div>
 
       <div class="card">
-        <div class="card-title">🍅 红果剧场</div>
+        <div class="card-title">🍅 红果短剧</div>
         <p class="card-sub">内嵌引擎，免 Docker；需 Node.js v24。</p>
         <label class="switch-row">
           <input type="checkbox" id="hgdjEnabled" onchange="saveHgdjCfg()"/>
-          <span>启用红果剧场
+          <span>启用红果短剧
             <span class="sub">首次建库约 1 分钟</span></span>
         </label>
         <label class="field" style="max-width:280px">
@@ -1872,7 +1872,7 @@ function renderOverview(){
 function libCards(chartCounts,cats){
   const hot=[["🎬","热门电影",chartCounts.movie||0],["📺","热门剧集",chartCounts.tv||0],
     ["🌸","动漫新番",chartCounts.anime||0],["🎤","热门综艺",chartCounts.variety||0]];
-  const catMap={movie:"海量电影",tv:"海量剧集",anime:"海量动漫",variety:"海量综艺"};
+  const catMap={movie:"电影",tv:"剧集",anime:"动漫",variety:"综艺"};
   const cat=[["🌐",catMap.movie,(cats.movie||{}).routes||0],["🌐",catMap.tv,(cats.tv||{}).routes||0],
     ["🌐",catMap.anime,(cats.anime||{}).routes||0],["🌐",catMap.variety,(cats.variety||{}).routes||0]];
   const item=(arr,label)=>arr.map(([ic,t,n])=>
@@ -2003,7 +2003,7 @@ function catKeyOf(title){
   if(/动漫|番/.test(title))return "anime"; if(/综艺/.test(title))return "variety"; return "";
 }
 function libCardHtml(L,ic){
-  const grp={standalone:"独立源库",xlib:"小雅",hgdj:"红果剧场"}[L.group]||"";
+  const grp={standalone:"独立源库",xlib:"小雅",hgdj:"红果短剧"}[L.group]||"";
   let sub;
   if(L.group==="t4")sub=L.count+" 个源";
   else if(L.group==="hot")sub=L.count+" 条";
@@ -2054,7 +2054,7 @@ function renderLibrary(){
     $("hotLibs").innerHTML=LIBS.filter(x=>x.group==="hot").map(L=>libCardHtml(L,hotIc[catKeyOf(L.title)]||"🔥")).join("");
     $("catLibs").innerHTML=LIBS.filter(x=>x.group==="catalog").map(L=>libCardHtml(L,"🌐")).join("");
     const other=LIBS.filter(x=>x.group!=="hot"&&x.group!=="catalog");
-    const og=$("otherLibs");if(og)og.innerHTML=other.length?other.map(L=>libCardHtml(L,{standalone:"📺",xlib:"💾",hgdj:"🍅"}[L.group]||"📚")).join(""):"<div class=\"muted sm\">暂无独立源库 / 小雅 / 红果剧场。</div>";
+    const og=$("otherLibs");if(og)og.innerHTML=other.length?other.map(L=>libCardHtml(L,{standalone:"📺",xlib:"💾",hgdj:"🍅"}[L.group]||"📚")).join(""):"<div class=\"muted sm\">暂无独立源库 / 小雅 / 红果短剧。</div>";
   }else{
     $("hotLibs").innerHTML=[["movie","🎬","热门电影",c.movie||0],["tv","📺","热门剧集",c.tv||0],["anime","🌸","动漫新番",c.anime||0],["variety","🎤","热门综艺",c.variety||0]]
         .map(([k,ic,t,n])=>`<div class="lib"><div class="ic">${ic}</div><div><div class="t">${t}</div><div class="c">${n} 条</div></div></div>`).join("");
@@ -2117,7 +2117,7 @@ function renderHgdjStatus(){
 async function saveHgdjCfg(){
   const body={hgdj_enabled:$("hgdjEnabled").checked};
   const r=await jpost("/v/api/ext/config",body);
-  if(r.code===0){Object.assign(CFG,body);toast(body.hgdj_enabled?"已启用红果剧场，正在建库…":"已关闭红果剧场");await loadStatus();renderLibrary();}
+  if(r.code===0){Object.assign(CFG,body);toast(body.hgdj_enabled?"已启用红果短剧，正在建库…":"已关闭红果短剧");await loadStatus();renderLibrary();}
   else{toast(r.msg||"保存失败","fail");$("hgdjEnabled").checked=!body.hgdj_enabled;}
 }
 async function saveHgdjCache(){

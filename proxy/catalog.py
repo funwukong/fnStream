@@ -118,21 +118,20 @@ CATALOG_GUIDS = {
 }
 
 CATALOG_DEFS = {
-    "movie": ("🎞海量电影", "Movie"),
-    "tv": ("📺海量剧集", "TV"),
-    "anime": ("🌸海量动漫", "Mix"),
-    "variety": ("🎤海量综艺", "Mix"),
-    "documentary": ("🎞纪录片", "Movie"),
-    "uhd": ("📽4K影视", "Movie"),
-    "shortdrama": ("📱热门短剧", "TV"),
-    "overseas": ("🌍海外剧集", "TV"),
-    "ai_comic": ("🤖AI漫剧", "Mix"),
-    "ted": ("🎓教育", "Mix"),
-    "sports": ("⚽体育节目", "TV"),
-    "live": ("📡直播", "TV"),
-    "kids": ("🧒少儿", "Mix"),
-    "opera": ("🎭戏曲", "Mix"),
-    "music": ("🎵音乐MV", "Mix"),
+    "movie": ("电影", "Movie"),
+    "tv": ("剧集", "TV"),
+    "anime": ("动漫", "Mix"),
+    "variety": ("综艺", "Mix"),
+    "documentary": ("纪录片", "Movie"),
+    "uhd": ("4K影视", "Movie"),
+    "shortdrama": ("热门短剧", "TV"),
+    "overseas": ("海外剧集", "TV"),
+    "ai_comic": ("AI漫剧", "Mix"),
+    "ted": ("教育", "Mix"),
+    "sports": ("体育节目", "TV"),
+    "live": ("直播", "TV"),
+    "kids": ("少儿", "Mix"),
+    "music": ("音乐MV", "Mix"),
 }
 CATALOG_CATEGORIES = [(cat, title, mdb)
                       for cat, (title, mdb) in CATALOG_DEFS.items()]
@@ -199,7 +198,7 @@ def _genre_key(name: str) -> str:
     if not n:
         return ""
     n = re.sub(r"[\s()（）\[\]【】{}·・:：,，.。!！?？'’\"\-—_/]+", "", n)
-    # 去掉表情/装饰符号（“🎞海量电影”这类库名归一后仍要能和“电影”区分）
+    # 去掉表情/装饰符号（“电影”这类库名归一后仍要能和“电影”区分）
     n = re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", n)
     for suf in ("高清", "超清", "蓝光", "hd", "bd", "ts", "tc"):
         if n.endswith(suf) and len(n) > len(suf) + 1:
@@ -240,7 +239,7 @@ def is_uhd_title(title: str, remarks: str) -> bool:
 _SHORT_KW = ("短剧", "微短剧", "剧场", "短剧大全", "其他短剧", "爽文短剧")
 # P2 新增：AI漫剧（先于 _EXCLUDE_KW 判定，见 classify），海外剧（先于普通剧集判定）。
 _AI_COMIC_KW = ("AI漫剧", "AI动漫", "AI漫画", "动态漫画", "漫剧")
-# AI/成人短剧合并库：AI 成人短剧、AI 成人漫剧、成人短剧等统一进 🤖AI成人短剧。
+# AI/成人短剧合并库：AI 成人短剧、AI 成人漫剧、成人短剧等统一进 AI成人短剧。
 # 判定必须在 _AI_COMIC_KW 之前（否则「AI成人漫剧」会被「漫剧」抢进 AI 漫剧库），
 # 也必须在 _EXCLUDE_KW 之前（排除表里有裸词「AI」）。
 # 全小写 + n.lower() 匹配：源站分类名 AI/ai/Ai 混写、带空格都能命中。
@@ -428,7 +427,7 @@ def catalog_title(cat: str) -> str:
         return "🔞伦理片"
     if cat == AI_ADULT_CAT:
         # 与官方 1.2.19+ 同名，避免同 guid 在客户端出现改名后的重复卡。
-        return "🤖AI成人短剧"
+        return "AI成人短剧"
     if cat == JP_ADULT_CAT:
         return "🔞日韩成人"
     if cat == DOMESTIC_CAT:
@@ -438,7 +437,7 @@ def catalog_title(cat: str) -> str:
     for c, title, _ in CATALOG_CATEGORIES:
         if c == cat:
             return title
-    return "🌐海量片库"
+    return "片库"
 
 
 def catalog_mdb(cat: str) -> str:
