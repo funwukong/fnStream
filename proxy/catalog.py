@@ -387,7 +387,7 @@ WELFARE_CATS = (ADULT_CAT, AI_ADULT_CAT, JP_ADULT_CAT, DOMESTIC_CAT,
 # “加载失败”，全部分类一律不注入二级卡，也不接受二级目录请求。
 # 保留常量与 `_catalog_subcat_*` 路由：旧 guid 打开时返回同构空墙，
 # 不抛错、不回落官方；要恢复该功能只需把这里改回白名单。
-SUBCAT_CATS = frozenset({"movie", "tv", "anime", "variety"}) | (frozenset(WELFARE_CATS) - {AI_ADULT_CAT})
+SUBCAT_CATS = frozenset({"movie", "tv", "anime", "variety"})
 
 try:
     import features
