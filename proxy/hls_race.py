@@ -1116,6 +1116,23 @@ async def _resolve_if_needed(picked: dict, request: Request) -> dict:
     _hg_url = str(picked.get("url") or "")
     if "hongguo_web" in _hg_url and "mode=" not in _hg_url:
         picked["url"] = _hg_url + ("&" if "?" in _hg_url else "?") + "mode=hls"
+        # 预热下一集：后台请求 ep+1 清单，触发解密+转码，切集少等。
+        try:
+            import asyncio as _aio, re as _re
+            _m = _re.search(r"/play/([^/]+)/(\d+)\.m3u8", _hg_url)
+            if _m:
+                _next = _hg_url[:_m.start(2)] + str(int(_m.group(2)) + 1) + _hg_url[_m.end(2):]
+                _next += ("&" if "?" in _next else "?") + "mode=hls"
+                async def _prewarm(u=_next):
+                    try:
+                        import httpx as _hx
+                        async with _hx.AsyncClient(timeout=20, trust_env=False) as _c:
+                            await _c.get(u)
+                    except (ImportError, AttributeError, TypeError, ValueError, OSError):
+                        _log.debug("hongguo next-ep prewarm failed", exc_info=True)
+                _aio.create_task(_prewarm())
+        except (ImportError, AttributeError, TypeError, ValueError):
+            _log.debug("hongguo prewarm schedule failed", exc_info=True)
     target_mode = playback_mode(picked)
     if target_mode == "idj":
         if not await _resolve_idj(picked):
