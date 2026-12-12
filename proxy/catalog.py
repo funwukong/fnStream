@@ -483,6 +483,8 @@ def classify(name: str) -> str | None:
         return "opera"
     if _norm_in(n, _MUSIC_KW):
         return "music"
+    if any(k in n for k in ("图片", "写真", "图集", "壁纸")):
+        return None
     if _norm_in(n, _EXCLUDE_KW):
         return None
     # 分类专属标记优先于宽泛类型词；短剧/画质等依明确类目名归类。
@@ -1409,6 +1411,8 @@ class Catalog:
                         continue
                     name = str(cl.get("type_name") or "").strip()
                     if not name or name in ("电影", "剧集", "动漫", "综艺", "综艺片", "动漫片", "电视剧", "连续剧"):
+                        continue
+                    if any(k in name for k in ("图片", "写真", "图集", "伦理", "成人", "福利", "其他", "其它")):
                         continue
                     seen.setdefault(_genre_key(name), name)
         return sorted(seen.values())[:24]
