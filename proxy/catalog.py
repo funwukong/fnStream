@@ -243,7 +243,7 @@ _AI_COMIC_KW = ("AI漫剧", "AI动漫", "AI漫画", "动态漫画", "漫剧")
 # 判定必须在 _AI_COMIC_KW 之前（否则「AI成人漫剧」会被「漫剧」抢进 AI 漫剧库），
 # 也必须在 _EXCLUDE_KW 之前（排除表里有裸词「AI」）。
 # 全小写 + n.lower() 匹配：源站分类名 AI/ai/Ai 混写、带空格都能命中。
-_AI_ADULT_KW = ("ai成人", "ai 成人", "ai伦理", "ai 伦理",
+_AI_ADULT_KW = ("ai成人", "ai 成人", "ai短剧", "ai 短剧", "ai伦理", "ai 伦理",
                 "ai情色", "ai色情", "ai福利", "ai擦边",
                 "ai成人短剧", "ai成人漫剧", "ai成人动漫", "ai成人动画",
                 "成人短剧", "成人漫剧", "成人微短剧")
@@ -387,7 +387,7 @@ WELFARE_CATS = (ADULT_CAT, AI_ADULT_CAT, JP_ADULT_CAT, DOMESTIC_CAT,
 # “加载失败”，全部分类一律不注入二级卡，也不接受二级目录请求。
 # 保留常量与 `_catalog_subcat_*` 路由：旧 guid 打开时返回同构空墙，
 # 不抛错、不回落官方；要恢复该功能只需把这里改回白名单。
-SUBCAT_CATS = frozenset({"movie", "tv", "anime", "variety"})
+SUBCAT_CATS = frozenset()
 
 try:
     import features
@@ -483,8 +483,6 @@ def classify(name: str) -> str | None:
         return "opera"
     if _norm_in(n, _MUSIC_KW):
         return "music"
-    if any(k in n for k in ("图片", "写真", "图集", "壁纸")):
-        return None
     if _norm_in(n, _EXCLUDE_KW):
         return None
     # 分类专属标记优先于宽泛类型词；短剧/画质等依明确类目名归类。
@@ -1399,26 +1397,6 @@ class Catalog:
         out.sort(key=lambda r: -int(r.get("pagecount") or 0))
         return out
 
-    def subcat_genres(self, cat: str) -> list[str]:
-        """二级子类名：聚合分类表叶子名去重（过滤父类占位名）。"""
-        if cat not in SUBCAT_CATS:
-            return []
-        seen = {}
-        with self._lock:
-            for classes in self._classes.values():
-                for cl in classes or []:
-                    if cl.get("cat") != cat:
-                        continue
-                    name = str(cl.get("type_name") or "").strip()
-                    if not name or name in ("电影", "剧集", "动漫", "综艺", "综艺片", "动漫片", "电视剧", "连续剧"):
-                        continue
-                    if any(k in name for k in ("图片", "写真", "图集", "其他", "其它")):
-                        continue
-                    if cat not in WELFARE_CATS and any(k in name for k in ("伦理", "成人", "福利")):
-                        continue
-                    seen.setdefault(_genre_key(name), name)
-        return sorted(seen.values())[:24]
-
     def available(self, cat: str, scope: str = AGG_SCOPE) -> bool:
         base, genre = _split_subcat(cat)
         if genre:
@@ -1732,6 +1710,8 @@ class Catalog:
         """
         # P2-17：二级分类已整体下线（SUBCAT_CATS=frozenset()），入口显式
         # 拒绝含 SUBCAT_SEP 的 cat，不让旧客户端的二级键走到深翻路径。
+        if isinstance(cat, str) and SUBCAT_SEP in cat:
+            return []
         offset = max(0, int(offset))
         limit = max(1, min(int(limit), 100))
         sk = self._scope_key(scope, cat)
@@ -1760,6 +1740,8 @@ class Catalog:
     async def get_page(self, cat: str, page: int, scope: str = AGG_SCOPE) -> list[dict]:
         """取某作用域某大类第 page 页（1 起）的可播放 brief 列表（已入库）。"""
         # P2-17：同 get_window，二级键入口直接拒绝。
+        if isinstance(cat, str) and SUBCAT_SEP in cat:
+            return []
         page = max(1, int(page))
         if page > MAX_PAGES:
             return []
