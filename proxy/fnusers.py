@@ -62,7 +62,12 @@ def token_from_request(request) -> str:
         tok = request.headers.get("authorization") or \
             request.headers.get("trim-mc-token")
         if tok:
-            return tok.strip()
+            tok = tok.strip()
+            # 8005(App)走 Authorization: Bearer <token>，5666(Web)裸 token；
+            # 不剥 Bearer 前缀查库必 miss → known=False → fail-closed 全隐藏(Issue #8)
+            if tok.lower().startswith("bearer "):
+                tok = tok[7:].strip()
+            return tok
         ck = request.headers.get("cookie") or ""
         for part in ck.split(";"):
             if "=" in part:
