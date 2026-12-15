@@ -29,6 +29,7 @@ def parse_query(keyword):
     if m:
         year = m.group(0)
         kw = kw.replace(year, " ")
+    kw = kw.rstrip()
     typ = ""
     for w in _TYPES:
         if kw.endswith(w) and len(kw) > len(w):
@@ -42,31 +43,54 @@ def parse_query(keyword):
 
 
 def score(brief, keyword, year=""):
+    query = parse_query(keyword)
+    year = year or query["year"]
+    keyword = query["text"]
     nt = norm(str(brief.get("title") or ""))
     nk = norm(keyword)
     if not nt or not nk:
         return 0
     if nt == nk:
-        s = 100
+        s = 1000
     elif nt.startswith(nk):
-        s = 80
+        s = 800
     elif nk in nt:
-        s = 60
+        s = 700
     elif nk in norm(str(brief.get("alias") or "")):
-        s = 50
+        s = 600
     else:
-        hit = sum(1 for ch in set(nk) if ch in nt)
-        s = int(30 * hit / max(1, len(set(nk)))) if hit else 0
+        grams = {nk[index:index + 2] for index in range(len(nk) - 1)}
+        hits = sum(gram in nt for gram in grams)
+        coverage = hits / max(1, len(grams))
+        if len(grams) < 2 or coverage < 0.7:
+            return 0
+        s = 300 + int(coverage * 100)
     if year and str(brief.get("year") or "") == year:
-        s += 15
+        s += 30
+    elif year and brief.get("year"):
+        s -= 40
+    query_type = query.get("type")
+    result_type = str(brief.get("type_name") or "")
+    type_matches = {"电影": "电影", "电视剧": "电视剧", "动漫": "动漫",
+                    "综艺": "综艺", "纪录片": "纪录片", "短剧": "短剧"}
+    if query_type:
+        if type_matches[query_type] in result_type:
+            s += 20
+        else:
+            s -= 60
     lines = brief.get("lines") or {}
-    s += min(10, len(lines) if isinstance(lines, dict) else 0)
+    s += min(4, len(lines) if isinstance(lines, dict) else 0)
     return s
 
 
 def rank(briefs, keyword):
+    if not str(keyword or "").strip():
+        return list(briefs)
     q = parse_query(keyword)
-    return sorted(briefs, key=lambda b: -score(b, q["text"], q["year"]))
+    ranked = [(score(brief, keyword), index, brief)
+              for index, brief in enumerate(briefs)]
+    return [brief for relevance, _, brief in sorted(
+        ranked, key=lambda item: (-item[0], item[1])) if relevance > 0]
 
 
 def has_exact(titles, keyword):

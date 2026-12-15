@@ -34,6 +34,7 @@ import httpx
 import pytest
 
 import app as appmod
+from admin_requests import post_admin
 import config as config_mod
 import hls_race as racemod
 import linepredict
@@ -324,12 +325,12 @@ class MidSwitchConfigEndpointTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_config_endpoint_accepts_mid_playback_switch(self):
         assert self.config.get()["mid_playback_switch"] is True
-        resp = await self.client.post("/v/api/ext/config",
+        resp = await post_admin(self.client, "/v/api/ext/config",
                                       json={"mid_playback_switch": False})
         assert resp.status_code == 200
         assert resp.json().get("code") == 0
         assert self.config.get()["mid_playback_switch"] is False
-        resp = await self.client.post("/v/api/ext/config",
+        resp = await post_admin(self.client, "/v/api/ext/config",
                                       json={"mid_playback_switch": True})
         assert resp.json().get("code") == 0
         assert self.config.get()["mid_playback_switch"] is True

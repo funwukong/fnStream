@@ -898,22 +898,23 @@ def clear_standalone() -> dict:
 
 def health_probe(keys: list[str] | None = None, *,
                  per_timeout: float = 5.0,
-                 budget: float = 90.0) -> dict:
+                 budget: float = 90.0, progress=None, stop=None) -> dict:
     """逐个插件跑一次 search("a") 探活（sidecar 串行，只能逐个）。
 
     总预算内探不完的记 skipped，不让管理请求挂数分钟。
     结果经 _call 记入 health.json，管理页列表直接显示。
     """
     reg = _read_registry()
-    cfg_rows = _config_idj_rows()
     want = [str(k) for k in keys] if keys else list(reg.keys())
     deadline = time.monotonic() + budget
     results, skipped = [], []
-    for key in want:
+    for index, key in enumerate(want):
+        if progress:
+            progress(index, len(want))
+        if time.monotonic() >= deadline or (stop and stop.is_set()):
+            skipped.extend(want[index:])
+            break
         if key not in reg:
-            skipped.append(key)
-            continue
-        if time.monotonic() >= deadline:
             skipped.append(key)
             continue
         source = {"id": "idj-" + key, "kind": "idj", "_script_key": key,

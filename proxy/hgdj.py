@@ -71,6 +71,10 @@ _cache_lock = threading.Lock()
 _resolve_lock = threading.Lock()
 _last_fetch_stats: dict = {}
 _last_play: dict = {}
+_refresh_status = {"stage": "idle", "done": 0, "total": 0,
+                   "started_at": 0.0, "finished_at": 0.0, "error": ""}
+_next_check = 0.0
+_refresh_task = None
 
 
 # --------------------------------------------------------------------------- #
@@ -269,6 +273,7 @@ def _merge(rec: dict, old: dict | None) -> dict:
 # --------------------------------------------------------------------------- #
 _last_save_ts = 0.0
 _save_lock = threading.Lock()
+_write_lock = threading.Lock()
 
 
 def _save(force: bool = False) -> None:
@@ -284,10 +289,13 @@ def _save(force: bool = False) -> None:
 
     def _write() -> None:
         try:
-            STATE.parent.mkdir(parents=True, exist_ok=True)
-            tmp = STATE.with_suffix(".tmp")
-            tmp.write_text(snapshot, encoding="utf-8")
-            tmp.replace(STATE)
+            with _write_lock:
+                if now != _last_save_ts:
+                    return
+                STATE.parent.mkdir(parents=True, exist_ok=True)
+                tmp = STATE.with_suffix(".tmp")
+                tmp.write_text(snapshot, encoding="utf-8")
+                tmp.replace(STATE)
         except OSError:
             _log.warning("hgdj cache save failed", exc_info=True)
 
@@ -454,14 +462,17 @@ async def fetch_library(force: bool = False) -> bool:
     if not on:
         return False
     _ensure_disk_loaded()
-    if not force and not _stale() and _cache.get("all_loaded"):
-        return True
     if not await _ensure_engine(embedded):
         _log.warning("hgdj fetch_library: engine unavailable")
         return False
+    if not force and total() and not _stale() and _cache.get("all_loaded"):
+        _refresh_status.update(stage="cached")
+        return True
+    max_pages = _BROWSE_MAX_PAGES if (force or not _cache.get("all_loaded") or total() < 300) else 2
     headers = await _auth_headers(embedded)
     recs: dict[str, dict] = {}
     order: list[str] = []
+    incomplete = False
 
     def _ingest(items: list) -> list[str]:
         sids: list[str] = []
@@ -471,36 +482,58 @@ async def fetch_library(force: bool = False) -> bool:
             rec = _raw_rec(raw)
             if not rec.get("hgdj_sid") or not rec.get("title"):
                 continue
-            with _cache_lock:
-                recs[rec["guid"]] = _merge(rec, recs.get(rec["guid"]))
-                if rec["guid"] not in order:
-                    order.append(rec["guid"])
+            guid = rec["guid"]
+            if guid not in recs:
+                order.append(guid)
+            recs[guid] = _merge(rec, recs.get(guid))
             sids.append(str(rec["hgdj_sid"]))
         return sids
+
+    def _publish() -> None:
+        if not recs:
+            return
+        with _cache_lock:
+            for guid, rec in recs.items():
+                _cache["items"][guid] = _merge(rec, _cache["items"].get(guid))
+            existing_order = list(_cache.get("order", []))
+            _cache["order"] = order + [guid for guid in existing_order
+                                       if guid not in recs]
+            _cache["all_loaded"] = False
 
     stats: dict[str, int] = {}
     async with _http() as client:
         # 最新上架打头（相当于推荐位）：三分类都拉
-        for genre in HGDJ_GENRES:
+        _refresh_status.update(stage="latest", done=0, total=len(HGDJ_GENRES))
+        for index, genre in enumerate(HGDJ_GENRES, 1):
             j = await _get_json(
                 client,
                 f"{base}/latest?genre={genre}&only_today=false"
                 f"&limit={_BROWSE_PAGE_LIMIT}",
                 headers)
+            if not j or not isinstance(j.get("items"), list):
+                incomplete = True
             stats[f"latest:{genre}"] = len(_ingest((j or {}).get("items") or []))
+            _refresh_status["done"] = index
+            _publish()
 
-        max_pages = _BROWSE_MAX_PAGES if (force or total() < 300) else 2
+        if recs:
+            _save(force=True)
 
-        async def _browse(genre: str) -> None:
+        async def _browse(genre: str, genre_index: int) -> None:
+            nonlocal incomplete
             seen: list[str] = []
             offset = 0
-            for _page in range(max_pages):
+            for page in range(max_pages):
+                _refresh_status.update(stage="backfill",
+                                       done=genre_index * max_pages + page,
+                                       total=len(HGDJ_GENRES) * max_pages)
                 url = (f"{base}/browse?genre={genre}"
                        f"&limit={_BROWSE_PAGE_LIMIT}")
                 if offset > 0 or seen:
                     url += f"&offset={offset}&seen={','.join(seen[-300:])}"
                 jp = await _get_json(client, url, headers)
-                if not jp:
+                if not jp or not isinstance(jp.get("items"), list):
+                    incomplete = True
                     break
                 its = jp.get("items") or []
                 if not its:
@@ -509,41 +542,54 @@ async def fetch_library(force: bool = False) -> bool:
                 stats[f"browse:{genre}"] = len(seen)
                 if not jp.get("has_more"):
                     break
+                if page + 1 >= max_pages:
+                    incomplete = True
+                    break
                 try:
                     offset = int(jp.get("next_offset") or 0)
                 except (TypeError, ValueError):
+                    incomplete = True
                     break
                 if offset <= 0:
+                    incomplete = True
                     break
+            _publish()
+            _refresh_status["done"] = (genre_index + 1) * max_pages
 
         # 串行翻页 + 间隔：三分类并发打签名接口易触发上游风控
         # （列表能刷、取流空响应），慢一点但稳。已有库时增量刷新
         # （每分类只翻 2 页补新），全量只在空库/强制重建时跑，
         # 免得每 6 小时一轮几十个签名请求拖卡整机。
-        for genre in HGDJ_GENRES:
-            await _browse(genre)
-            await asyncio.sleep(0.5)
+        for genre_index, genre in enumerate(HGDJ_GENRES):
+            await _browse(genre, genre_index)
+            if recs:
+                _save()
+            if genre_index + 1 < len(HGDJ_GENRES):
+                await asyncio.sleep(0.5)
 
     if not recs:
         _log.warning("hgdj fetch_library: engine returned no items, keep old cache")
         return False
     with _cache_lock:
-        # 合并到既有缓存（保留已解析详情）
-        for g, rec in recs.items():
-            _cache["items"][g] = _merge(rec, _cache["items"].get(g))
-        # 重新排序：既有 order 优先，新追加在末尾（不破坏既有顺序）
-        new_order = list(_cache.get("order", []))
-        for g in order:
-            if g not in new_order:
-                new_order.append(g)
-        _cache["order"] = new_order
         _cache["ts"] = time.time()
-        _cache["all_loaded"] = True
+        _cache["all_loaded"] = not incomplete
     _save(force=True)
     global _last_fetch_stats
     _last_fetch_stats = {"ts": time.time(), "total": len(order), **stats}
+    _refresh_status.update(stage="partial" if incomplete else "completed")
     _log.info("hgdj library loaded: %s series %s", len(order), stats)
     return True
+
+
+def refresh_status() -> dict:
+    end = _refresh_status["finished_at"] or time.monotonic()
+    elapsed = (max(0, end - _refresh_status["started_at"])
+               if _refresh_status["started_at"] else 0)
+    return {"refreshing": _refreshing, "stage": _refresh_status["stage"],
+            "done": _refresh_status["done"], "total": _refresh_status["total"],
+            "elapsed_seconds": round(elapsed), "library_total": total(),
+            "all_loaded": bool(_cache.get("all_loaded")),
+            "error": _refresh_status["error"]}
 
 
 def kick_refresh(force: bool = False) -> None:
@@ -552,34 +598,52 @@ def kick_refresh(force: bool = False) -> None:
     开关关：停内嵌引擎。开关开且库为空/过期（或 force）：后台拉库。
     无运行中事件循环时静默跳过（下次请求再触发）。
     """
-    global _refreshing
+    global _refreshing, _next_check, _refresh_task
     on, _base, embedded = _cfg()
     if not on:
+        if _refresh_task and not _refresh_task.done():
+            _refresh_task.cancel()
+        _next_check = 0.0
         if embedded:
             hongguo_engine.stop()
         return
     _ensure_disk_loaded()
     if _refreshing:
         return
-    if not force and total() > 0 and not _stale() and _cache.get("all_loaded"):
+    if not force and time.monotonic() < _next_check:
+        return
+    if not embedded and not force and total() and not _stale() and _cache.get("all_loaded"):
         return
     try:
-        loop = asyncio.get_running_loop()
+        asyncio.get_running_loop()
     except RuntimeError:
         _log.debug("hgdj kick_refresh: no running loop", exc_info=True)
         return
     _refreshing = True
+    _refresh_status.update(stage="starting", done=0, total=0,
+                           started_at=time.monotonic(), finished_at=0.0, error="")
 
     async def _run() -> None:
-        global _refreshing
         try:
-            await fetch_library(force=force)
-        except (httpx.HTTPError, OSError, ValueError):
+            loaded = await fetch_library(force=force)
+            if not loaded:
+                _refresh_status.update(stage="failed", error="未获取到可用片单")
+        except Exception as exc:
+            _refresh_status.update(stage="failed", error=type(exc).__name__)
             _log.warning("hgdj background refresh failed", exc_info=True)
-        finally:
-            _refreshing = False
 
-    loop.create_task(_run())
+    def _finished(task):
+        global _refreshing, _next_check
+        _refreshing = False
+        _refresh_status["finished_at"] = time.monotonic()
+        if task.cancelled():
+            _refresh_status["stage"] = "idle"
+        else:
+            _next_check = time.monotonic() + (300 if _refresh_status["stage"] == "partial" else 60)
+
+    from app import _managed_task
+    _refresh_task = _managed_task(_run(), name="hongguo-refresh")
+    _refresh_task.add_done_callback(_finished)
 
 
 # --------------------------------------------------------------------------- #

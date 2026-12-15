@@ -116,6 +116,82 @@ def _tok(url=IMG_URL):
     return inject._poster(url).split("/online/", 1)[1]
 
 
+def test_poster_single_fetch_survives_cancel_and_separates_headers(monkeypatch):
+    async def run():
+        started, release = asyncio.Event(), asyncio.Event()
+        calls = []
+
+        async def fetch(request, url, extra):
+            calls.append(extra)
+            started.set()
+            await release.wait()
+            return _Resp(content=JPEG + extra["Referer"].encode())
+
+        monkeypatch.setattr(appmod, "_poster_upstream_get", fetch)
+        first = _tok(IMG_URL + "@Referer=https://one.test/")
+        second = _tok(IMG_URL + "@Referer=https://two.test/")
+        requests = [asyncio.create_task(appmod._serve_online_poster(first, None))
+                    for index in range(12)]
+        await asyncio.wait_for(started.wait(), 3)
+        requests[0].cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await requests[0]
+        release.set()
+        results = await asyncio.gather(*requests[1:])
+        assert len(calls) == 1
+        assert all(result.body.endswith(b"one.test/") for result in results)
+        assert (await appmod._serve_online_poster(second, None)).body.endswith(b"two.test/")
+        assert (await appmod._serve_online_poster(first, None)).body.endswith(b"one.test/")
+        assert len(calls) == 2
+
+    asyncio.run(run())
+
+
+def test_poster_mirror_and_global_limits(monkeypatch):
+    active, peaks = {}, {}
+
+    async def fetch(request, url, host, extra):
+        active[host] = active.get(host, 0) + 1
+        peaks[host] = max(peaks.get(host, 0), active[host])
+        peaks["all"] = max(peaks.get("all", 0), sum(active.values()))
+        await asyncio.sleep(0)
+        active[host] -= 1
+        return _Resp()
+
+    async def run():
+        hosts = ["img1.wsyzy.org", "fiizvfck.top"] + [f"img{num}.test" for num in range(5)]
+        await asyncio.gather(*(appmod._poster_upstream_get(None, f"https://{host}/{num}.jpg")
+                               for host in hosts for num in range(8)))
+
+    monkeypatch.setattr(appmod, "_poster_get_retry", fetch)
+    asyncio.run(run())
+    assert peaks.pop("all") == 16
+    assert len(peaks) == 6 and max(peaks.values()) == 4
+
+
+def test_poster_cooldown_is_short_and_host_local(monkeypatch):
+    import poster_proxy
+    clock = mock.Mock(return_value=10)
+    monkeypatch.setattr(poster_proxy, "time", types.SimpleNamespace(monotonic=clock))
+
+    async def run():
+        queue = poster_proxy.poster_queue()
+        failed = mock.AsyncMock(return_value=None)
+        healthy = mock.AsyncMock(return_value=_Resp())
+        for index in range(5):
+            await queue.upstream("slow", failed)
+        assert failed.await_count == 3
+        assert await queue.upstream("other", healthy)
+        clock.return_value = 31
+        assert await queue.upstream("slow", healthy)
+        for index in range(3):
+            await queue.upstream("slow", failed)
+        poster_proxy.reset_ok_cache()
+        assert await queue.upstream("slow", healthy)
+
+    asyncio.run(run())
+
+
 def test_poster_fallback_is_jpeg_not_svg():
     r = appmod._poster_fallback()
     assert r.media_type == "image/jpeg"

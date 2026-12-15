@@ -1201,6 +1201,8 @@ async def lifespan(app: FastAPI):
         timeout=httpx.Timeout(30), trust_env=False, follow_redirects=True)
     app.state.stop_hot = asyncio.Event()
     catalog.set_task_registrar(lambda coro, *, name: _managed_task(coro, name=name))
+    if hgdjmod.enabled():
+        hgdjmod.kick_refresh()
     app.state.hot_task = _managed_task(_hot_worker(app), name="hot-worker")
     # 重启后后台预热热门四库首屏（纯 CMS 冠军线），消除冷启动首批片慢/无线路
     app.state.startup_warm = _managed_task(startup_prewarm_hot(), name="startup-prewarm")
@@ -1554,7 +1556,11 @@ async def _hot_worker(app: FastAPI):
         # 显示“加载失败/空海报墙”。后台先抓一次，页面缓存命中后秒开。
         # 内存工人 3：gather + 信号量并发 + 每轮总预算（见 _prewarm_catalog）。
         if catalog_on:
-            await _prewarm_catalog()
+            app.state.catalog_prewarm = True
+            try:
+                await _prewarm_catalog()
+            finally:
+                app.state.catalog_prewarm = False
         try:
             await asyncio.wait_for(app.state.stop_hot.wait(), timeout=300)
         except asyncio.TimeoutError:
@@ -6049,7 +6055,7 @@ from poster_proxy import (  # noqa: E402
     _POSTER_OK_TTL, _POSTER_SUFFIX_RE, _decode_poster_tok, _poster_disk_enabled,
     _poster_disk_gc, _poster_disk_path, _poster_disk_read, _poster_disk_write,
     _poster_fallback, _poster_fetch_headers, _poster_ok_drop, _poster_ok_get,
-    _poster_ok_put, _sniff_image, _split_poster_suffix, reset_ok_cache,
+    _poster_ok_put, _sniff_image, _split_poster_suffix, poster_queue, reset_ok_cache,
 )
 
 async def _poster_upstream_get(request: Request, url: str,
@@ -6090,6 +6096,12 @@ async def _poster_upstream_get(request: Request, url: str,
             host = urllib.parse.urlsplit(url).netloc.lower()
     except Exception:  # noqa: BLE001
         _log.debug("poster mirror failed", exc_info=True)
+    return await poster_queue().upstream(
+        urllib.parse.urlsplit(url).hostname or "",
+        lambda: _poster_get_retry(request, url, host, extra_headers))
+
+
+async def _poster_get_retry(request, url, host, extra_headers):
     headers = {**_poster_fetch_headers(url), **(extra_headers or {})}
     try:
         r = await ext_get_retry(request, url, headers=headers, tries=1)
@@ -6132,12 +6144,30 @@ async def _poster_upstream_get(request: Request, url: str,
     return r
 
 
+async def _load_poster_image(request, url, extra, key):
+    disk = await asyncio.to_thread(_poster_disk_read, key)
+    if disk is not None:
+        _poster_ok_put(key, *disk)
+        return disk
+    response = await _poster_upstream_get(request, url, extra)
+    if response is None:
+        return None
+    host = urllib.parse.urlsplit(url).hostname
+    if response.status_code != 200 or not response.content:
+        _log.warning("海报抓取失败 host=%s status=%s", host, response.status_code)
+        return None
+    ctype = (response.headers.get("content-type") or "").lower()
+    if not ctype.startswith("image/"):
+        ctype = _sniff_image(response.content[:12])
+        if not ctype:
+            _log.warning("海报抓取失败 host=%s：非图片内容", host)
+            return None
+    _poster_ok_put(key, response.content, ctype)
+    _poster_disk_write(key, response.content)
+    return response.content, ctype
+
+
 async def _serve_online_poster(tok_path: str, request: Request) -> Response:
-    # 兼容 /online/<token>.jpg 与官方图片前缀 /v/api/v1/sys/img/online/<token>.jpg
-    # 机制对齐上游 v0.2.42：纯透传，服务端不做磁盘缓存——磁盘缓存（7 天）与
-    # 后台预热已随本提交一并移除（上游已在 v0.2.42 移除，两者都曾让海报墙变慢，
-    # 且缓存可能长期 serving 陈旧/错误内容）。浏览器/App 按 max-age 自行缓存。
-    # 成功图另有有界内存 LRU（_poster_ok_put），只放内存、不落盘；失败永不入缓存。
     tok_path = tok_path.lstrip("/")
     marker = "online/"
     if marker in tok_path:
@@ -6152,40 +6182,19 @@ async def _serve_online_poster(tok_path: str, request: Request) -> Response:
         return _poster_fallback()
     if not u.startswith("http"):
         return _poster_fallback()
-    # 部分源规则海报可带 @Referer=/@headers= 后缀：拆出来当抓图请求头，
-    # 干净地址进缓存与抓取（同一张图不同后缀不再重复缓存）。
     u, _poster_extra = _split_poster_suffix(u)
     want_badge = bool(pan_label) or health_grade is not None
-    host = urllib.parse.urlsplit(u).netloc.lower()
-    hit = _poster_ok_get(u)
-    if hit is not None:
-        content, ctype = hit
-    else:
-        # 内存未命中先试磁盘（重启冷启动路径）：命中则回填内存 LRU，不再打图床
-        disk = await asyncio.to_thread(_poster_disk_read, u)
-        if disk is not None:
-            content, ctype = disk
-            _poster_ok_put(u, content, ctype)
-        else:
-            r = await _poster_upstream_get(request, u, _poster_extra)
-            if r is None:
-                _log.warning("海报抓取失败 host=%s：上游无响应", host)
-                return _poster_fallback()
-            ctype = (r.headers.get("content-type") or "").lower()
-            if r.status_code != 200 or not r.content:
-                _log.warning("海报抓取失败 host=%s status=%s", host, r.status_code)
-                return _poster_fallback()
-            sniff = _sniff_image(r.content[:12])
-            if not (ctype.startswith("image/") or sniff):
-                _log.warning("海报抓取失败 host=%s：非图片内容 type=%s",
-                             host, ctype[:40])
-                return _poster_fallback()
-            ctype = ctype if ctype.startswith("image/") else sniff
-            content = r.content
-            # 只缓存成功抓到的图（200 且为图片）；失败永不入缓存。
-            _poster_ok_put(u, content, ctype)
-            # 顺手落盘（重启后不再冷启动打图床）
-            _poster_disk_write(u, content)
+    key = u
+    if _poster_extra:
+        payload = json.dumps([u, _poster_extra], sort_keys=True).encode()
+        key = "headers:" + hashlib.sha256(payload).hexdigest()
+    hit = _poster_ok_get(key)
+    if hit is None:
+        hit = await poster_queue().load(
+            key, lambda: _load_poster_image(request, u, _poster_extra, key), _managed_task)
+    if hit is None:
+        return _poster_fallback()
+    content, ctype = hit
 
     # 在海报上烧角标（网盘资源 / 源健康点）。GIF 不动，合成失败回退原图。
     out_bytes, out_type = content, (ctype or "image/jpeg")
@@ -6246,6 +6255,8 @@ def _up_status() -> str:
 
 # P2 拆分：管理 API（/v/api/ext/* 管理端点）。已移入 proxy/admin_api.py；以下重导出（对外 import 名称不变）。
 from admin_api import _ADMIN_LOGIN_LIMITER, _admin_client_key, _admin_limiter_from_config, _cache_sizes, _is_pure_cms, _schedule_routes_refresh, _virtual_lib_list, admin_page, ext_account_acl, ext_account_defaults, ext_accounts, ext_adfilter_replace_rules, ext_adfilter_status, ext_adfilter_toggle, ext_admin_login, ext_admin_token_rotate, ext_admin_token_status, ext_cache_clear, ext_cache_status, ext_continue, ext_diag_resume, ext_favorite_enrich, ext_follow_check, ext_follow_list, ext_follow_set, ext_hot_refresh, ext_import_subscription, ext_import_tvbox, ext_junk_keywords, ext_lib_order, ext_lib_pin, ext_lib_visibility, ext_libs, ext_live, ext_live_clear, ext_local_libs, ext_online, ext_set_config, ext_set_source_proxy, ext_set_subscription_proxy, ext_source_add, ext_source_delete, ext_source_export, ext_source_heal, ext_source_health, ext_source_health_check, ext_source_health_reset, ext_source_import_file, ext_source_loose, ext_source_priority, ext_source_restore, ext_source_refresh, ext_source_standalone, ext_source_test, ext_source_test_all, ext_source_update, ext_status, ext_titles_cache, ext_titles_cache_clear, ext_update_check, ext_update_now, ext_update_status, ext_whoami, linepredict_config, linepredict_reset, linepredict_status, source_health, source_health_reset, admin_router
+from admin_api import AdminDenied, admin_denied_response
+app.add_exception_handler(AdminDenied, admin_denied_response)
 app.router.routes.extend(admin_router.routes)
 
 

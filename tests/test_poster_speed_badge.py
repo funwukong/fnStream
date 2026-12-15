@@ -36,6 +36,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "proxy"))
 
 import app as appmod
+from admin_requests import post_admin
 import client as clientmod
 import config as configmod
 import inject
@@ -312,14 +313,12 @@ class ConfigEndpointTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_config_endpoint_accepts_poster_speed_badge(self):
         assert self.config.get()["poster_speed_badge"] is True
-        resp = await self.client.post(
-            "/v/api/ext/config", json={"poster_speed_badge": False})
+        resp = await post_admin(self.client, "/v/api/ext/config", json={"poster_speed_badge": False})
         assert resp.status_code == 200
         assert resp.json().get("code") == 0
         assert self.config.get()["poster_speed_badge"] is False
         assert appmod._poster_speed_badge_on() is False
-        resp = await self.client.post(
-            "/v/api/ext/config", json={"poster_speed_badge": True})
+        resp = await post_admin(self.client, "/v/api/ext/config", json={"poster_speed_badge": True})
         assert resp.json().get("code") == 0
         assert self.config.get()["poster_speed_badge"] is True
 

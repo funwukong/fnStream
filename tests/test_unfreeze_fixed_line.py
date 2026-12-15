@@ -25,6 +25,7 @@ import httpx
 import pytest
 
 import app as appmod
+from admin_requests import post_admin
 import config as config_mod
 import hls_race as racemod
 
@@ -218,12 +219,12 @@ class FixedLineDirectConfigEndpointTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_config_endpoint_accepts_fixed_line_direct(self):
         assert self.config.get()["fixed_line_direct"] is True
-        resp = await self.client.post("/v/api/ext/config",
+        resp = await post_admin(self.client, "/v/api/ext/config",
                                       json={"fixed_line_direct": False})
         assert resp.status_code == 200
         assert resp.json().get("code") == 0
         assert self.config.get()["fixed_line_direct"] is False
-        resp = await self.client.post("/v/api/ext/config",
+        resp = await post_admin(self.client, "/v/api/ext/config",
                                       json={"fixed_line_direct": True})
         assert resp.json().get("code") == 0
         assert self.config.get()["fixed_line_direct"] is True

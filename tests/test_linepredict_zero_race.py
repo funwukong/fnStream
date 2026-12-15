@@ -28,6 +28,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import app as appmod
+from admin_requests import post_admin
 import config as config_mod
 import hls_race as racemod
 import linepredict
@@ -121,12 +122,12 @@ def _fresh_config_env(tmp_path, monkeypatch):
 def test_config_endpoint_accepts_zero_race(tmp_path, monkeypatch):
     _fresh_config_env(tmp_path, monkeypatch)
     with TestClient(appmod.app, raise_server_exceptions=False) as cli:
-        r = cli.post("/v/api/ext/config",
+        r = post_admin(cli, "/v/api/ext/config",
                      json={"linepredict_zero_race": False})
         assert r.status_code == 200
         assert appmod.config.get()["linepredict_zero_race"] is False
         # 白名单外键不被接受
-        r = cli.post("/v/api/ext/config",
+        r = post_admin(cli, "/v/api/ext/config",
                      json={"linepredict_zero_race": True, "bogus_key": 1})
         assert r.status_code == 200
         assert appmod.config.get()["linepredict_zero_race"] is True
@@ -136,7 +137,7 @@ def test_config_endpoint_accepts_zero_race(tmp_path, monkeypatch):
 def test_linepredict_config_endpoint_accepts_zero_race(tmp_path, monkeypatch):
     _fresh_config_env(tmp_path, monkeypatch)
     with TestClient(appmod.app, raise_server_exceptions=False) as cli:
-        r = cli.post("/v/api/ext/linepredict/config",
+        r = post_admin(cli, "/v/api/ext/linepredict/config",
                      json={"zero_race": False})
         assert r.status_code == 200
         assert r.json()["data"]["linepredict_zero_race"] is False

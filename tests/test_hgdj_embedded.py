@@ -4,12 +4,68 @@
 这里锁住 Python 侧契约：hongguo-web 条目字段 -> 内部 rec、
 hgdj_url 空/旧默认=内嵌、自定义=外置、缓存上限读取与夹取。
 """
+import asyncio
+import time
+from unittest.mock import AsyncMock
+
 import hgdj
 import hongguo_engine
 
 
 def test_lib_name_is_hongguo_theater():
-    assert hgdj.HGDJ_LIB_NAME == "红果剧场"
+    assert hgdj.HGDJ_LIB_NAME == "红果短剧"
+
+
+def _isolate_library(monkeypatch):
+    monkeypatch.setattr(hgdj, "_cfg", lambda: (True, "http://test", True))
+    monkeypatch.setattr(hgdj, "_cache", {"items": {"old": {}}, "order": ["old"],
+                                       "ts": time.time(), "all_loaded": True})
+    monkeypatch.setattr(hgdj, "_disk_loaded", True)
+    monkeypatch.setattr(hgdj, "_refresh_status", dict(hgdj._refresh_status))
+    monkeypatch.setattr(hgdj, "_last_fetch_stats", {})
+    monkeypatch.setattr(hgdj, "_next_check", 0.0)
+    monkeypatch.setattr(hgdj, "_refresh_task", None)
+    monkeypatch.setattr(hgdj, "_save", lambda **kwargs: None)
+    monkeypatch.setattr(hgdj, "_auth_headers", AsyncMock(return_value={}))
+    monkeypatch.setattr(hgdj, "_ensure_engine", AsyncMock(return_value=True))
+
+
+def test_refresh_publishes_latest_before_backfill(monkeypatch):
+    _isolate_library(monkeypatch)
+    monkeypatch.setattr(hgdj, "HGDJ_GENRES", ("short_play",))
+
+    async def request(client, url, headers):
+        if "/latest" in url:
+            return {"items": [{"series_id": 1, "title": "首批"}]}
+        assert hgdj.refresh_status()["stage"] == "backfill"
+        assert hgdj.series_guids() == [hgdj.hgdj_guid_of(1), "old"]
+        assert not hgdj.refresh_status()["all_loaded"]
+        return {"items": [{"series_id": 2, "title": "补充"}]}
+
+    monkeypatch.setattr(hgdj, "_get_json", request)
+    assert asyncio.run(hgdj.fetch_library(force=True))
+    assert hgdj.total() == 3
+    assert hgdj.refresh_status()["all_loaded"]
+
+
+def test_cached_start_checks_engine_once_without_refetch(monkeypatch):
+    _isolate_library(monkeypatch)
+
+    async def run():
+        hgdj.kick_refresh()
+        assert hgdj.refresh_status()["stage"] == "starting"
+        hgdj.kick_refresh()
+        await hgdj._refresh_task
+        assert hgdj.refresh_status()["stage"] == "cached"
+        hgdj._ensure_engine.assert_awaited_once()
+        hgdj._auth_headers.assert_not_called()
+        hgdj._ensure_engine.return_value = False
+        hgdj.kick_refresh(force=True)
+        await hgdj._refresh_task
+        assert hgdj.refresh_status()["stage"] == "failed"
+        assert hgdj.series_guids() == ["old"]
+
+    asyncio.run(run())
 
 
 def test_raw_rec_maps_hongguo_web_item():

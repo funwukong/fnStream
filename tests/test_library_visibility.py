@@ -12,6 +12,7 @@ import copy
 import json
 import sqlite3
 import sys
+import secrets
 import types
 import unittest
 from pathlib import Path
@@ -24,6 +25,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "proxy"))
 
 import app as appmod
+from admin_requests import post_admin
 import config as config_mod
 import fnusers as fnusersmod
 import vlibs as vlibsmod
@@ -302,6 +304,7 @@ class _AclEndpointTests(unittest.IsolatedAsyncioTestCase):
         # 配置内存替身（不落盘）
         self._orig_cfg = copy.deepcopy(config_mod.config._cfg)
         config_mod.config._cfg = copy.deepcopy(config_mod.DEFAULTS)
+        config_mod.config._cfg["admin_token"] = secrets.token_hex(32)
 
         def _fake_save(patch):
             cfg = config_mod.config.get()
@@ -357,22 +360,22 @@ class _AclEndpointTests(unittest.IsolatedAsyncioTestCase):
         assert all("hidden" in x and "order" in x for x in d["libs"])
 
     async def test_lib_visibility_endpoint(self):
-        r = await self.client.post("/v/api/ext/lib/visibility",
+        r = await post_admin(self.client, "/v/api/ext/lib/visibility",
                                    json={"key": "chart:movie", "hidden": True})
         assert r.json()["code"] == 0
         libs = (await self.client.get("/v/api/ext/libs")).json()["data"]["libs"]
         assert [x for x in libs if x["key"] == "chart:movie"][0]["hidden"] is True
-        bad = await self.client.post("/v/api/ext/lib/visibility",
+        bad = await post_admin(self.client, "/v/api/ext/lib/visibility",
                                      json={"key": "bogus:x", "hidden": True})
         assert bad.json()["code"] == 1
 
     async def test_lib_order_endpoint_and_mediadb_list_applies_it(self):
-        r = await self.client.post("/v/api/ext/lib/order", json={
+        r = await post_admin(self.client, "/v/api/ext/lib/order", json={
             "order": ["chart:tv", "chart:movie", "chart:anime", "chart:variety"],
             "placement": "front"})
         assert r.json()["code"] == 0
         assert vlibsmod.lib_order()[0] == "chart:tv"
-        bad = await self.client.post("/v/api/ext/lib/order", json={
+        bad = await post_admin(self.client, "/v/api/ext/lib/order", json={
             "order": [], "placement": "sideways"})
         assert bad.json()["code"] == 1
 
@@ -412,7 +415,7 @@ class _AclEndpointTests(unittest.IsolatedAsyncioTestCase):
         assert r.json()["data"]["acl_default_visible"] is True
         assert r.json()["data"]["acl_default_online"] is True
 
-        r = await self.client.post("/v/api/ext/account/acl", json={
+        r = await post_admin(self.client, "/v/api/ext/account/acl", json={
             "guid": "u-kid", "allow": ["chart:movie", "__online__"]})
         assert r.json()["code"] == 0
         with patch.object(appmod.fnusersmod, "list_users",
@@ -423,19 +426,19 @@ class _AclEndpointTests(unittest.IsolatedAsyncioTestCase):
         assert kid["configured"] is True
         assert set(kid["allowed"]) == {"chart:movie", "__online__"}
         # 恢复默认
-        r3 = await self.client.post("/v/api/ext/account/acl",
+        r3 = await post_admin(self.client, "/v/api/ext/account/acl",
                                     json={"guid": "u-kid", "allow": None})
         assert r3.json()["code"] == 0
         assert vlibsmod.account_allowlist("u-kid") is None
 
     async def test_account_defaults_endpoint(self):
-        r = await self.client.post("/v/api/ext/account/defaults", json={
+        r = await post_admin(self.client, "/v/api/ext/account/defaults", json={
             "acl_default_visible": False, "acl_default_online": False})
         assert r.json()["code"] == 0
         assert vlibsmod.acl_default_visible() is False
         assert vlibsmod.acl_default_online() is False
         # 管理员手动改成 False 后生效（fail-open 只改默认，不锁死开关）
-        r = await self.client.post("/v/api/ext/account/defaults", json={
+        r = await post_admin(self.client, "/v/api/ext/account/defaults", json={
             "acl_default_visible": True, "acl_default_online": True})
         assert r.json()["code"] == 0
         assert vlibsmod.acl_default_visible() is True

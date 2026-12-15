@@ -21,6 +21,7 @@ import admin_api  # noqa: E402
 import config  # noqa: E402
 import providers  # noqa: E402
 import app as appmod  # noqa: E402
+from admin_requests import post_admin
 from fastapi.testclient import TestClient  # noqa: E402
 
 
@@ -59,7 +60,7 @@ def test_dead_source_auto_disabled(srcs):
     with patch.object(providers, "probe_any_source",
                       new=AsyncMock(side_effect=_probe_map({"dead_1"}))), \
             TestClient(appmod.app, raise_server_exceptions=False) as cli:
-        r = cli.post("/v/api/ext/source/health-check", json={})
+        r = post_admin(cli, "/v/api/ext/source/health-check", json={})
         d = r.json()["data"]
         assert d["dead"] == 1
         assert d["auto_disabled"] == 1
@@ -74,7 +75,7 @@ def test_unknown_alive_untouched(srcs):
     with patch.object(providers, "probe_any_source",
                       new=AsyncMock(side_effect=fake)), \
             TestClient(appmod.app, raise_server_exceptions=False) as cli:
-        d = cli.post("/v/api/ext/source/health-check", json={}).json()["data"]
+        d = post_admin(cli, "/v/api/ext/source/health-check", json={}).json()["data"]
         assert d["auto_disabled"] == 0
     assert _enabled(srcs, "dead_1") is not False
 
@@ -83,7 +84,7 @@ def test_auto_disable_off(srcs):
     with patch.object(providers, "probe_any_source",
                       new=AsyncMock(side_effect=_probe_map({"dead_1"}))), \
             TestClient(appmod.app, raise_server_exceptions=False) as cli:
-        d = cli.post("/v/api/ext/source/health-check",
+        d = post_admin(cli, "/v/api/ext/source/health-check",
                      json={"auto_disable": False}).json()["data"]
         assert d["auto_disabled"] == 0
     assert _enabled(srcs, "dead_1") is not False
@@ -98,7 +99,7 @@ def test_risky_source_disabled_even_alive(srcs):
     with patch.object(providers, "probe_any_source",
                       new=AsyncMock(side_effect=_probe_map())), \
             TestClient(appmod.app, raise_server_exceptions=False) as cli:
-        d = cli.post("/v/api/ext/source/health-check", json={}).json()["data"]
+        d = post_admin(cli, "/v/api/ext/source/health-check", json={}).json()["data"]
         assert d["alive"] == 2
         assert d["auto_disabled"] == 1
     assert _enabled(cfg, "risky_1") is False

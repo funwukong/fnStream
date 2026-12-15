@@ -30,6 +30,7 @@ import httpx
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "proxy"))
 
 import app as appmod
+from admin_requests import post_admin
 import config as configmod
 import history as histmod
 import marks as marksmod
@@ -365,7 +366,7 @@ class PlaychainTests(unittest.IsolatedAsyncioTestCase):
     async def test_favorite_enrich_filtered_same_as_list(self):
         self._seed_favorites()
         self._viewer(_user("u1"), {"u1": {"catalog:movie"}})
-        body = (await self.client.post("/v/api/ext/favorite/enrich")).json()
+        body = (await post_admin(self.client, "/v/api/ext/favorite/enrich")).json()
         assert body["code"] == 0
         assert [r["guid"] for r in body["data"]] == ["online:movie-a"]
 

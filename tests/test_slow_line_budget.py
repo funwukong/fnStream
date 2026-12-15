@@ -24,6 +24,7 @@ import httpx
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "proxy"))
 
 import app as appmod
+from admin_requests import post_admin
 import config as configmod
 import history as histmod
 import providers
@@ -282,7 +283,7 @@ class SlowLineBudgetTests(unittest.IsolatedAsyncioTestCase):
         # 白名单 + 落盘 + 即时生效：全新配置已自带该键（DEFAULTS），POST 改值后
         # _main_slow_budget() 立即读到新值，无需重启/重载模块。
         self.assertEqual(self.config.get()["main_ready_budget"], 2.4)
-        resp = await self.client.post("/v/api/ext/config",
+        resp = await post_admin(self.client, "/v/api/ext/config",
                                       json={"main_ready_budget": 1.7})
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.json().get("code"), 0)
@@ -292,7 +293,7 @@ class SlowLineBudgetTests(unittest.IsolatedAsyncioTestCase):
     async def test_config_endpoint_clamps_main_ready_budget(self):
         # POST 越界/非法值：越界夹取 [0.8, 2.8]，非法回落 2.4。
         for raw, want in ((99, 2.8), (0.1, 0.8), ("junk", 2.4)):
-            resp = await self.client.post("/v/api/ext/config",
+            resp = await post_admin(self.client, "/v/api/ext/config",
                                           json={"main_ready_budget": raw})
             self.assertEqual(resp.status_code, 200)
             self.assertEqual(self.config.get()["main_ready_budget"], want)

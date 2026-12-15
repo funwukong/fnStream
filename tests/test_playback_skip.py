@@ -29,6 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "proxy"))
 
 import adfilter
 import app as appmod
+from admin_requests import post_admin
 import config as configmod
 import history as histmod
 import hls_race
@@ -508,10 +509,10 @@ class PlaybackSkipApiTests(unittest.IsolatedAsyncioTestCase):
         from fastapi.testclient import TestClient
         with TestClient(appmod.app,
                         raise_server_exceptions=False) as cli:
-            r = cli.post("/v/api/ext/config", json={
+            r = post_admin(cli, "/v/api/ext/config", json={
                 "skip_intro_enabled": True, "skip_intro_seconds": 90,
                 "skip_outro_enabled": True, "skip_outro_seconds": 120,
-                "skip_bogus": 123}, headers=ADMIN)
+                "skip_bogus": 123})
             assert r.status_code == 200, r.text
             cfg = self.config.get()
             assert cfg["skip_intro_enabled"] is True
@@ -520,9 +521,9 @@ class PlaybackSkipApiTests(unittest.IsolatedAsyncioTestCase):
             assert cfg["skip_outro_seconds"] == 120
             assert "skip_bogus" not in cfg
             # 秒数夹取：999 -> 300；非法 -> 0
-            r = cli.post("/v/api/ext/config", json={
+            r = post_admin(cli, "/v/api/ext/config", json={
                 "skip_intro_seconds": 999,
-                "skip_outro_seconds": "junk"}, headers=ADMIN)
+                "skip_outro_seconds": "junk"})
             assert r.status_code == 200, r.text
             cfg = self.config.get()
             assert cfg["skip_intro_seconds"] == 300

@@ -154,6 +154,33 @@ def verify_token(cfg: dict, candidate: str, now: float | None = None) -> tuple[b
     return False, "invalid"
 
 
+SESSION_SECONDS = 30 * 86400
+
+
+def issue_session(token: str, now=None) -> str:
+    issued = int(time.time() if now is None else now)
+    payload = f"fnmedia-v1.{issued}.{secrets.token_hex(16)}"
+    signature = hmac.new(token.encode(), payload.encode(), hashlib.sha256).hexdigest()
+    return f"{payload}.{signature}"
+
+
+def valid_session(cfg: dict, cookie: str, now=None) -> bool:
+    now = time.time() if now is None else now
+    if not cookie or len(cookie) > 160 or not cookie.isascii():
+        return False
+    parts = cookie.split('.')
+    if len(parts) != 4 or parts[0] != 'fnmedia-v1' or not parts[1].isdigit():
+        return False
+    if not 0 <= now - int(parts[1]) < SESSION_SECONDS:
+        return False
+    token = str(cfg.get('admin_token') or '')
+    if not token or token_info(cfg, now)['expired']:
+        return False
+    payload, signature = cookie.rsplit('.', 1)
+    expected = hmac.new(token.encode(), payload.encode(), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(signature, expected)
+
+
 class LoginAttemptLimiter:
     """内存登录限流：按 IP 与令牌指纹分别计数。
 

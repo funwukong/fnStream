@@ -19,6 +19,7 @@ import re
 import threading
 import time
 import urllib.parse
+import weakref
 from collections import OrderedDict
 from pathlib import Path
 
@@ -154,6 +155,59 @@ _POSTER_OK_BYTES = 0
 _POSTER_OK_MAX_ITEMS = 512
 _POSTER_OK_MAX_BYTES = 64 * 1024 * 1024
 _POSTER_OK_TTL = 6 * 3600
+
+
+class PosterQueue:
+    """单个事件循环的海报任务、回源并发和短期故障记录。"""
+
+    def __init__(self):
+        self.pending = {}
+        self.limits = weakref.WeakValueDictionary()
+        self.failures = OrderedDict()
+
+    def _limit(self, host, capacity):
+        limit = self.limits.get(host)
+        if limit is None:
+            limit = self.limits[host] = asyncio.Semaphore(capacity)
+        return limit
+
+    async def load(self, key, fetch, register):
+        task = self.pending.get(key)
+        if task is None:
+            task = register(fetch(), name="poster-load")
+            self.pending[key] = task
+            task.add_done_callback(lambda done: self.pending.pop(key, None))
+        return await asyncio.shield(task)
+
+    async def upstream(self, host, fetch):
+        async with self._limit(host, 4), self._limit(None, 16):
+            count, until = self.failures.get(host, (0, 0))
+            if count >= 3 and time.monotonic() < until:
+                return None
+            response = await fetch()
+            status = response.status_code if response is not None else 0
+            if status == 0 or status == 429 or status >= 500:
+                now = time.monotonic()
+                count, until = self.failures.pop(host, (0, 0))
+                count = count + 1 if now < until else 1
+                if count == 3:
+                    _log.warning("海报图床连续失败，暂停回源 20 秒 host=%s", host)
+                self.failures[host] = (count, now + 20)
+                if len(self.failures) > 256:
+                    self.failures.popitem(last=False)
+            elif status == 200:
+                self.failures.pop(host, None)
+            return response
+
+
+_queues = weakref.WeakKeyDictionary()
+
+
+def poster_queue() -> PosterQueue:
+    loop = asyncio.get_running_loop()
+    if loop not in _queues:
+        _queues[loop] = PosterQueue()
+    return _queues[loop]
 
 # ---- 海报磁盘缓存（v1.2.7 重引入，与 v0.2.42 移除的旧实现不同）----
 # 旧实现（7 天全量落盘 + 后台预热循环）被移除的原因：缓存可能长期 serving
@@ -321,6 +375,8 @@ def reset_ok_cache() -> None:
     global _POSTER_OK_BYTES
     _POSTER_OK_CACHE.clear()
     _POSTER_OK_BYTES = 0
+    for queue in list(_queues.values()):
+        queue.failures.clear()
 
 
 def _poster_ok_get(url: str):

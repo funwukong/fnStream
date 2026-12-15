@@ -33,6 +33,7 @@ from starlette.requests import Request
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "proxy"))
 
 import app as appmod
+from admin_requests import post_admin
 import client as clientmod
 
 _ADMIN = {"known": True, "guid": "admin-guid", "name": "admin",
@@ -505,19 +506,19 @@ def test_ext_config_accepts_folder_bind_wait_and_clamps(tmp_path):
             from fastapi.testclient import TestClient
             with TestClient(appmod.app,
                             raise_server_exceptions=False) as cli:
-                r = cli.post("/v/api/ext/config",
+                r = post_admin(cli, "/v/api/ext/config",
                              json={"folder_bind_wait": 2.5})
                 assert r.status_code == 200, r.text
                 assert fresh.get().get("folder_bind_wait") == 2.5
-                r = cli.post("/v/api/ext/config",
+                r = post_admin(cli, "/v/api/ext/config",
                              json={"folder_bind_wait": 99})
                 assert r.status_code == 200, r.text
                 assert fresh.get().get("folder_bind_wait") == 25.0
-                r = cli.post("/v/api/ext/config",
+                r = post_admin(cli, "/v/api/ext/config",
                              json={"folder_bind_wait": 0})
                 assert r.status_code == 200, r.text
                 assert fresh.get().get("folder_bind_wait") == 0.0
-                r = cli.post("/v/api/ext/config",
+                r = post_admin(cli, "/v/api/ext/config",
                              json={"folder_bind_wait": "xx"})
                 assert r.status_code == 200, r.text
                 assert fresh.get().get("folder_bind_wait") == 0.0

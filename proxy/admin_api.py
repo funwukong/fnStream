@@ -72,19 +72,45 @@ def _admin_token_from_request(request: Request) -> str:
     return (request.headers.get("x-fnmedia-admin-token", "") or "").strip()
 
 
+class AdminDenied(Exception):
+    def __init__(self, code: int, message: str, data: dict):
+        super().__init__(message)
+        self.code = code
+        self.data = data
+
+
+async def admin_denied_response(request: Request, exc: AdminDenied):
+    return JSONResponse({"code": exc.code, "msg": str(exc), "data": exc.data},
+                        status_code=exc.code)
+
+
+_SESSION_COOKIE = 'fnmedia_admin_session'
+_SESSION_PATH = '/v/api/ext'
+
+
+def _set_session(request, response, token, remember):
+    response.headers['Cache-Control'] = 'no-store'
+    forwarded_proto = request.headers.get('x-forwarded-proto', '').split(',', 1)[0].strip().lower()
+    secure = request.url.scheme == 'https' or forwarded_proto == 'https'
+    response.set_cookie(_SESSION_COOKIE, admin_authmod.issue_session(token),
+                        max_age=admin_authmod.SESSION_SECONDS if remember else None,
+                        path=_SESSION_PATH, secure=secure, httponly=True, samesite='strict')
+
+
 async def _require_admin(request: Request):
-    """校验管理令牌：失败返回 401 JSON，锁定中返回 429；成功记一次成功。
-    依赖返回 Response 时 FastAPI 直接用它作响应，不再执行端点函数。"""
-    from app import config  # noqa: E402 延迟导入：避免与 app.py 循环导入
+    """校验失败必须抛出异常才能中止 FastAPI 的依赖解析。"""
+    from app import config
     candidate = _admin_token_from_request(request)
+    if not candidate and request.headers.get('x-fnmedia-ui') == '1' and \
+            request.headers.get('sec-fetch-site') == 'same-origin' and \
+            config.valid_admin_session(request.cookies.get(_SESSION_COOKIE, '')):
+        return None
     ip = _admin_client_key(request)
     limiter = _admin_limiter_from_config()
     locked, remaining = limiter.is_locked(ip, candidate)
     if locked:
-        return JSONResponse(
-            {"code": 429, "msg": "登录尝试过多，请稍后再试",
-             "data": {"retry_after_seconds": int(remaining) + 1}},
-            status_code=429)
+        raise AdminDenied(429, "登录尝试过多，请稍后再试",
+                          {"retry_after_seconds": int(remaining) + 1})
     ok, reason = config.verify_admin_token(candidate)
     if ok:
         limiter.record_success(ip, candidate)
@@ -93,22 +119,20 @@ async def _require_admin(request: Request):
     msg = {"empty": "需要管理令牌登录",
            "expired": "令牌已过期，请重新生成",
            "no_token_configured": "未配置管理令牌"}.get(reason, "令牌不正确")
-    return JSONResponse({"code": 401, "msg": msg,
-                         "data": {"ok": False, "reason": reason}},
-                        status_code=401)
+    raise AdminDenied(401, msg, {"ok": False, "reason": reason})
 
 
 async def _require_admin_write(request: Request):
     """P0-2 写接口鉴权门（2026-12-05 owner 重新决定上锁，取代 2026-11-09
     “不加鉴权”的决定）。GET/HEAD/OPTIONS 只读放行；登录接口放行；
     其余方法须带有效管理令牌。"""
-    if request.method in ("GET", "HEAD", "OPTIONS"):
-        return None
     if request.url.path == "/v/api/ext/admin/login":
         return None
     if request.url.path == "/v/api/ext/admin/token/setup":
         # 首次登录取令牌：仅在从未成功验令时可用，端点内自行校验
         # admin_setup_done；成功验令后该入口永久关闭。
+        return None
+    if request.method in ("GET", "HEAD", "OPTIONS"):
         return None
     return await _require_admin(request)
 
@@ -381,15 +405,21 @@ def _admin_limiter_from_config():
 
 
 @admin_router.get("/v/api/ext/admin/token")
-async def ext_admin_token_status(request: Request):
+async def ext_admin_token_status(request: Request, response: Response):
     """管理令牌状态：掩码、长度、年龄、过期策略、宽限剩余、限流阈值。
     永不返回令牌原文（原文只在轮换成功那一次返回）。"""
-    from app import app, config  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
-    return {"code": 0, "msg": "", "data": config.admin_token_info()}
+    from app import config  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
+    response.headers['Cache-Control'] = 'no-store'
+    info = config.admin_token_info()
+    info['signed_in'] = bool(
+        request.headers.get('x-fnmedia-ui') == '1' and
+        request.headers.get('sec-fetch-site') == 'same-origin' and
+        config.valid_admin_session(request.cookies.get(_SESSION_COOKIE, '')))
+    return {"code": 0, "msg": "", "data": info}
 
 
 @admin_router.post("/v/api/ext/admin/login")
-async def ext_admin_login(request: Request):
+async def ext_admin_login(request: Request, response: Response):
     """管理令牌登录校验（检查点，供后续鉴权门与管理页“验证令牌”用）。
     失败记入限流（按 IP 与令牌指纹分别计数）；锁定中返回 429。"""
     from app import app, config  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
@@ -398,6 +428,12 @@ async def ext_admin_login(request: Request):
     except Exception:
         _log.debug("ext_admin_login failed", exc_info=True)
         body = {}
+    if not isinstance(body, dict):
+        body = {}
+    ui = request.headers.get('x-fnmedia-ui') == '1'
+    if ui and body.get('logout') is True:
+        response.delete_cookie(_SESSION_COOKIE, path=_SESSION_PATH)
+        return {"code": 0, "msg": "已退出登录"}
     candidate = str((body or {}).get("token") or "")
     ip = _admin_client_key(request)
     limiter = _admin_limiter_from_config()
@@ -410,6 +446,10 @@ async def ext_admin_login(request: Request):
     ok, reason = config.verify_admin_token(candidate)
     if ok:
         limiter.record_success(ip, candidate)
+        if ui:
+            current_token = str(config.read("admin_token", "") or "")
+            _set_session(request, response, current_token,
+                         body.get('remember') is True)
         return {"code": 0, "msg": "ok",
                 "data": {"ok": True, "via": reason,
                          "token": config.admin_token_info()}}
@@ -426,7 +466,7 @@ async def ext_admin_login(request: Request):
 
 
 @admin_router.post("/v/api/ext/admin/token/rotate")
-async def ext_admin_token_rotate(request: Request):
+async def ext_admin_token_rotate(request: Request, response: Response):
     """轮换管理令牌：旧令牌在宽限期（默认 24 小时）内仍可登录。
     须 body {"token": <当前令牌>, "confirm": true}：P0-4，轮换前必须
     校验当前令牌，否则任何可达者凭 confirm=true 就能夺权并把主人
@@ -462,6 +502,8 @@ async def ext_admin_token_rotate(request: Request):
                             status_code=401)
     limiter.record_success(ip, candidate)
     new_token, info = config.rotate_admin_token()
+    if request.headers.get('x-fnmedia-ui') == '1':
+        _set_session(request, response, new_token, body.get('remember') is True)
     return {"code": 0, "msg": "已重新生成，旧令牌在宽限期内仍可用",
             "data": {"new_token": new_token, "token": info}}
 
@@ -730,9 +772,20 @@ async def ext_acceptance_report(request: Request):
 
 
 @admin_router.get("/v/api/ext/status")
-async def ext_status(request: Request):
+async def ext_status(request: Request, catalog_only: bool = False):
     from app import BUILD_LABEL, _background_task_history, _background_task_snapshot, _catalog_poster_metrics, app, chart_cache, config, store  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
     from config_export import redact
+    from app import _BACKGROUND_TASKS
+    warm = getattr(app.state, "startup_warm", None)
+    progress = {
+        "startup_prewarm": warm is not None and not warm.done(),
+        "catalog_prewarm": getattr(app.state, "catalog_prewarm", False),
+        "hgdj_refresh": hgdjmod.refresh_status(),
+        "catalog": {**catalog.status(), "refreshing": catalog._refreshing},
+    }
+    if catalog_only:
+        return {"ok": True, **progress, "config": {
+            "catalog_library_enabled": config.read("catalog_library_enabled", True)}}
     overrides = config.read("source_priority") or {}
     priorities = {s["id"]: providers.source_priority(s, overrides)
                   for s in config.all_sources()}
@@ -752,6 +805,7 @@ async def ext_status(request: Request):
     return {"ok": True,
             "build": BUILD_LABEL,
             "identity": _id_health,
+            **progress,
             "fail_open_warning": (
                 "身份识别不可用，虚拟库/在线搜索按 fail-open 默认全部可见"
                 if not _id_health.get("db_ok") and _fail_open else ""),
@@ -766,9 +820,8 @@ async def ext_status(request: Request):
             "cached_titles": len(store._titles),
             "hot": hot_cache.status(),
             "charts": chart_cache.status(),
-            "catalog": catalog.status(),
             "background_tasks": _background_task_snapshot(
-                getattr(app.state, "background_tasks", set())),
+                getattr(app.state, "background_tasks", _BACKGROUND_TASKS)),
             "background_task_history": _background_task_history(),
             "search_metrics": providers.search_metrics_snapshot(),
             "catalog_poster_metrics": _catalog_poster_metrics(),
@@ -1194,7 +1247,8 @@ async def ext_library_checkup():
         "libraries": libs,
         "sources_total": len(srcs),
         "sources_enabled": sum(1 for x in srcs if x.get("enabled")),
-        "hongguo": hongguo_engine.status()}}
+        "hongguo": hongguo_engine.status(),
+        "hgdj_refresh": hgdjmod.refresh_status()}}
 
 
 @admin_router.get("/v/api/ext/stats/viewing")
@@ -1223,8 +1277,10 @@ async def ext_hgdj_install_node(request: Request):
 async def ext_hgdj_refresh(request: Request):
     """强制重新建库（片单扩容后手动触发，不等 TTL）。"""
     hgdjmod.invalidate_config_cache()
+    if not hgdjmod.enabled():
+        return {"code": 400, "msg": "请先启用红果短剧"}
     hgdjmod.kick_refresh(force=True)
-    return {"code": 0, "msg": "", "data": {"library_total": hgdjmod.total()}}
+    return {"code": 0, "msg": "", "data": hgdjmod.refresh_status()}
 
 
 @admin_router.get("/v/api/ext/online")
@@ -1342,6 +1398,7 @@ async def ext_set_config(request: Request):
         "pansou_enabled", "pansou_url", "pansou_cloud_types",
         "pansou_src", "pansou_timeout", "pansou_limit",
         "update_proxy",
+        "updater_include_prerelease",
         # 内存缓存预算（v1.2.6）：档位 + 四个 MB 键，改后实时生效
         "cache_budget_profile", "agg_cache_mb", "playlist_cache_mb",
         "hls_reg_cache_mb", "poster_cache_mb", "poster_disk_cache_mb",
@@ -1362,7 +1419,8 @@ async def ext_set_config(request: Request):
     patch = {k: v for k, v in body.items() if k in allowed}
     for _bk in ("follow_enabled", "source_health_enabled",
                 "domain_heal_enabled", "metadata_enabled",
-                "related_enabled", "tmdb_enabled"):
+                "related_enabled", "tmdb_enabled",
+                "updater_include_prerelease"):
         if _bk in patch:
             patch[_bk] = bool(patch[_bk])
     if "tmdb_language" in patch:
@@ -2290,12 +2348,20 @@ async def ext_import_idj(request: Request):
         return JSONResponse({"code": 502, "msg": f"idj 导入失败：{type(exc).__name__}: {exc}"}, status_code=502)
 
 
+def _probe_snapshot():
+    from app import app
+    return dict(getattr(app.state, "idj_probe_status", {"state": "idle"}))
+
+
 @admin_router.get("/v/api/ext/idj/status")
-async def ext_idj_status():
+async def ext_idj_status(probe_only: bool = False):
     """已安装 idj1 插件列表（含未启用）+ 已保存订阅源，供管理页展示。"""
+    if probe_only:
+        return {"code": 0, "msg": "", "data": {"probe": _probe_snapshot()}}
     import idj as _idjmod
     plugins = _idjmod.remote_status()
     return {"code": 0, "msg": "", "data": {
+        "probe": _probe_snapshot(),
         "plugins": plugins,
         "subscriptions": _idjmod.subscriptions(),
         "standalone_count": sum(1 for p in plugins if p.get("standalone")),
@@ -2358,13 +2424,53 @@ async def ext_idj_bulk_toggle(request: Request):
     return {"code": 0, "msg": "", "data": data}
 
 
+async def _run_idj_probe(keys, status):
+    import idj as idjmod
+    loop = asyncio.get_running_loop()
+    stop = threading.Event()
+
+    def update(done, total):
+        if status["state"] == "running":
+            status.update(done=done, total=total)
+
+    def progress(done, total):
+        if not stop.is_set():
+            loop.call_soon_threadsafe(update, done, total)
+
+    try:
+        result = await asyncio.to_thread(idjmod.health_probe, keys,
+                                         progress=progress, stop=stop)
+        done = result["ok_count"] + result["fail_count"]
+        skipped = len(result["skipped"])
+        status.update(state="completed", done=done, total=done + skipped,
+                      ok_count=result["ok_count"], fail_count=result["fail_count"],
+                      skipped_count=skipped)
+        return result
+    except asyncio.CancelledError:
+        status["state"] = "cancelled"
+        raise
+    finally:
+        stop.set()
+        if status["state"] == "running":
+            status["state"] = "failed"
+
+
 @admin_router.post("/v/api/ext/idj/health-probe")
 async def ext_idj_health_probe(request: Request):
-    """健康探测：逐个插件 search 探活（总预算 90 秒，探不完的跳过）。"""
+    """管理页异步探测，旧调用方默认等待同一批结果。"""
+    from app import app, _managed_task
     body = await request.json() or {}
-    import idj as _idjmod
     keys = [str(k) for k in (body.get("keys") or []) if str(k or "")] or None
-    data = await asyncio.to_thread(_idjmod.health_probe, keys)
+    task = getattr(app.state, "idj_probe_task", None)
+    if task is None or task.done():
+        status = {"state": "running", "done": 0, "total": 0}
+        app.state.idj_probe_status = status
+        app.state.idj_probe_keys = keys
+        task = _managed_task(_run_idj_probe(keys, status), name="idj-health-probe")
+        app.state.idj_probe_task = task
+    elif app.state.idj_probe_keys != keys:
+        return JSONResponse({"code": 409, "msg": "另一批插件正在探测"}, status_code=409)
+    data = _probe_snapshot() if body.get("background") is True else await asyncio.shield(task)
     return {"code": 0, "msg": "", "data": data}
 
 
@@ -3462,7 +3568,9 @@ const base=p=>'/v/api/ext/pan/'+(p==='quark'?'':p+'/');
 function show(el,cls,msg){el.className='st '+cls;el.textContent=msg;}
 function log(id,msg){$(id).textContent=msg;}
 async function api(p,body){
-  const r=await fetch(p,{method:'POST',headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});
+  const headers={'Content-Type':'application/json'};
+  try{headers['x-fnmedia-admin-token']=localStorage.getItem('fnmedia_admin_token')||'';}catch(error){}
+  const r=await fetch(p,{method:'POST',headers,body:body?JSON.stringify(body):undefined});
   return r.json();
 }
 function info(){return (STATUS.logins&&STATUS.logins[cur])||{};}

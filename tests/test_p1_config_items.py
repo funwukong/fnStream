@@ -310,6 +310,7 @@ def test_health_switch_on_records_failure(monkeypatch):
 # ---------------- 第 12 项：域名自愈开关 ----------------
 
 import app as appmod
+from admin_requests import post_admin
 import domain_heal as domain_heal_mod
 
 
@@ -335,7 +336,7 @@ class HealEndpointTests(unittest.IsolatedAsyncioTestCase):
         self.cfg.save({"domain_heal_enabled": False})
         with patch.object(domain_heal_mod, "heal",
                           return_value="https://bak.test/api.php") as heal:
-            resp = await self.client.post("/v/api/ext/source/heal",
+            resp = await post_admin(self.client, "/v/api/ext/source/heal",
                                           json={"id": "baofeng"})
         heal.assert_not_called()
         self.assertEqual(resp.status_code, 200)
@@ -349,7 +350,7 @@ class HealEndpointTests(unittest.IsolatedAsyncioTestCase):
         self.cfg.save({"domain_heal_enabled": True})
         with patch.object(domain_heal_mod, "heal",
                           return_value="https://bak.test/api.php/x") as heal:
-            resp = await self.client.post("/v/api/ext/source/heal",
+            resp = await post_admin(self.client, "/v/api/ext/source/heal",
                                           json={"id": "baofeng"})
         heal.assert_called_once()
         self.assertEqual(resp.status_code, 200)

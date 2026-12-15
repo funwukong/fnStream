@@ -799,6 +799,11 @@ class Config:
         with _LOCK:
             return admin_auth.token_info(json.loads(json.dumps(self._cfg)), now)
 
+    def valid_admin_session(self, cookie: str) -> bool:
+        import admin_auth
+        with _LOCK:
+            return admin_auth.valid_session(self._cfg, cookie)
+
     def verify_admin_token(self, candidate: str, now=None):
         """校验候选令牌。返回 ``(是否通过, 原因)``，见 admin_auth.verify_token。
         首次校验通过时把 ``admin_setup_done`` 置 True（仅写一次），永久关闭
@@ -908,14 +913,15 @@ class Config:
             raise
         tmp.replace(_STATE)
         # fsync 父目录：rename 本身也要落盘，断电后新文件才不丢。
-        try:
-            dir_fd = os.open(_STATE.parent, os.O_DIRECTORY)
+        if hasattr(os, "O_DIRECTORY"):
             try:
-                os.fsync(dir_fd)
-            finally:
-                os.close(dir_fd)
-        except OSError:
-            _log.debug("_persist dir fsync failed", exc_info=True)
+                dir_fd = os.open(_STATE.parent, os.O_DIRECTORY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            except OSError:
+                _log.debug("_persist dir fsync failed", exc_info=True)
         if backup and old_bytes is not None:
             _backup_bytes(old_bytes)
         self._cfg = cfg

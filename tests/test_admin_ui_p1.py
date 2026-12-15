@@ -210,7 +210,7 @@ def test_live_poll_stop_present():
     # 切离概览页即停；切回概览才启。
     body = _fn_body(src, "async function switchPage(page){",
                     '$$("[data-page]").forEach(button=>button.addEventListener')
-    assert "else{stopLivePoll();}" in body
+    assert "stopLivePoll();" in body
     assert "startLivePoll();" in body
 
 
@@ -218,7 +218,7 @@ def test_live_poll_stops_when_leaving_overview_with_node():
     src = _src()
     live_decl = "let LIVE_TIMER=null;\n"
     start = _fn_body(src, "function startLivePoll(){",
-                     "function renderOverview(){")
+                     "function renderOverview(snapshot){")
     switch = _fn_body(src, "async function switchPage(page){",
                       '$$("[data-page]").forEach(button=>button.addEventListener')
     script = (

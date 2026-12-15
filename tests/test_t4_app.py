@@ -14,6 +14,7 @@ import httpx
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "proxy"))
 
 import app as appmod
+from admin_requests import post_admin
 import config as configmod
 import history as histmod
 import providers
@@ -149,7 +150,7 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         return httpx.Response(200, json={"class": [], "list": []})
 
     async def import_source(self):
-        response = await self.client.post("/v/api/ext/source/import-subscription",
+        response = await post_admin(self.client, "/v/api/ext/source/import-subscription",
                                           json={"text": json.dumps({"sites": [
                                               {"type": 4, "key": "demo", "name": "Test T4", "api": API},
                                               {"type": 3, "name": "Push", "api": "csp_Push"}]})})
@@ -456,12 +457,12 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((data["guid"], data["ts"]), (first, 120))
 
     async def test_import_legacy_entry_and_source_test(self):
-        response = await self.client.post("/v/api/ext/source/import-tvbox", json={
+        response = await post_admin(self.client, "/v/api/ext/source/import-tvbox", json={
             "text": json.dumps({"sites": [{"type": 4, "name": "Other T4",
                                           "api": API + "&site=other"}]})})
         self.assertEqual(response.json()["data"]["t4"]["added"], 1)
         source = next(s for s in self.config.all_sources() if s.get("kind") == "t4")
-        response = await self.client.post("/v/api/ext/source/test", json={"id": source["id"]})
+        response = await post_admin(self.client, "/v/api/ext/source/test", json={"id": source["id"]})
         self.assertTrue(response.json()["data"]["ok"])
         self.assertFalse(any("wd" in r.url.params for r in self.calls))
 

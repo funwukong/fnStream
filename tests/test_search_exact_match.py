@@ -90,10 +90,27 @@ def test_rank_briefs_keeps_stable_order_within_rank():
               {"guid": "c", "title": "庆余年"},
               {"guid": "d", "title": "庆余年2"}]
     out = [b["guid"] for b in appmod._rank_briefs(briefs, "庆余年")]
-    assert out == ["c", "b", "d", "a"]
+    assert out == ["c", "b", "d"]
     # 空词不动原顺序
     assert [b["guid"] for b in appmod._rank_briefs(briefs, "")] == \
         ["a", "b", "c", "d"]
+
+
+def test_search_rank_filters_unrelated_han_character_overlap():
+    import search_rank
+
+    rows = [{"title": "庆余年", "year": "2019", "type_name": "电视剧"},
+            {"title": "庆余年 第二季", "year": "2024", "type_name": "电视剧"},
+            {"title": "爱情公寓", "year": "2010", "type_name": "电视剧"}]
+    assert [row["title"] for row in search_rank.rank(rows, "庆余年")] == [
+        "庆余年", "庆余年 第二季"]
+    dated = [{"title": "孤城", "year": "2020", "type_name": "电视剧"},
+             {"title": "孤城", "year": "2024", "type_name": "电影"}]
+    assert search_rank.rank(dated, "孤城 2024")[0]["year"] == "2024"
+    assert search_rank.rank(dated, "孤城 2024电影")[0]["type_name"] == "电影"
+    assert search_rank.rank([{"title": "戰龍", "alias": "战龙", "type_name": "电影"}],
+                            "战龙")
+    assert search_rank.rank(rows, "  ") == rows
 
 
 def test_has_title_match_threshold():
@@ -164,7 +181,7 @@ def test_online_search_exact_hit_skips_rescue():
     calls, guids = _run_online_search(
         [_brief("g1", "庆余年"), _brief("g2", "爱情公寓")], [])
     assert [c["fast_only"] for c in calls] == [True]
-    assert guids == ["g1", "g2"]
+    assert guids == ["g1"]
 
 
 def test_online_search_rescues_slow_sources_on_miss():
@@ -176,7 +193,7 @@ def test_online_search_rescues_slow_sources_on_miss():
     assert calls[1]["timeout"] is not None
     assert calls[1]["timeout"] <= appmod._SEARCH_RESCUE_BUDGET
     # 补搜到的正片排在模糊结果前面
-    assert guids == ["g3", "g2"]
+    assert guids == ["g3"]
 
 
 def test_online_search_contains_hit_skips_rescue():
@@ -195,7 +212,7 @@ def test_online_search_rescue_can_be_disabled():
     calls, guids = _run_online_search([_brief("g2", "爱情公寓")],
                                       [_brief("g3", "庆余年")], rescue=False)
     assert len(calls) == 1
-    assert guids == ["g2"]
+    assert guids == []
 
 
 def test_online_search_media_library_never_rescues():
@@ -208,7 +225,7 @@ def test_online_search_rescue_error_falls_back_to_fast_results():
     calls, guids = _run_online_search([_brief("g2", "爱情公寓")], [],
                                       slow_exc=RuntimeError("boom"))
     assert len(calls) == 2
-    assert guids == ["g2"]
+    assert guids == []
 
 
 # ---------------------------------------------------------------- 本地兜底

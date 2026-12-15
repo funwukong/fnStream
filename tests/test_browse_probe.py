@@ -18,6 +18,7 @@ from unittest.mock import patch
 import pytest
 
 import app as appmod
+from admin_requests import post_admin
 import config as configmod
 import linepredict
 import providers
@@ -280,11 +281,11 @@ def test_config_endpoint_accepts_browse_probe(tmp_path, monkeypatch):
         with patch.object(appmod, "config", fresh):
             with TestClient(appmod.app,
                             raise_server_exceptions=False) as cli:
-                r = cli.post("/v/api/ext/config",
+                r = post_admin(cli, "/v/api/ext/config",
                              json={"browse_probe": False})
                 assert r.status_code == 200, r.text
                 assert fresh.get().get("browse_probe") is False
-                r = cli.post("/v/api/ext/config",
+                r = post_admin(cli, "/v/api/ext/config",
                              json={"browse_probe": True})
                 assert r.status_code == 200, r.text
                 assert fresh.get().get("browse_probe") is True
@@ -300,7 +301,7 @@ def test_linepredict_config_endpoint_accepts_browse_probe(tmp_path, monkeypatch)
         with patch.object(appmod, "config", fresh):
             with TestClient(appmod.app,
                             raise_server_exceptions=False) as cli:
-                r = cli.post("/v/api/ext/linepredict/config",
+                r = post_admin(cli, "/v/api/ext/linepredict/config",
                              json={"browse_probe": False})
                 assert r.status_code == 200, r.text
                 assert fresh.get().get("browse_probe") is False

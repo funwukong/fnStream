@@ -19,6 +19,7 @@ from fastapi.testclient import TestClient
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "proxy"))
 
 import app as appmod
+from admin_requests import post_admin
 import catalog as catalogmod
 import charts as chartmod
 import config as configmod
@@ -172,7 +173,7 @@ def test_cache_status_and_clear(tmp_path, monkeypatch):
         d = r.json()["data"]
         assert set(d) >= {"titles", "charts", "catalog", "search", "health"}
         assert d["search"]["entries"] == 1
-        r = cli.post("/v/api/ext/cache/clear",
+        r = post_admin(cli, "/v/api/ext/cache/clear",
                      json={"targets": ["search", "charts", "catalog"]})
         assert r.status_code == 200
         assert r.json()["data"]["cleared"] == ["search", "charts", "catalog"]
@@ -188,7 +189,7 @@ def test_cache_clear_health_resets_portrait(tmp_path, monkeypatch):
     sourcehealth.record("k1", True, 0.1)
     assert sourcehealth.snapshot()
     with TestClient(appmod.app, raise_server_exceptions=False) as cli:
-        r = cli.post("/v/api/ext/cache/clear", json={"targets": ["health"]})
+        r = post_admin(cli, "/v/api/ext/cache/clear", json={"targets": ["health"]})
         assert r.status_code == 200
         assert "health" in r.json()["data"]["cleared"]
     assert sourcehealth.snapshot() == {}
@@ -209,7 +210,7 @@ def test_titles_cache_clear_no_real_restart(tmp_path, monkeypatch):
     # 要靠真实线程跑 portal，先 mock 会死锁。
     with TestClient(appmod.app, raise_server_exceptions=False) as cli:
         with patch("threading.Thread") as mock_thread:
-            r = cli.post("/v/api/ext/titles-cache/clear")
+            r = post_admin(cli, "/v/api/ext/titles-cache/clear")
         assert r.status_code == 200
         assert r.json()["code"] == 0
         mock_thread.assert_called_once()
@@ -228,7 +229,8 @@ def test_source_export_only_pure_cms(tmp_path, monkeypatch):
                 "t4": True, "builtin": False}]
     _fresh_env(tmp_path, monkeypatch, sources=sources)
     with TestClient(appmod.app, raise_server_exceptions=False) as cli:
-        r = cli.get("/v/api/ext/source/export")
+        r = cli.get("/v/api/ext/source/export", headers={
+            "x-fnmedia-admin-token": appmod.config.read("admin_token")})
         assert r.status_code == 200
         lst = r.json()["data"]["sources"]
         assert [s["name"] for s in lst] == ["甲站"]
@@ -246,7 +248,7 @@ def test_source_import_file_add_skip_noncms(tmp_path, monkeypatch):
         {"name": "无地址", "api": ""},
     ]}
     with TestClient(appmod.app, raise_server_exceptions=False) as cli:
-        r = cli.post("/v/api/ext/source/import-file", json=payload)
+        r = post_admin(cli, "/v/api/ext/source/import-file", json=payload)
         assert r.status_code == 200
         assert r.json()["data"] == {"added": 1, "skipped": 1,
                                      "ignored_noncms": 2,
@@ -265,7 +267,7 @@ def test_source_import_file_add_skip_noncms(tmp_path, monkeypatch):
 def test_source_import_file_bad_body(tmp_path, monkeypatch):
     _fresh_env(tmp_path, monkeypatch, sources=[])
     with TestClient(appmod.app, raise_server_exceptions=False) as cli:
-        r = cli.post("/v/api/ext/source/import-file", json={"nope": 1})
+        r = post_admin(cli, "/v/api/ext/source/import-file", json={"nope": 1})
         assert r.status_code == 400
         assert r.json()["code"] == 400
 
@@ -273,18 +275,18 @@ def test_source_import_file_bad_body(tmp_path, monkeypatch):
 def test_source_update_endpoint(tmp_path, monkeypatch):
     _fresh_env(tmp_path, monkeypatch, sources=[dict(CMS_A), dict(CMS_B)])
     with TestClient(appmod.app, raise_server_exceptions=False) as cli:
-        r = cli.post("/v/api/ext/source/update",
+        r = post_admin(cli, "/v/api/ext/source/update",
                      json={"id": "custom_aaaa", "name": "甲站新名"})
         assert r.status_code == 200
         assert r.json()["data"]["id"] == "custom_aaaa"
         new_api = "https://a9.example.com/api.php/provide/vod/at/json"
-        r = cli.post("/v/api/ext/source/update",
+        r = post_admin(cli, "/v/api/ext/source/update",
                      json={"id": "custom_aaaa", "name": "甲",
                            "api": new_api})
         assert r.status_code == 200
         assert r.json()["data"]["id"] == \
             configmod.Config.make_custom_id(new_api)
-        r = cli.post("/v/api/ext/source/update",
+        r = post_admin(cli, "/v/api/ext/source/update",
                      json={"id": "no-such", "name": "x"})
         assert r.status_code == 404
 
@@ -311,7 +313,7 @@ def test_source_health_check(tmp_path, monkeypatch):
     with patch.object(providers, "probe_any_source",
                       new=AsyncMock(side_effect=fake_alive)), \
             TestClient(appmod.app, raise_server_exceptions=False) as cli:
-        r = cli.post("/v/api/ext/source/health-check",
+        r = post_admin(cli, "/v/api/ext/source/health-check",
                      json={"auto_disable": False, "auto_disable_risk": False})
         assert r.status_code == 200
         d = r.json()["data"]
@@ -341,7 +343,7 @@ def test_source_health_check_dead_written_to_portrait(tmp_path, monkeypatch):
     with patch.object(providers, "probe_any_source",
                       new=AsyncMock(side_effect=fake_alive)), \
             TestClient(appmod.app, raise_server_exceptions=False) as cli:
-        r = cli.post("/v/api/ext/source/health-check",
+        r = post_admin(cli, "/v/api/ext/source/health-check",
                      json={"auto_disable": False})
         assert r.json()["data"]["dead"] == 1
     snap = sourcehealth.snapshot()
@@ -355,12 +357,12 @@ def test_source_health_check_dead_written_to_portrait(tmp_path, monkeypatch):
 def test_linepredict_config_saves_ttl(tmp_path, monkeypatch):
     _fresh_env(tmp_path, monkeypatch)
     with TestClient(appmod.app, raise_server_exceptions=False) as cli:
-        r = cli.post("/v/api/ext/linepredict/config",
+        r = post_admin(cli, "/v/api/ext/linepredict/config",
                      json={"enabled": True, "max_lines": 2, "ttl_min": 45})
         assert r.status_code == 200
         assert r.json()["data"]["linepredict_ttl_min"] == 45
         assert appmod.config.get()["linepredict_ttl_min"] == 45
         # 越界值钳制，不改默认值语义
-        r = cli.post("/v/api/ext/linepredict/config",
+        r = post_admin(cli, "/v/api/ext/linepredict/config",
                      json={"ttl_min": 9999})
         assert r.json()["data"]["linepredict_ttl_min"] == 120

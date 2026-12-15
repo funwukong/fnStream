@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "proxy"))
 
 import app as appmod  # noqa: E402
+from admin_requests import post_admin
 import live as livemod  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
@@ -57,7 +58,7 @@ def test_install_check_reports_ready(client):
 
 
 def test_acceptance_session_tags_events(client):
-    started = client.post("/v/api/ext/install-check/acceptance/start", json={})
+    started = post_admin(client, "/v/api/ext/install-check/acceptance/start", json={})
     assert started.status_code == 200
     tag = started.json()["data"]["session"]
     assert tag
@@ -86,10 +87,10 @@ def test_report_empty_without_session(client):
 
 
 def test_acceptance_clear_resets(client):
-    client.post("/v/api/ext/install-check/acceptance/start", json={"tag": "t1"})
+    post_admin(client, "/v/api/ext/install-check/acceptance/start", json={"tag": "t1"})
     livemod.record("TV-UA", "127.0.0.1", "GET", "/v/api/v1/play/info",
                    "", 200, "local", title="片", stage="play")
-    cleared = client.post("/v/api/ext/install-check/acceptance/clear", json={})
+    cleared = post_admin(client, "/v/api/ext/install-check/acceptance/clear", json={})
     assert cleared.status_code == 200
     assert cleared.json()["data"] is True
     assert livemod.acceptance_session() == ""

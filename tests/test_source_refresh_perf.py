@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 
 import pytest
+from admin_requests import post_admin
 
 PROXY = Path(__file__).resolve().parents[1] / "proxy"
 if str(PROXY) not in sys.path:
@@ -24,10 +25,8 @@ if str(PROXY) not in sys.path:
 
 # ---------------- 1. 刷新端点 ----------------
 
-def _client(monkeypatch, token="t0k"):
+def _client():
     """用真实 app 做测试客户端：admin 鉴权在 app 层包装，不能只挂 router。"""
-    import os
-    monkeypatch.setenv("FNMEDIA_ADMIN_TOKEN", token)
     import app as appmod
     from fastapi.testclient import TestClient
     return TestClient(appmod.app), appmod
@@ -35,9 +34,8 @@ def _client(monkeypatch, token="t0k"):
 
 def test_refresh_endpoint_returns_full_snapshot(monkeypatch):
     """刷新端点：一次调用返回源列表 + 计数 + 健康 + 路由 + 耗时。"""
-    cl, _ = _client(monkeypatch)
-    r = cl.post("/v/api/ext/source/refresh", json={"scope": "routes"},
-                headers={"X-Admin-Token": "t0k"})
+    cl, _ = _client()
+    r = post_admin(cl, "/v/api/ext/source/refresh", json={"scope": "routes"})
     assert r.status_code == 200
     d = r.json()
     assert d["code"] == 0
@@ -60,7 +58,7 @@ def test_refresh_endpoint_returns_full_snapshot(monkeypatch):
 
 def test_refresh_does_not_block_on_slow_routes(monkeypatch):
     """路由重建慢时必须快速返回，并把结果标记为后台进行中。"""
-    cl, appmod = _client(monkeypatch)
+    cl, appmod = _client()
     import catalog
     import admin_api
 
@@ -75,9 +73,8 @@ def test_refresh_does_not_block_on_slow_routes(monkeypatch):
     # 后台补跑的任务别真去跑网络
     monkeypatch.setattr(admin_api, "_schedule_routes_refresh", lambda: None)
     t0 = time.perf_counter()
-    r = cl.post("/v/api/ext/source/refresh",
-                json={"scope": "routes", "routes_timeout": 0.2},
-                headers={"X-Admin-Token": "t0k"})
+    r = post_admin(cl, "/v/api/ext/source/refresh",
+                   json={"scope": "routes", "routes_timeout": 0.2})
     elapsed = time.perf_counter() - t0
     assert r.status_code == 200
     routes = r.json()["data"]["routes"]

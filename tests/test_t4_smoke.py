@@ -21,6 +21,7 @@ import httpx
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "proxy"))
 
 import app as appmod
+from admin_requests import post_admin
 import config as configmod
 import history as histmod
 import store as storemod
@@ -134,7 +135,7 @@ class T4SmokeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_full_flow_search_detail_stream_play(self):
         # 1) 订阅导入 T4 源
-        r = await self.client.post("/v/api/ext/source/import-subscription", json={
+        r = await post_admin(self.client, "/v/api/ext/source/import-subscription", json={
             "text": json.dumps({"sites": [{"type": 4, "name": "冒烟T4",
                                            "api": self.api}]})})
         self.assertEqual(r.status_code, 200, r.text)

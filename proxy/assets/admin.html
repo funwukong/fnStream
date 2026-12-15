@@ -428,6 +428,7 @@ html[data-hide-score] .qbadge{font-size:10px}
   <div class="card-title">🔑 管理登录</div>
   <p class="card-sub">写操作（改配置、删源、清缓存、更新等）须先登录。首次登录：点“生成令牌”取令牌，复制后粘贴登录（登录成功后该入口即关闭）；之后取令牌请登录后在下方“管理令牌”卡片点“显示 / 复制当前令牌”。只读浏览不需要登录。</p>
   <div class="stack sm">
+    <label class="row sm"><input type="checkbox" id="adminRemember" checked/>记住此设备 30 天（只保存登录会话，不保存令牌）</label>
     <div class="row"><input type="password" id="adminLoginToken" placeholder="粘贴管理令牌" style="flex:1" autocomplete="off"/>
       <button class="small" onclick="adminLogin()">登录</button>
       <button class="small" onclick="hideAdminLogin()">仅查看</button></div>
@@ -542,6 +543,7 @@ html[data-hide-score] .qbadge{font-size:10px}
           <div class="stat"><div class="n" id="ovCatN">-</div><div class="l">海量库可用类目</div></div>
         </div>
         <div class="hint" id="ovHotMeta"></div>
+        <div class="hint" id="ovCatalogMeta" role="status"></div>
       </div>
 
     </section>
@@ -907,11 +909,12 @@ html[data-hide-score] .qbadge{font-size:10px}
           <button class="small" onclick="idjBulkToggle(false)">筛选内全部停用</button>
         </div>
         <div class="btn-row" style="margin-top:6px;flex-wrap:wrap">
-          <button class="small" onclick="idjHealthProbe()">健康探测</button>
+          <button class="small" id="idjProbeBtn" onclick="idjHealthProbe()">健康探测</button>
           <button class="small" onclick="idjDisableUnhealthy()">停用不健康插件</button>
           <button class="small" onclick="idjDedupe()">清理重复插件</button>
           <button class="small" id="idjClearStandaloneBtn" onclick="idjClearStandalone()">一键取消全部独立库</button>
         </div>
+        <div class="hint" id="idjProbeMsg" role="status"></div>
         <div id="idjMgmt"><div class="muted sm">导入后自动显示；可在下方启用/停用或删除。</div></div>
       </div>
       <!-- <<< PRIVATE:IDJ -->
@@ -1288,7 +1291,7 @@ html[data-hide-score] .qbadge{font-size:10px}
             <button class="small" onclick="testAdminToken()">验证令牌</button></div>
           <div id="tokTestMsg" class="hint"></div>
           <div class="btn-row"><button class="small danger" onclick="rotateAdminToken()">重新生成令牌</button>
-            <button class="small" onclick="adminLogout()">退出登录（清除本机保存的令牌）</button></div>
+            <button class="small" onclick="adminLogout()">退出登录（清除本机登录会话）</button></div>
         </div>
       </div>
 
@@ -1386,15 +1389,25 @@ function toast(m,kind){const t=$("toast");t.textContent=m;t.className="show "+(k
 function esc(s){return String(s==null?"":s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));}
 async function jget(p,timeoutMs){const ctrl=new AbortController();
   const t=setTimeout(()=>ctrl.abort(),timeoutMs||15000);
-  try{const r=await fetch(p,{signal:ctrl.signal});if(!r.ok)throw new Error(p+" "+r.status);return r.json();}
+  const protectedRead=p==="/v/api/ext/source/export"||p==="/v/api/ext/catvod/credentials";
+  const headers=protectedRead||p==="/v/api/ext/admin/token"?{"x-fnmedia-ui":"1"}:{};
+  try{const r=await fetch(p,{signal:ctrl.signal,headers});
+    if(protectedRead&&r.status===401)showAdminLogin("请重新登录管理页");
+    if(!r.ok)throw new Error(p+" "+r.status);return r.json();}
   finally{clearTimeout(t);}}
 /* ---------- 管理令牌（P0-2：写接口须带令牌，见后端 _require_admin_write） ---------- */
-function adminToken(){try{return window.localStorage.getItem("fnmedia_admin_token")||"";}catch(e){return "";}}
-function setAdminToken(v){try{if(v)window.localStorage.setItem("fnmedia_admin_token",v);else window.localStorage.removeItem("fnmedia_admin_token");}catch(e){}}
+function adminToken(){return "";}
+function setAdminToken(v){}
 function showAdminLogin(msg){const w=$("adminLoginWrap");if(w)w.style.display="";const m=$("adminLoginMsg");if(m&&msg)m.textContent=msg;const inp=$("adminLoginToken");if(inp)inp.focus();}
 function hideAdminLogin(){const w=$("adminLoginWrap");if(w)w.style.display="none";}
-document.addEventListener("DOMContentLoaded",()=>{if(!adminToken())showAdminLogin("首次使用请先登录：令牌在 NAS 的 state/config.json（admin_token 字段）或服务日志首次生成的那一行。");});
-async function jpost(p,b){const r=await fetch(p,{method:"POST",headers:{"Content-Type":"application/json","x-fnmedia-admin-token":adminToken()},
+document.addEventListener("DOMContentLoaded",async()=>{
+  try{
+    const r=await fetch('/v/api/ext/admin/token',{headers:{'x-fnmedia-ui':'1'}});
+    if(r.ok&&(await r.json()).data?.signed_in){hideAdminLogin();return;}
+  }catch(e){console.debug('管理会话检查失败',e);}
+  showAdminLogin("首次使用请先登录：令牌在 NAS 的 state/config.json（admin_token 字段）或服务日志首次生成的那一行。");
+});
+async function jpost(p,b){const r=await fetch(p,{method:"POST",headers:{"Content-Type":"application/json","x-fnmedia-ui":"1"},
   body:JSON.stringify(b||{})});const j=await r.json();if(j&&j.code===401)showAdminLogin(j.msg||"需要管理令牌登录");return j;}
 
 /* ---------- 外观与导航 ---------- */
@@ -1487,8 +1500,9 @@ async function switchPage(page){
   });
   window.scrollTo(0,0);
   if(page==="overview"){renderOverview();startLivePoll();}
-  else{stopLivePoll();}
-  if(page==="library"){loadLibs().then(renderLibrary);}
+  else{stopLivePoll();clearTimeout(catalogTimer);}
+  if(typeof hgdjTimer!=="undefined")clearTimeout(hgdjTimer);
+  if(page==="library"){loadLibs().then(renderLibrary);if(typeof pollHgdj==="function")pollHgdj();}
   if(page==="search"){try{loadAdfilter();}catch(e){}try{renderAdvanced();}catch(e){}try{loadCacheMemory();
   loadAutoCacheClear();}catch(e){}try{loadPosterDisk();}catch(e){}}
   if(page==="sources"){try{renderQuality();}catch(e){}try{loadHealth();}catch(e){}try{initSrcProxy();}catch(e){}}
@@ -1599,7 +1613,7 @@ document.addEventListener("DOMContentLoaded",()=>{
     btn.disabled=true;btn.textContent="开始更新…";
     try{
       const rr=await fetch("/v/api/ext/update/now",{method:"POST",
-        headers:{"Content-Type":"application/json","x-fnmedia-admin-token":adminToken()},
+        headers:{"Content-Type":"application/json","x-fnmedia-ui":"1"},
         body:JSON.stringify({confirm:true})});
       const r=await rr.json();
       if(r.code!==0){alert(r.msg||"更新启动失败");btn.disabled=false;loadUpdate(true);return;}
@@ -1634,9 +1648,10 @@ function fmtTokAge(sec){
 }
 async function loadAdminToken(){
   const ageEl=$("tokAge");if(!ageEl)return;
-  const rb=$("tokRevealBtn");if(rb)rb.style.display=adminToken()?"":"none";
+  const rb=$("tokRevealBtn");if(rb)rb.style.display="none";
   try{
     const r=await jget("/v/api/ext/admin/token");const d=r.data||r;
+    if(rb)rb.style.display=d.signed_in?"":"none";
     $("tokMask").textContent=d.masked||"(未配置)";
     $("tokBits").textContent=d.length?("共 "+d.length+" 字符 · 约 "+d.bits+" 位"):"";
     let age=fmtTokAge(d.age_seconds);
@@ -1655,7 +1670,13 @@ async function loadAdminToken(){
 async function rotateAdminToken(){
   if(!confirm("将重新生成管理令牌（256 位）。\n\n旧令牌在宽限期（默认 24 小时）内仍可用，之后失效。\n新令牌只在成功后显示一次，请立即复制保存。\n\n确定重新生成？"))return;
   try{
-    const r=await jpost("/v/api/ext/admin/token/rotate",{token:adminToken(),confirm:true});
+    let currentToken=$('adminLoginToken').value||$('tokCur').value||'';
+    if(!currentToken){
+      const shown=await jpost('/v/api/ext/admin/token/reveal',{});
+      currentToken=shown.data?.token||'';
+    }
+    if(!currentToken){toast('无法取得当前令牌，请重新登录','fail');return;}
+    const r=await jpost("/v/api/ext/admin/token/rotate",{token:currentToken,confirm:true,remember:$('adminRemember').checked});
     if(r.code!==0){toast(r.msg||"重新生成失败","fail");return;}
     if(r.data.new_token)setAdminToken(r.data.new_token);
     const w=$("tokNewWrap");w.style.display="";
@@ -1689,8 +1710,8 @@ async function testAdminToken(){
   const v=($("tokTest").value||"").trim();const m=$("tokTestMsg");
   if(!v){m.textContent="请先粘贴令牌。";return;}
   try{
-    const r=await jpost("/v/api/ext/admin/login",{token:v});
-    if(r.code===0){m.textContent="✅ 令牌有效"+(r.data&&r.data.via==="grace"?"（宽限期内旧令牌）":"")+"，已保存为本次登录令牌。";setAdminToken(v);hideAdminLogin();$("tokTest").value="";}
+    const r=await jpost("/v/api/ext/admin/login",{token:v,remember:$('adminRemember').checked});
+    if(r.code===0){m.textContent="✅ 令牌有效"+(r.data&&r.data.via==="grace"?"（宽限期内旧令牌）":"")+"。";hideAdminLogin();$("tokTest").value="";}
     else{m.textContent="❌ "+(r.msg||"令牌不正确")
       +(r.data&&r.data.retry_after_seconds?("，请 "+r.data.retry_after_seconds+" 秒后再试"):"");}
     loadAdminToken();
@@ -1700,12 +1721,12 @@ async function adminLogin(){
   const v=($("adminLoginToken").value||"").trim();const m=$("adminLoginMsg");
   if(!v){m.textContent="请先粘贴令牌。";return;}
   try{
-    const r=await jpost("/v/api/ext/admin/login",{token:v});
-    if(r.code===0){setAdminToken(v);$("adminLoginToken").value="";hideAdminLogin();toast("登录成功");loadAdminToken();}
+    const r=await jpost("/v/api/ext/admin/login",{token:v,remember:$('adminRemember').checked});
+    if(r.code===0){$("adminLoginToken").value="";hideAdminLogin();toast("登录成功");loadAdminToken();}
     else{m.textContent="❌ "+(r.msg||"令牌不正确")+(r.data&&r.data.retry_after_seconds?("，请 "+r.data.retry_after_seconds+" 秒后再试"):"");}
   }catch(e){m.textContent="验证失败："+e.message;}
 }
-function adminLogout(){setAdminToken("");showAdminLogin("已退出登录，写操作须重新登录。");}
+async function adminLogout(){await jpost('/v/api/ext/admin/login',{logout:true});showAdminLogin("已退出登录，写操作须重新登录。");}
 async function setupAdminToken(){
   const w=$("adminSetupWrap");const inp=$("adminSetupToken");
   if(w&&w.style.display!=="none"&&inp&&inp.value){inp.select();return;}
@@ -1871,11 +1892,40 @@ async function copyDiagnosis(){
 function startLivePoll(){ if(LIVE_TIMER)return; LIVE_TIMER=setInterval(loadLive,5000); loadLive(); }
 function stopLivePoll(){ if(LIVE_TIMER){clearInterval(LIVE_TIMER);LIVE_TIMER=null;} }
 
-async function loadRuntimeDiagnostics(){
+let catalogTimer;
+function renderCatalogStatus(status){
+  clearTimeout(catalogTimer);
+  const catalog=status.catalog||{}, categories=Object.values(catalog.categories||{});
+  const available=categories.filter(category=>category.routes>0).length;
+  $("ovCatN").textContent=available+"/"+categories.length;
+  const enabled=(status.config||{}).catalog_library_enabled!==false;
+  const warming=status.startup_prewarm||status.catalog_prewarm;
+  $("ovCatalogMeta").textContent=!enabled?"海量库已关闭":catalog.refreshing?"正在更新分类路由，已有内容可继续浏览":
+    warming?"正在预热首屏，部分分类可能稍后显示":available?"分类路由可用，最近更新于 "+fmtTs(catalog.updated_at):"暂无可用分类";
+  if(enabled&&(catalog.refreshing||warming)&&$("page-overview").classList.contains("active")){
+    catalogTimer=setTimeout(pollCatalogStatus,5000);
+  }
+}
+async function pollCatalogStatus(){
+  if(!$("page-overview").classList.contains("active"))return;
+  try{
+    const progress=await jget("/v/api/ext/status?catalog_only=true");
+    if(!$("page-overview").classList.contains("active"))return;
+    if(!progress.catalog)throw new Error();
+    renderCatalogStatus(progress);
+    if(STATUS)STATUS.catalog=progress.catalog;
+    $("ovLibs").innerHTML=libCards(STATUS?.charts?.counts||{},progress.catalog.categories||{});
+    if(!progress.catalog.refreshing&&!progress.startup_prewarm&&!progress.catalog_prewarm)loadRuntimeDiagnostics();
+  }catch(error){$("ovCatalogMeta").textContent="暂时无法读取分类进度，请刷新诊断";}
+}
+async function loadRuntimeDiagnostics(snapshot){
   const box=$("runtimeDiagnostics");if(!box)return;
   try{
-    const r=await jget("/v/api/ext/status");
-    const d=(r&&r.data)||{}, metrics=d.search_metrics||{}, sources=metrics.sources||{};
+    const r=snapshot||await jget("/v/api/ext/status");
+    const d=r.data||r, metrics=d.search_metrics||{}, sources=metrics.sources||{};
+    renderCatalogStatus(d);
+    if(STATUS)Object.assign(STATUS,{catalog:d.catalog,charts:d.charts,startup_prewarm:d.startup_prewarm,catalog_prewarm:d.catalog_prewarm});
+    $("ovLibs").innerHTML=libCards((d.charts||{}).counts||{},(d.catalog||{}).categories||{});
     const pansou=d.pansou_metrics||{};
     const rows=Object.entries(sources).sort((a,b)=>(b[1].calls||0)-(a[1].calls||0)).slice(0,20);
     const tasks=d.background_tasks||[], hist=d.background_task_history||[];
@@ -1890,8 +1940,8 @@ async function loadRuntimeDiagnostics(){
   }catch(e){box.textContent="读取运行诊断失败："+e.message;}
 }
 
-function renderOverview(){
-  loadRuntimeDiagnostics();
+function renderOverview(snapshot){
+  loadRuntimeDiagnostics(snapshot);
   if(!STATUS)return;
   const c=STATUS.charts&&STATUS.charts.counts||{};
   const hotN=(c.movie||0)+(c.tv||0)+(c.anime||0)+(c.variety||0);
@@ -1899,7 +1949,7 @@ function renderOverview(){
   $("ovCacheN").textContent=STATUS.cached_titles||0;
   $("ovHotN").textContent=hotN;
   const cats=(STATUS.catalog&&STATUS.catalog.categories)||{};
-  $("ovCatN").textContent=Object.values(cats).filter(x=>x.routes>0).length+"/4";
+  renderCatalogStatus(STATUS);
   $("ovHotMeta").textContent=(STATUS.charts&&STATUS.charts.refreshing?"正在刷新…":"最近刷新："+fmtTs(STATUS.charts&&STATUS.charts.updated_at))
     +` · 电影${c.movie||0}/剧${c.tv||0}/动漫${c.anime||0}/综艺${c.variety||0}`
     +(STATUS.charts&&STATUS.charts.last_error?(" · "+STATUS.charts.last_error):"");
@@ -2096,7 +2146,7 @@ function renderLibrary(){
         .map(([k,ic,t,n])=>`<div class="lib"><div class="ic">${ic}</div><div><div class="t">${t}</div><div class="c">${n} 条</div></div></div>`).join("");
     $("catLibs").innerHTML=[["movie","🌐海量电影"],["tv","🌐海量剧集"],["anime","🌐海量动漫"],["variety","🌐海量综艺"]]
       .map(([k,t])=>{const n=(cats[k]||{}).routes||0;
-        return `<div class="lib"><div class="ic">🌐</div><div><div class="t">${t}</div><div class="c">${n?("路由 "+n):"建库中…"}</div></div></div>`;}).join("");
+        return `<div class="lib"><div class="ic">🌐</div><div><div class="t">${t}</div><div class="c">${n?("路由 "+n):STATUS.catalog?.refreshing?"建库中…":"暂无可用分类"}</div></div></div>`;}).join("");
   }
   $("hotStatus").textContent=(STATUS.charts&&STATUS.charts.refreshing?"正在后台刷新榜单…":"最近刷新："+fmtTs(STATUS.charts&&STATUS.charts.updated_at))
     +` · 数据源 ${(STATUS.charts&&STATUS.charts.provider_ok)||0}/${(STATUS.charts&&STATUS.charts.provider_total)||0}`
@@ -2131,7 +2181,17 @@ async function saveWelfareCfg(){
   if(r.code===0){Object.assign(CFG,body);toast(body.welfare_library_enabled?"已启用福利库":"已关闭福利库");}
   else toast(r.msg||"保存失败","fail");
 }
+let hgdjTimer;
+async function pollHgdj(){
+  if(!$('page-library').classList.contains('active')||!STATUS?.hgdj?.enabled)return;
+  try{
+    const data=await jget('/v/api/ext/status?catalog_only=true',5000);
+    STATUS.hgdj_refresh=data.hgdj_refresh;
+  }catch(err){console.debug('红果进度读取失败',err);}
+  renderHgdjStatus();
+}
 function renderHgdjStatus(){
+  clearTimeout(hgdjTimer);
   const el=$("hgdjStatus");if(!el)return;
   const h=(STATUS&&STATUS.hgdj)||null;
   if(!h){el.textContent="";return;}
@@ -2139,7 +2199,15 @@ function renderHgdjStatus(){
   const mb=(e.cache_bytes||0)/1048576;
   const parts=[];
   parts.push(h.enabled?(e.running?"引擎运行中":"引擎未运行（打开媒体库列表或稍候刷新）"):"已关闭");
-  if(h.library_total)parts.push("库内 "+h.library_total+" 部");
+  const progress=STATUS.hgdj_refresh||{};
+  const count=progress.library_total??h.library_total;
+  if(count)parts.push("已缓存 "+count+" 部");
+  const stage={starting:'启动中',cached:'已复用缓存',latest:'获取最新片单',backfill:'后台补充分类',completed:'建库完成',partial:'部分分类未完成，已保留缓存',failed:'建库失败，请检查引擎'}[progress.stage];
+  if(h.enabled&&stage){
+    const fraction=progress.refreshing&&progress.total?` ${progress.done}/${progress.total}`:'';
+    parts.push(`${stage}${fraction} · ${progress.elapsed_seconds} 秒`);
+    if(progress.refreshing&&$('page-library').classList.contains('active'))hgdjTimer=setTimeout(pollHgdj,4000);
+  }
   parts.push("解密缓存 "+mb.toFixed(0)+" MB / "+(e.cache_files||0)+" 集");
   if(e.cache_max_mb)parts.push("上限 "+e.cache_max_mb+" MB");
   if(h.enabled&&!e.node)parts.push("⚠️ 未找到 Node 运行时，可点「一键补装 Node」或在应用中心装 Node.js v24");
@@ -2192,7 +2260,8 @@ async function installHgdjNode(){
 }
 async function refreshHgdjLib(){
   const r=await jpost("/v/api/ext/hgdj/refresh",{});
-  toast(r.code===0?"已开始重新建库，稍候刷新页面看数量":(r.msg||"启动失败"),r.code===0?"ok":"fail");
+  if(r.code===0){STATUS.hgdj_refresh=r.data;renderHgdjStatus();}
+  toast(r.code===0?"后台建库中，进度将自动更新":(r.msg||"启动失败"),r.code===0?"ok":"fail");
 }
 function renderAdvanced(){
   if(!CFG)return;
@@ -3014,6 +3083,7 @@ async function loadIdjPlugins(){
     if(r.code!==0){box.innerHTML='<div class="hint">加载失败</div>';return;}
     const d=r.data||{};
     IDJ_PLUGS=d.plugins||[];IDJ_SUBS=d.subscriptions||[];
+    renderIdjProbe(d.probe);
     const btn=$("idjClearStandaloneBtn");
     if(btn)btn.textContent="一键取消全部独立库"+(d.standalone_count?"（当前 "+d.standalone_count+" 个）":"");
     renderIdjSubs();renderIdjPlugins();
@@ -3047,16 +3117,34 @@ async function idjBulkToggle(on){
   if(r.code===0){toast("已"+(on?"启用":"停用")+" "+((r.data||{}).done??keys.length)+" 个");await Promise.all([loadStatus(),loadIdjPlugins()]);}
   else toast(r.msg||"操作失败","fail");
 }
-async function idjHealthProbe(){
-  const msg=$("idjImportMsg");msg.innerHTML='<span class="muted sm">正在逐个探测插件健康（串行，最多约 90 秒）…</span>';
+let idjProbeTimer;
+function renderIdjProbe(probe={}){
+  clearTimeout(idjProbeTimer);
+  const running=probe.state==="running",msg=$("idjProbeMsg");
+  $("idjProbeBtn").disabled=running;
+  if(running){
+    msg.textContent=probe.total?`正在探测插件 ${probe.done}/${probe.total}`:"正在准备探测…";
+    idjProbeTimer=setTimeout(pollIdjProbe,2000);
+  }else if(probe.state==="completed"){
+    msg.textContent=`探测完成，正常 ${probe.ok_count} 个，失败 ${probe.fail_count} 个，跳过 ${probe.skipped_count} 个`;
+  }else msg.textContent=probe.state==="failed"?"探测失败，请重试":probe.state==="cancelled"?"探测已取消":"";
+}
+async function pollIdjProbe(){
+  if(!$("page-importsub").classList.contains("active"))return;
   try{
-    const r=await jpost("/v/api/ext/idj/health-probe",{});
-    if(r.code!==0){msg.innerHTML='<span class="hint" style="color:var(--danger)">探测失败：'+esc(r.msg||"")+'</span>';return;}
-    const d=r.data||{};
-    msg.innerHTML='健康探测完成：正常 '+(d.ok_count??0)+' 个，失败 '+(d.fail_count??0)+' 个'
-      +((d.skipped||[]).length?'，预算内未探 '+(d.skipped||[]).length+' 个（再点一次继续）':'');
-    await loadIdjPlugins();
-  }catch(e){msg.innerHTML='<span class="hint" style="color:var(--danger)">探测出错：'+esc(String(e))+'</span>';}
+    const result=await jget("/v/api/ext/idj/status?probe_only=true");
+    const probe=result.data.probe;
+    renderIdjProbe(probe);
+    if(probe.state!=="running")await loadIdjPlugins();
+  }catch(error){$("idjProbeMsg").textContent="暂时无法读取进度，请刷新列表";$("idjProbeBtn").disabled=false;}
+}
+async function idjHealthProbe(){
+  $("idjProbeBtn").disabled=true;
+  try{
+    const result=await jpost("/v/api/ext/idj/health-probe",{background:true});
+    if(result.code!==0)throw new Error(result.msg||"无法启动探测");
+    renderIdjProbe(result.data);
+  }catch(error){$("idjProbeMsg").textContent=error.message;$("idjProbeBtn").disabled=false;}
 }
 async function idjDisableUnhealthy(){
   if(!confirm("停用全部最近一次调用失败的插件？"))return;
@@ -3711,12 +3799,14 @@ async function init(){
   // >>> PRIVATE:CATVOD
   if(document.getElementById("page-xiaoya"))loadPriv();
   // <<< PRIVATE:CATVOD
-  renderOverview();
+  renderOverview(STATUS);
   loadWhoami();
   startLivePoll();
 }
 $("liveClear").addEventListener("click",async e=>{e.preventDefault();
-  try{await fetch("/v/api/ext/live/clear",{method:"POST"});await loadLive();toast("已清空实时记录");}catch(_){}});
+  try{const result=await jpost("/v/api/ext/live/clear",{});
+    if(result.code!==0)throw new Error(result.msg||"清空失败");
+    await loadLive();toast("已清空实时记录");}catch(error){toast(error.message,"fail");}});
 $("liveCopy").addEventListener("click",e=>{e.preventDefault();copyDiagnosis();});
 $("kwAdd").addEventListener("keydown",e=>{if(e.key==="Enter"){e.preventDefault();addKw();}});
 $("kw").addEventListener("input",()=>{clearTimeout(window._t);window._t=setTimeout(loadOnline,250);});

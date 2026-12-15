@@ -31,6 +31,7 @@ import httpx
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "proxy"))
 
 import app as appmod
+from admin_requests import post_admin
 import config as configmod
 import history as histmod
 import inject as injmod
@@ -215,7 +216,7 @@ class HttpCorePathsTests(unittest.IsolatedAsyncioTestCase):
     # ---------- 夹具 ----------
 
     async def _import_t4(self):
-        r = await self.client.post("/v/api/ext/source/import-subscription", json={
+        r = await post_admin(self.client, "/v/api/ext/source/import-subscription", json={
             "text": json.dumps({"sites": [{"type": 4, "name": "核心T4",
                                            "api": self.fake.api}]})})
         self.assertEqual(r.status_code, 200, r.text)
@@ -526,7 +527,7 @@ class HttpCorePathsTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_extension_service_switch_defaults_on_and_bypasses_plugin_when_off(self):
         self.assertIs(self.config.get()["extension_enabled"], True)
-        off = await self.client.post("/v/api/ext/config", json={
+        off = await post_admin(self.client, "/v/api/ext/config", json={
             "extension_enabled": False})
         self.assertEqual(off.status_code, 200, off.text)
         self.assertIs(self.config.get()["extension_enabled"], False)
@@ -540,7 +541,7 @@ class HttpCorePathsTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(appmod.catalog, "refresh_routes", new=AsyncMock(return_value={})) as routes, \
                 patch.object(appmod.chart_cache, "refresh", new=AsyncMock(return_value={})) as charts:
-            on = await self.client.post("/v/api/ext/config", json={
+            on = await post_admin(self.client, "/v/api/ext/config", json={
                 "extension_enabled": True})
             # 网络刷新已移到后台任务：本次请求只做内存 reset 并立即返回。
             self.assertEqual(on.status_code, 200, on.text)
@@ -565,7 +566,7 @@ class HttpCorePathsTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(appmod.catalog, "refresh_routes", new=slow_routes), \
                 patch.object(appmod.chart_cache, "refresh", new=AsyncMock(return_value={})):
             started = time.monotonic()
-            on = await self.client.post("/v/api/ext/config", json={
+            on = await post_admin(self.client, "/v/api/ext/config", json={
                 "extension_enabled": True})
             elapsed = time.monotonic() - started
         self.assertEqual(on.status_code, 200, on.text)

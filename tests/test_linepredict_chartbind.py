@@ -15,6 +15,7 @@ import pytest
 import chartbind
 import linepredict
 import app as appmod
+from admin_requests import post_admin
 from config import config
 
 
@@ -158,7 +159,7 @@ def test_linepredict_endpoints():
         assert data["config"]["enabled"] is True
         assert data["config"]["prewarm_mode"] == "realtime"
         assert "chart_bindings" in data["config"]
-        r = cli.post("/v/api/ext/linepredict/reset")
+        r = post_admin(cli, "/v/api/ext/linepredict/reset")
         assert r.status_code == 200
         assert linepredict.count() == 0
 

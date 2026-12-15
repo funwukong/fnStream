@@ -20,6 +20,7 @@ from fastapi.testclient import TestClient
 
 import admin_auth
 import app as appmod
+from admin_requests import post_admin
 import config as config_mod
 
 ADMIN_API = Path(__file__).resolve().parent.parent / "proxy" / "admin_api.py"
@@ -42,12 +43,15 @@ WHITELIST = {
     "skip_outro_enabled", "skip_outro_seconds",
     "pan_cache_cleanup_enabled", "pan_cache_ttl_hours",
     "pan_cache_ttl_days", "update_proxy", "updater_include_prerelease",
+    "tmdb_enabled", "tmdb_language", "tmdb_timeout", "tmdb_api_key",
     "pansou_enabled", "pansou_url", "pansou_cloud_types",
     "pansou_src", "pansou_timeout", "pansou_limit",
     "pan_lib_enabled",
     "poster_mirror_hosts",
     "source_sort_mode", "source_user_order",
     "auto_cache_clear_enabled", "auto_cache_clear_hours",
+    "follow_enabled", "source_health_enabled", "domain_heal_enabled",
+    "metadata_enabled", "related_enabled",
     # 内存缓存预算（v1.2.6）：档位 + 四个 _mb 键
     "cache_budget_profile", "agg_cache_mb", "playlist_cache_mb",
     "hls_reg_cache_mb", "poster_cache_mb", "poster_disk_cache_mb",
@@ -99,14 +103,13 @@ NOT_WRITABLE = {
     # v1→v2 自动翻转标记（P1-B2）：迁移内部维护，用户改 acl 默认时
     # save() 清掉，无管理端写入口
     "acl_v2_auto",
-    # P2 功能开关：只有读端门控，无管理端写入口（默认即策略）
-    "source_health_enabled", "domain_heal_enabled", "auto_best_source",
-    "follow_enabled", "metadata_enabled", "related_enabled",
+    # P2 功能开关：只有读端门控，无管理端写入口。
+    "auto_best_source",
     # 域名自愈备用表：只有 heal 端点读取，无管理端写入口
     "source_domain_backups",
     # （红果剧场三键已移入 WHITELIST：管理页开关/地址/缓存上限）
-    # TMDB元数据：默认关闭，API Key只从环境变量注入，不能通过配置接口写入。
-    "tmdb_enabled", "tmdb_language", "tmdb_timeout", "tmdb_api_base", "tmdb_image_base", "tmdb_api_key",
+    # TMDB 接口地址为内部默认值，不由管理端改写。
+    "tmdb_api_base", "tmdb_image_base",
     # 标题缓存性能调参：无管理端写入口，改动需改代码/默认值
     "titles_cache_max_entries", "titles_cache_max_mb",
     "titles_flush_debounce",
@@ -136,6 +139,24 @@ def _extract_allowed_and_boolnorm() -> tuple[set[str], set[str]]:
                     and isinstance(node.value.func, ast.Name)
                     and node.value.func.id == "bool"):
                 boolnorm.add(tgt.slice.value)
+        if isinstance(node, ast.For) and isinstance(node.target, ast.Name) \
+                and node.target.id == "_bk" and isinstance(node.iter, ast.Tuple):
+            keys = {elt.value for elt in node.iter.elts
+                    if isinstance(elt, ast.Constant) and isinstance(elt.value, str)}
+            for child in ast.walk(node):
+                if not isinstance(child, ast.Assign) or len(child.targets) != 1:
+                    continue
+                target = child.targets[0]
+                value = child.value
+                if (isinstance(target, ast.Subscript)
+                        and isinstance(target.value, ast.Name)
+                        and target.value.id == "patch"
+                        and isinstance(target.slice, ast.Name)
+                        and target.slice.id == "_bk"
+                        and isinstance(value, ast.Call)
+                        and isinstance(value.func, ast.Name)
+                        and value.func.id == "bool"):
+                    boolnorm |= keys
         if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
             call = node.value
             if (isinstance(call.func, ast.Attribute)
@@ -209,7 +230,7 @@ def test_whitelist_bool_key_normalized_end_to_end(
     cfg = _fresh_env(tmp_path, monkeypatch)
     with TestClient(appmod.app, raise_server_exceptions=False) as cli:
         for raw, want in ((0, False), ("", False), (1, True)):
-            r = cli.post("/v/api/ext/config", json={key: raw})
+            r = post_admin(cli, "/v/api/ext/config", json={key: raw})
             assert r.status_code == 200 and r.json()["code"] == 0, (key, raw)
             got = cfg.get()[key]
             assert got is want, (key, raw, got)
@@ -219,9 +240,9 @@ def test_non_whitelist_key_is_ignored(tmp_path, monkeypatch):
     """白名单外的键即使 POST 也不落盘（分类表 NOT_WRITABLE/DEDICATED 的约束）。"""
     cfg = _fresh_env(tmp_path, monkeypatch)
     with TestClient(appmod.app, raise_server_exceptions=False) as cli:
-        r = cli.post("/v/api/ext/config",
-                     json={"source_health_enabled": False,
+        r = post_admin(cli, "/v/api/ext/config",
+                     json={"auto_best_source": False,
                            "config_version": 99})
         assert r.status_code == 200 and r.json()["code"] == 0
-    assert cfg.get()["source_health_enabled"] is True
+    assert cfg.get()["auto_best_source"] is True
     assert cfg.get()["config_version"] == config_mod.CONFIG_VERSION

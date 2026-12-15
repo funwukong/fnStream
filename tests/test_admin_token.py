@@ -319,9 +319,10 @@ def test_admin_rotate_requires_confirm_and_old_token_in_grace(
     cfg = _fresh_env(tmp_path, monkeypatch)
     old = cfg.get()["admin_token"]
     with TestClient(appmod.app, raise_server_exceptions=False) as cli:
+        cli.headers["x-fnmedia-admin-token"] = old
         assert cli.post("/v/api/ext/admin/token/rotate",
                         json={}).status_code == 400
-        r = cli.post("/v/api/ext/admin/token/rotate", json={"confirm": True})
+        r = cli.post("/v/api/ext/admin/token/rotate", json={"confirm": True, "token": old})
         assert r.status_code == 200 and r.json()["code"] == 0
         new = r.json()["data"]["new_token"]
         assert len(new) == 64 and new != old
@@ -332,3 +333,58 @@ def test_admin_rotate_requires_confirm_and_old_token_in_grace(
                         json={"token": new}).json()["data"]["via"] == "ok"
         # 状态接口不再返回新令牌原文。
         assert new not in json.dumps(cli.get("/v/api/ext/admin/token").json())
+
+
+def test_admin_write_stops_before_side_effects(tmp_path, monkeypatch):
+    cfg = _fresh_env(tmp_path, monkeypatch)
+    calls = []
+    monkeypatch.setattr(appmod.livemod, "reset", lambda: calls.append(True))
+    client = TestClient(appmod.app)
+    path = "/v/api/ext/live/clear"
+    denied = client.post(path)
+    assert denied.status_code == denied.json()["code"] == 401
+    assert denied.json()["data"]["reason"] == "empty"
+    assert not calls
+    client.headers["authorization"] = "Bearer " + cfg.read("admin_token")
+    assert client.post(path).status_code == 200
+    assert calls == [True]
+    monkeypatch.setattr(appmod._ADMIN_LOGIN_LIMITER, "is_locked", lambda *_: (True, 10))
+    locked = client.post(path)
+    assert locked.status_code == locked.json()["code"] == 429
+
+
+def test_admin_remember_cookie_and_rotation(tmp_path, monkeypatch):
+    cfg = _fresh_env(tmp_path, monkeypatch)
+    old = cfg.read("admin_token")
+    with TestClient(appmod.app, raise_server_exceptions=False) as client:
+        ui_headers = {"x-fnmedia-ui": "1", "sec-fetch-site": "same-origin"}
+        denied = client.post("/v/api/ext/live/clear", headers=ui_headers)
+        assert denied.status_code == 401
+        login = client.post("/v/api/ext/admin/login", headers=ui_headers,
+                            json={"token": old, "remember": True})
+        assert login.status_code == 200
+        cookie = login.cookies.get("fnmedia_admin_session")
+        assert cookie and "httponly" in login.headers["set-cookie"].lower()
+        assert "/v/api/ext" in login.headers["set-cookie"]
+        assert admin_auth.valid_session(cfg.get(), cookie)
+        assert client.get("/v/api/ext/admin/token",
+                          headers=ui_headers).json()["data"]["signed_in"]
+        assert client.post("/v/api/ext/live/clear", headers=ui_headers).status_code == 200
+        rotated = client.post("/v/api/ext/admin/token/rotate", headers=ui_headers,
+                              json={"token": old, "confirm": True, "remember": True})
+        assert rotated.status_code == 200
+        assert not admin_auth.valid_session(cfg.get(), cookie)
+        new_cookie = rotated.cookies.get("fnmedia_admin_session")
+        assert admin_auth.valid_session(cfg.get(), new_cookie)
+        assert client.post("/v/api/ext/admin/login", headers=ui_headers,
+                           json={"logout": True}).status_code == 200
+        assert client.post("/v/api/ext/live/clear", headers=ui_headers).status_code == 401
+
+
+def test_admin_session_expires_and_rejects_tampering():
+    cookie = admin_auth.issue_session("master-token", now=1000)
+    cfg = {"admin_token": "master-token", "admin_token_max_age_days": 0}
+    assert admin_auth.valid_session(cfg, cookie, now=1001)
+    assert not admin_auth.valid_session(cfg, cookie + "x", now=1001)
+    assert not admin_auth.valid_session(cfg, cookie, now=1000 + admin_auth.SESSION_SECONDS)
+    assert not admin_auth.valid_session({"admin_token": "rotated"}, cookie, now=1001)
