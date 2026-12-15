@@ -31,6 +31,10 @@ _NON_CMS_KINDS + providers.search_all 排除），只出现在 standalone
 管理台勾选显示、没勾隐藏（config.zhibo_categories，默认全勾）；
 隐藏类别不进直播库，收藏回放仍可取。
 
+同台归一：中央1台/CCTV1/央视一套等别名归一到标准名合并显示，
+线路汇入选集；北京卫视≠北京台、新闻≠综合不误合并，管理台
+状态行显示合并同台数。
+
 播放方式：默认代理（config.zhibo_direct=False，播放地址走 fnmedia
 HLS 重写/直链转发，线路 UA 由服务端带）；管理台可切直连，播放
 地址直接给客户端原始线路 URL、不经转发——http 明文或需 UA 的
@@ -223,9 +227,101 @@ def _norm_name(name: str) -> str:
     return re.sub(r"[\s\-_·.]+", "", str(name or "")).upper()
 
 
+# ---------------- 同台归一：别名 -> 标准台名 ----------------
+# 不同订阅对同一频道叫法不一（中央1台/CCTV1/央视一套/中央高清1台），
+# 归一到标准名后合并为一个频道、多条线路进选集。原则：只去修饰与
+# 别名，不跨台合并——北京卫视≠北京台、新闻≠综合、带地名前缀按
+# 全名归一（各地「新闻频道」不互并）。
+_CN_NUM = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6,
+           "七": 7, "八": 8, "九": 9, "十": 10, "十一": 11, "十二": 12,
+           "十三": 13, "十四": 14, "十五": 15, "十六": 16, "十七": 17}
+# 央视无台号别名（央视新闻 -> CCTV-13 等）。
+_CCTV_ALIAS = {"综合": 1, "财经": 2, "综艺": 3, "中文国际": 4,
+               "体育": 5, "电影": 6, "国防军事": 7, "军事": 7,
+               "电视剧": 8, "纪录": 9, "科教": 10, "戏曲": 11,
+               "社会与法": 12, "新闻": 13, "少儿": 14, "音乐": 15,
+               "奥林匹克": 16, "农业农村": 17, "农业": 17}
+# 港澳台常见别名 -> 标准名。
+_ALIAS = {
+    "凤凰卫视中文台": "凤凰中文", "凤凰中文台": "凤凰中文",
+    "凤凰卫视资讯台": "凤凰资讯", "凤凰资讯台": "凤凰资讯",
+    "凤凰卫视香港台": "凤凰香港", "凤凰香港台": "凤凰香港",
+    "TVB翡翠台": "翡翠台", "TVB翡翠": "翡翠台",
+    "TVB明珠台": "明珠台", "TVB明珠": "明珠台",
+    "TVB新闻台": "无线新闻台", "TVB新闻": "无线新闻台",
+    "东森新闻台": "东森新闻", "中天新闻台": "中天新闻",
+    "民视新闻台": "民视新闻", "三立新闻台": "三立新闻",
+    "年代新闻台": "年代新闻", "非凡新闻台": "非凡新闻",
+    "澳门卫视": "澳门卫视",
+}
+_MODIFIERS = ("超高清", "高清", "超清", "标清", "蓝光", "原画",
+              "FHD", "UHD", "HDR", "HD", "4K", "8K",
+              "1080P", "720P", "576P", "480P", "1080", "720")
+
+
+def _clean_name(name: str, upper: bool = True) -> str:
+    """基础清洗：全角转半角、去括号注释/修饰词/空白分隔符。"""
+    import unicodedata
+    s = unicodedata.normalize("NFKC", str(name or "")).strip()
+    if upper:
+        s = s.upper()
+    s = re.sub(r"[(\[【][^)\]】]*[)\]】]", "", s)
+    for w in _MODIFIERS:
+        s = re.sub(re.escape(w), "", s, flags=re.I)
+    return re.sub(r"[\s\-_·./|]+", "", s)
+
+
+def canonical_name(name: str) -> str:
+    """频道名归一到标准台名（同台合并键与显示名）。
+
+    中央1台/CCTV1/央视一套/CCTV1综合/中央高清1台 -> CCTV-1；
+    湖南高清卫视 -> 湖南卫视；凤凰卫视中文台 -> 凤凰中文。
+    北京卫视与北京台、北京新闻与北京综合不合并。
+    """
+    s = _clean_name(name)
+    if not s:
+        return str(name or "").strip()
+    if s in _ALIAS:
+        return _ALIAS[s]
+    # CGTN 保留（CGTN纪录等子频道不并入主频道）。
+    if s.startswith("CGTN"):
+        return s
+    # 央视：CCTV/中央电视台/中央/央视 + 台号（阿拉伯/中文数字）+ 可选后缀。
+    m = re.match(
+        r"^(?:CCTV|中央电视台|中央台|中央|央视)"
+        r"(\d{1,2}|十[一二三四五六七]|[一二三四五六七八九十])"
+        r"(?:套|台|频道)?(\+|PLUS|加)?"
+        r"(综合|财经|综艺|中文国际|体育赛事|体育|电影|国防军事|军事|"
+        r"电视剧|纪录|科教|戏曲|社会与法|新闻|少儿|音乐|奥林匹克|"
+        r"农业农村|农业)?(?:频道|台)?$", s)
+    if m:
+        num = int(m.group(1)) if m.group(1).isdigit() \
+            else _CN_NUM.get(m.group(1), 0)
+        if 1 <= num <= 17:
+            plus = bool(m.group(2)) or m.group(3) == "体育赛事"
+            return f"CCTV-{num}+" if plus and num == 5 else f"CCTV-{num}"
+    # 央视无台号别名：央视新闻/CCTV新闻 -> CCTV-13 等。
+    m = re.match(r"^(?:CCTV|中央电视台|中央|央视)"
+                 r"(综合|财经|综艺|中文国际|体育|电影|国防军事|军事|"
+                 r"电视剧|纪录|科教|戏曲|社会与法|新闻|少儿|音乐|"
+                 r"奥林匹克|农业农村|农业)(?:频道|台)?$", s)
+    if m:
+        return f"CCTV-{_CCTV_ALIAS[m.group(1)]}"
+    # 中国教育电视台 1/2/4 -> CETV-1 等（与央视区分，不并入）。
+    m = re.match(r"^中国教育电视台?(\d)?(?:频道|台)?$", s)
+    if m:
+        return f"CETV-{m.group(1)}" if m.group(1) else "中国教育电视台"
+    # 通用：去「频道」后缀（新闻/综合等区分后缀保留）；
+    # 显示名保留原始大小写（Json台 不变 JSON台）。
+    disp = _clean_name(name, upper=False)
+    if disp.endswith("频道") and len(disp) > 2:
+        disp = disp[:-2]
+    return _ALIAS.get(s, disp)
+
+
 def _derived_id(name: str) -> str:
     return "custom_" + hashlib.md5(
-        _norm_name(name).encode("utf-8")).hexdigest()[:12]
+        _norm_name(canonical_name(name)).encode("utf-8")).hexdigest()[:12]
 
 
 def map_section(group: str, default: str = "自定义") -> str:
@@ -301,10 +397,13 @@ def _norm_channel(row, *, default_section: str = "自定义") -> dict | None:
     cid = str(row.get("id") or "").strip() or _derived_id(name)
     section = map_section(str(row.get("section") or row.get("group") or ""),
                           default_section)
-    return {"id": cid, "name": name, "section": section,
-            "group": str(row.get("group") or ""),
-            "logo": str(row.get("logo") or "").strip(),
-            "lines": lines}
+    out = {"id": cid, "name": name, "section": section,
+           "group": str(row.get("group") or ""),
+           "logo": str(row.get("logo") or "").strip(),
+           "lines": lines}
+    if isinstance(row.get("_ids"), list) and row["_ids"]:
+        out["_ids"] = [str(x) for x in row["_ids"]]
+    return out
 
 
 def _line_tier(ln: dict) -> int:
@@ -330,11 +429,12 @@ def _channel_visible(row: dict) -> bool:
 
 
 def merge_channels(groups: list[tuple[list[dict], bool]]) -> list[dict]:
-    """多组频道合并：同 id 或同名去重，线路按 url 合并。
+    """多组频道合并：同 id 或同台归一同名去重，线路按 url 合并。
 
     groups 为 [(频道列表, 是否自定义订阅)]，靠前组优先决定频道
-    id/名称/分区/logo；logo 等
-    缺失字段由后组补齐。线路同 url 取更好的 alive/kbs/ua。
+    id/分区；显示名用归一标准名（中央1台/CCTV1 -> CCTV-1），
+    logo 取线路最多那条的，缺失字段由后组补齐。线路同 url 取
+    更好的 alive/kbs/ua。合并来源 id 记入 _ids（EPG/收藏回放用）。
     """
     out: list[dict] = []
     by_id: dict[str, dict] = {}
@@ -344,17 +444,24 @@ def merge_channels(groups: list[tuple[list[dict], bool]]) -> list[dict]:
             row = _norm_channel(raw)
             if row is None:
                 continue
-            cur = by_id.get(row["id"]) or by_name.get(_norm_name(row["name"]))
+            canon = canonical_name(row["name"])
+            cur = by_id.get(row["id"]) or by_name.get(_norm_name(canon))
             if cur is None:
-                cur = dict(row, lines=[], _custom=is_custom)
+                cur = dict(row, name=canon, lines=[], _custom=is_custom,
+                           _ids=list(row.get("_ids") or [row["id"]]),
+                           _logo_n=len(row["lines"]) if row.get("logo") else 0)
                 out.append(cur)
                 by_id[cur["id"]] = cur
-                by_name[_norm_name(cur["name"])] = cur
+                by_name[_norm_name(canon)] = cur
             else:
                 cur["_custom"] = bool(cur.get("_custom") or is_custom)
-                if not cur.get("logo") and row.get("logo"):
+                for _i in row.get("_ids") or [row["id"]]:
+                    if _i not in cur["_ids"]:
+                        cur["_ids"].append(_i)
+                if row.get("logo") and len(row["lines"]) > cur.get("_logo_n", 0):
                     cur["logo"] = row["logo"]
-                # 同名不同 id（自定义 json 自带 id）也登记，避免后续重复建台。
+                    cur["_logo_n"] = len(row["lines"])
+                # 同台不同 id（自定义 json 自带 id）也登记，避免后续重复建台。
                 by_id.setdefault(row["id"], cur)
             seen = {ln["url"]: ln for ln in cur["lines"]}
             for ln in row["lines"]:
@@ -842,7 +949,11 @@ def _hhmm(ms: int) -> str:
 
 
 def overview_of(row: dict, now_ms: int | None = None) -> str:
-    cur, nxt = epg_now_next(str(row.get("id") or ""), now_ms)
+    cur = nxt = None
+    for cid in [str(row.get("id") or "")] + list(row.get("_ids") or []):
+        cur, nxt = epg_now_next(cid, now_ms)
+        if cur or nxt:
+            break
     parts = []
     if cur:
         parts.append(f"正在播：{cur['title']} "
@@ -900,7 +1011,8 @@ def channel(channel_id: str) -> dict | None:
     if not enabled():
         return None
     for row in _merged_pool():
-        if str(row.get("id")) == str(channel_id):
+        if str(channel_id) in [str(row.get("id"))] + \
+                [str(x) for x in row.get("_ids") or []]:
             return row
     return None
 
@@ -936,6 +1048,8 @@ def status() -> dict:
         "generated") or "") for x in subs_all), default="")
     age = _age_days(generated) if generated else None
     pool = _merged_pool() if enabled() else []
+    # 同台合并数：每台合并来源数-1 之和（解析期已合并的也算）。
+    merged_same = sum(max(0, len(r.get("_ids") or [1]) - 1) for r in pool)
     dead = sum(1 for r in pool if not _channel_visible(r))
     alive_pool = ([r for r in pool if _channel_visible(r)]
                   if hide_dead() else list(pool))
@@ -955,6 +1069,7 @@ def status() -> dict:
         "direct": direct(),
         "channels_total": len(pool),
         "channels_merged": len(pool),
+        "channels_merged_same": merged_same,
         "channels_visible": visible if enabled() else 0,
         "channels_dead": dead,
         "channels_hidden_dead": dead if hide_dead() else 0,

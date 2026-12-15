@@ -727,3 +727,74 @@ def test_category_config_endpoint_sanitizes():
     # 只保留已知类别，按 CATEGORIES 顺序持久化。
     assert config.read("zhibo_categories") == ["央视频道", "体育"]
     assert zhibo.enabled_categories() == ["央视频道", "体育"]
+
+
+def test_canonical_name_cctv_aliases():
+    for alias in ("中央1台", "CCTV1", "CCTV-1", "央视一套",
+                  "CCTV1综合", "中央高清1台", "CCTV-1高清", "中央一台"):
+        assert zhibo.canonical_name(alias) == "CCTV-1", alias
+    assert zhibo.canonical_name("中央5+台") == "CCTV-5+"
+    assert zhibo.canonical_name("CCTV5体育") == "CCTV-5"
+    assert zhibo.canonical_name("CCTV5体育赛事") == "CCTV-5+"
+    assert zhibo.canonical_name("央视新闻") == "CCTV-13"
+    assert zhibo.canonical_name("央视十四套") == "CCTV-14"
+    assert zhibo.canonical_name("CGTN") == "CGTN"
+
+
+def test_canonical_name_no_false_merge():
+    assert zhibo.canonical_name("湖南高清卫视") == "湖南卫视"
+    assert zhibo.canonical_name("湖南卫视HD") == "湖南卫视"
+    # 北京卫视与北京台是两个台，不合并
+    assert zhibo.canonical_name("北京卫视") != zhibo.canonical_name("北京台")
+    # 新闻/综合后缀保留区分
+    assert zhibo.canonical_name("北京新闻频道") == "北京新闻"
+    assert zhibo.canonical_name("北京综合") == "北京综合"
+    # 带地名前缀按全名归一，不跨地合并
+    assert zhibo.canonical_name("广州新闻") != zhibo.canonical_name("深圳新闻")
+    assert zhibo.canonical_name("凤凰卫视中文台") == "凤凰中文"
+    assert zhibo.canonical_name("TVB翡翠") == "翡翠台"
+    assert zhibo.canonical_name("翡翠台") == "翡翠台"
+
+
+def test_merge_same_channel_aliases_lines_and_logo():
+    rows = [
+        {"id": "a1", "name": "中央1台", "logo": "https://x/1.png",
+         "lines": [{"url": "https://a.example/1.m3u8", "alive": 1,
+                    "kbs": 100}]},
+        {"id": "a2", "name": "CCTV-1高清", "logo": "https://x/2.png",
+         "lines": [{"url": "https://b.example/1.m3u8", "alive": 1,
+                    "kbs": 300},
+                   {"url": "https://c.example/1.m3u8", "alive": 1,
+                    "kbs": 200}]},
+        {"id": "a3", "name": "北京台",
+         "lines": [{"url": "https://d.example/bj.m3u8", "alive": 1}]},
+        {"id": "a4", "name": "北京卫视",
+         "lines": [{"url": "https://e.example/bjw.m3u8", "alive": 1}]},
+    ]
+    merged = zhibo.merge_channels([(rows, True)])
+    names = [r["name"] for r in merged]
+    assert names.count("CCTV-1") == 1
+    assert "北京台" in names and "北京卫视" in names
+    cctv = next(r for r in merged if r["name"] == "CCTV-1")
+    assert len(cctv["lines"]) == 3
+    assert cctv["lines"][0]["kbs"] == 300  # 存活/速度排序
+    assert cctv["logo"] == "https://x/2.png"  # logo 取线路最多者
+    assert set(cctv["_ids"]) == {"a1", "a2"}
+    assert zhibo.category_of(cctv) == "央视频道"
+
+
+def test_status_merged_same_count():
+    payload = {"channels": [
+        {"id": "x1", "name": "中央1台",
+         "lines": [{"url": "https://a.example/1.m3u8", "alive": 1}]},
+        {"id": "x2", "name": "CCTV1",
+         "lines": [{"url": "https://b.example/1.m3u8", "alive": 1}]},
+        {"id": "x3", "name": "湖南卫视",
+         "lines": [{"url": "https://c.example/hn.m3u8", "alive": 1}]},
+    ]}
+    _seed(payload)
+    st = zhibo.status()
+    assert st["channels_merged_same"] == 1
+    assert [r["name"] for r in zhibo.channels()] == ["CCTV-1", "湖南卫视"]
+    # 合并来源 id 仍可回放取到
+    assert zhibo.channel("x2")["name"] == "CCTV-1"
