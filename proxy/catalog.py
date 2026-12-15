@@ -1039,7 +1039,13 @@ class Catalog:
             # all_by_cat[(sid,cat)] = [cl,...]，首个为首选。
             all_by_cat: dict[tuple[str, str], list[dict]] = {}
             order: list[tuple[str, str]] = []
-            for sid, classes in self._classes.items():
+            # 只探当前启用源：已停用源的旧分类表不得复活其路由。
+            _cur_ids = {str(s.get("id") or "") for s in sources}
+            with self._lock:
+                for _sid in [k for k in self._classes if k not in _cur_ids]:
+                    self._classes.pop(_sid, None)
+                _classes_items = list(self._classes.items())
+            for sid, classes in _classes_items:
                 per_cat: dict[str, list[dict]] = {}
                 for cl in classes:
                     cat = cl.get("cat")
@@ -1149,7 +1155,27 @@ class Catalog:
 
             new_routes: dict[str, list[dict]] = {}
             agg = routes_for_scope(AGG_SCOPE)
+            # 瞬时探测失败保留旧路由：红果引擎启动等高负载时刻触发的
+            # 重建里，某源分类页超时/空页会让整类（如 ai_adult）路由
+            # 被替换为空并落盘，前端显示「暂无可用分类」。旧路由的源
+            # 仍在启用列表且分类表里仍有该类叶子时保留旧路由；
+            # 源被停用/分类真消失时不保留，正常下架。
+            _src_ids = {str(s.get("id") or "") for s in sources}
+            with self._lock:
+                _old_routes = {k: list(v) for k, v in self._routes.items()}
+                _classes_snap = {k: list(v) for k, v in self._classes.items()}
             for cat, rs in agg.items():
+                if not rs:
+                    old = [r for r in _old_routes.get(
+                        self._scope_key(AGG_SCOPE, cat), [])
+                        if str(r.get("source_id") or "") in _src_ids
+                        and any(cl.get("cat") == cat for cl in
+                                _classes_snap.get(
+                                    str(r.get("source_id") or ""), []))]
+                    if old:
+                        _log.info("catalog route retained on probe failure: "
+                                  "cat=%s routes=%d", cat, len(old))
+                        rs = old
                 new_routes[self._scope_key(AGG_SCOPE, cat)] = rs
             for sid in self.standalone_scopes():
                 for cat, rs in routes_for_scope(sid).items():
@@ -1212,7 +1238,20 @@ class Catalog:
             cls = filter_category_list(await _fetch_class_list(client, source))
         except (httpx.HTTPError, TimeoutError, OSError, ValueError, TypeError):
             _log.debug("_load_source_classes failed: source=%s", source, exc_info=True)
+            # 瞬时失败保留旧分类表：清空会让该源全部类别路由在本次
+            # 重建中消失（如红果启动高负载时成人源超时 → ai_adult 没了）。
+            with self._lock:
+                if self._classes.get(source["id"]):
+                    _log.info("catalog classes retained on fetch failure: "
+                              "source=%s", source.get("id"))
+                    return
             cls = []
+        if not cls:
+            with self._lock:
+                if self._classes.get(source["id"]):
+                    _log.info("catalog classes retained on empty fetch: "
+                              "source=%s", source.get("id"))
+                    return
         # 只取叶子子类：苹果CMS 的父类（电影片/连续剧…）不聚合子类、只有零星条目，
         # 真正可深翻的是动作片/国产剧这类子分类。
         parent_ids = {str(x.get("type_id")) for x in cls}

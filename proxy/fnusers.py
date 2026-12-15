@@ -56,28 +56,53 @@ def _ro_connect(path: str) -> sqlite3.Connection:
     return conn
 
 
-def token_from_request(request) -> str:
-    """从 Starlette 请求里取登录 token。"""
+def _clean_token(tok: str) -> str:
+    tok = (tok or "").strip().strip('"').strip("'")
+    # 8005(App)走 Authorization: Bearer <token>，5666(Web)裸 token；
+    # 不剥 Bearer 前缀查库必 miss → known=False → 全隐藏(Issue #8)
+    if tok.lower().startswith("bearer "):
+        tok = tok[7:].strip().strip('"').strip("'")
     try:
-        tok = request.headers.get("authorization") or \
-            request.headers.get("trim-mc-token")
-        if tok:
-            tok = tok.strip()
-            # 8005(App)走 Authorization: Bearer <token>，5666(Web)裸 token；
-            # 不剥 Bearer 前缀查库必 miss → known=False → fail-closed 全隐藏(Issue #8)
-            if tok.lower().startswith("bearer "):
-                tok = tok[7:].strip()
-            return tok
+        from urllib.parse import unquote
+        tok = unquote(tok).strip().strip('"').strip("'")
+    except Exception:
+        _log.debug("token unquote failed", exc_info=True)
+    return tok
+
+
+def token_candidates_from_request(request) -> list[str]:
+    """请求里全部可能的登录 token（去重保序）。
+
+    8005 是飞牛门户入口：门户可能注入自己的 Authorization（系统
+    会话），trim 的登录 token 则在 Trim-MC-token 头/cookie 里。
+    只取 Authorization 会拿门户 token 查 trim 库必 miss，子账号
+    身份识别失败、虚拟库全隐藏（Issue #8 真机未好根因）。故收集
+    全部候选，resolve 逐个查库，命中即停。
+    """
+    out: list[str] = []
+    try:
+        for raw in (request.headers.get("trim-mc-token"),
+                    request.headers.get("authorization")):
+            tok = _clean_token(raw or "")
+            if tok and tok not in out:
+                out.append(tok)
         ck = request.headers.get("cookie") or ""
         for part in ck.split(";"):
             if "=" in part:
                 k, v = part.strip().split("=", 1)
-                if k.strip().lower() == "trim-mc-token":
-                    return v.strip()
+                if k.strip().lower() in ("trim-mc-token", "trim_mc_token"):
+                    tok = _clean_token(v)
+                    if tok and tok not in out:
+                        out.append(tok)
     except Exception:
-        _log.debug("token_from_request failed", exc_info=True)
-        return ""
-    return ""
+        _log.debug("token_candidates_from_request failed", exc_info=True)
+    return out
+
+
+def token_from_request(request) -> str:
+    """从 Starlette 请求里取登录 token（首选候选）。"""
+    cands = token_candidates_from_request(request)
+    return cands[0] if cands else ""
 
 
 def _lookup(token: str) -> dict | None:
@@ -148,9 +173,16 @@ def resolve(request) -> dict:
     TTL 语义不变：正缓存 30s、负缓存 10s；查库失败仍返回未知身份，
     由调用方按 fail-closed 处理。
     """
-    token = token_from_request(request)
-    if not token:
-        return {"known": False, "guid": "", "name": "", "is_admin": False}
+    # 多候选逐个查：8005 门户 Authorization 可能不是 trim token，
+    # 真 token 在 Trim-MC-token/cookie，任一命中即为该账号。
+    for token in token_candidates_from_request(request):
+        r = _resolve_token(token)
+        if r["known"]:
+            return r
+    return {"known": False, "guid": "", "name": "", "is_admin": False}
+
+
+def _resolve_token(token: str) -> dict:
     now = time.time()
     key = _cache_key(token)
     hit = _cache.get(key)
