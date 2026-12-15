@@ -51,3 +51,25 @@ def test_unknown_token_still_unknown(monkeypatch):
     _stub_lookup(monkeypatch)
     r = fnusers.resolve(_req({"Authorization": "Bearer nope"}))
     assert not r["known"]
+
+
+def test_three_ports_tv_identity_consistent(monkeypatch):
+    """TV 端 5666/5667/8005 三端口身份识别一致。
+
+    5666 直连裸 token、5667 HTTPS Bearer、8005 门户 Authorization
+    遮蔽 + cookie trim token；TV UA 不影响身份判定。
+    """
+    _stub_lookup(monkeypatch)
+    tv_ua = "com.trim.tv"
+    forms = {
+        5666: {"Authorization": "trim-token-abc", "User-Agent": tv_ua},
+        5667: {"Authorization": "Bearer trim-token-abc",
+                "User-Agent": tv_ua, "X-Forwarded-Proto": "https"},
+        8005: {"Authorization": "Bearer portal-system-jwt",
+                "Cookie": "Trim-MC-token=trim-token-abc",
+                "User-Agent": tv_ua, "X-Forwarded-Host": "nas:8005"},
+    }
+    for port, headers in forms.items():
+        fnusers._cache.clear()
+        r = fnusers.resolve(_req(headers))
+        assert r["known"] and r["guid"] == "user-1", (port, r)
