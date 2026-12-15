@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""fnmedia-ext 接管守护：和 fnmusic takeover 同样的 fail-closed 原子换名思路。
+"""飞流 fnStream 接管守护：和 fnmusic takeover 同样的 fail-closed 原子换名思路。
 
 流程：
   1. 校验 /var/run/trim_media.sock 的监听者 exe 必须是 trim-media
@@ -23,7 +23,7 @@ import time
 
 TARGET = Path("/var/run/trim_media.sock")
 UPSTREAM = Path("/var/run/trim_media_upstream.sock")
-STATE = Path("/run/fnmedia-ext")
+STATE = Path("/run/fnstream")
 BASE = Path(__file__).resolve().parent.parent
 PROXY = BASE / "proxy"
 PY = BASE / ".venv/bin/python"
@@ -300,10 +300,10 @@ def main():
         move(staged, TARGET)
         log(f"接管成功：{TARGET} -> 本代理；官方位于 {UPSTREAM}")
 
-        # 应用中心桌面网关：<应用根>/fnmedia-ext.sock -> 主代理 TARGET。
-        # 仅承载 /app/fnmedia-ext 管理窗口，媒体播放不依赖它。
-        gw_sock = BASE / "fnmedia-ext.sock" if (BASE.parent / "ui").is_dir() \
-            else STATE / "fnmedia-ext.sock"
+        # 应用中心桌面网关：<应用根>/fnstream.sock -> 主代理 TARGET。
+        # 仅承载 /app/fnstream 管理窗口，媒体播放不依赖它。
+        gw_sock = BASE / "fnstream.sock" if (BASE.parent / "ui").is_dir() \
+            else STATE / "fnstream.sock"
         gw = subprocess.Popen(
             [str(PY), str(PROXY / "webui_gateway.py"), str(BASE), str(TARGET)],
             cwd=str(PROXY), env=env)

@@ -1,4 +1,4 @@
-# AGENTS.md · fnmedia-ext 工程说明
+# AGENTS.md · 飞流 fnStream 工程说明
 
 > 本文件是给后续接手者（人或 AI）的仓库级说明：讲清楚「这是什么、代码怎么跑、改动要遵守什么、坑在哪」。
 > 内容基于对当前工作副本的通读与实测。版本号以仓库根 `VERSION` 文件为准，
@@ -6,7 +6,7 @@
 
 ## 1. 项目定位
 
-`fnmedia-ext` 是飞牛 fnOS **影视应用（trim.media）的在线资源扩展**，以「可逆接管」方式工作：
+`飞流 fnStream`（appname `fnstream`，仓库 funwukong/fnStream）是飞牛 fnOS **影视应用（trim.media）的在线资源扩展**，以「可逆接管」方式工作：
 
 - 在私有 socket 上启动 FastAPI，抢占官方 `trim_media.sock`，把部分请求改写为在线资源结果；
 - 退出/崩溃时原子换回官方 socket（fail-closed），官方 App 不受破坏；
@@ -14,9 +14,16 @@
 
 交付物是 `.fpk`（飞牛应用中心安装包），版本号来自仓库根 `VERSION` 文件。
 
+改名说明（v1.4.0）：对外名称统一「飞流 fnStream」；内部兼容名保留不改——
+logger 前缀 `fnmedia.`、`FNMEDIA_*`/`FNM_*` 环境变量、`x-fnmedia-*` 头、
+模块 `fnmedia_authx.py`、官方 `trim_media.sock` 对接路径。首次启动且自身
+`state/config.json` 不存在时，`config.migrate_legacy_state()` 自动从旧版
+fnmedia-ext 安装目录迁入 state（`FNSTREAM_LEGACY_STATE_DIR` 可覆盖/禁用），
+已有新配置不覆盖；管理页状态接口 `legacy_migration` 字段提示可卸载旧版。
+
 | 项 | 值 |
 |---|---|
-| 包名 | `fnmedia-ext` |
+| 包名 | `fnstream`（显示名「飞流」，服务 `fnstream.service`，桌面入口 `/app/fnstream/`） |
 | 依赖 | `fastapi==0.162.2` / `uvicorn==0.54.0` / `httpx[socks]==0.28.1`（含 socksio，源代理 socks5/socks5h）（`wasmtime` 仅完整版网盘/DDUO 特性） |
 | Python | 声明 `>=3.11`；CI 用 3.12；本机开发是 3.13（见 §12 坑位） |
 | 安装依赖 | `install_dep_apps = trim.media` |
@@ -58,7 +65,7 @@
 ## 3. 运行架构
 
 ```
-浏览器/飞牛 App → nginx(/v) → /var/run/trim_media.sock → fnmedia-ext(FastAPI)
+浏览器/飞牛 App → nginx(/v) → /var/run/trim_media.sock → fnStream(FastAPI)
 ├─ 普通请求        → 透传官方后端(upstream socket)
 ├─ /search/list    → 注入在线结果 + 官方本地结果
 ├─ item/season/episode/play/stream → 伪造链路
@@ -240,7 +247,7 @@ python tools/build_stage_win.py --stage 'C:\Temp\fnmedia-stage' --no-pycache
 # 2) 打包 + 自校验
 $env:PYTHONIOENCODING='utf-8'
 python packaging/fpk/fpkpack.py --stage 'C:\Temp\fnmedia-stage' `
-  --out 'F:\data\_fpk_extract\v1.2.13\fnmedia-ext-<ver>.fpk' --verify
+  --out 'F:\data\_fpk_extract\v1.2.13\fnstream-<ver>.fpk' --verify
 ```
 
 > **绝对不要** `--stage .` 或指向仓库目录：脚本会 `rmtree` 该目录。
@@ -248,7 +255,7 @@ python packaging/fpk/fpkpack.py --stage 'C:\Temp\fnmedia-stage' `
 ### Linux / CI
 
 ```bash
-bash packaging/fpk/build.sh --fnpack /path/to/fnpack      # 产物 dist/fnmedia-ext-<ver>.fpk
+bash packaging/fpk/build.sh --fnpack /path/to/fnpack      # 产物 dist/fnstream-<ver>.fpk
 bash packaging/fpk/build.sh --public --fnpack /path/to/fnpack
 ```
 
@@ -339,8 +346,8 @@ python -m pytest tests/test_idj.py -q --basetemp=... -k import
 2. 打包 → 校验 → 计算哈希：
 
 ```powershell
-$h = (Get-FileHash -Algorithm SHA256 'fnmedia-ext-1.2.18.fpk').Hash
-"$h  fnmedia-ext-1.2.18.fpk" | Set-Content 'fnmedia-ext-1.2.18.fpk.sha256' -Encoding ascii
+$h = (Get-FileHash -Algorithm SHA256 'fnstream-1.4.0.fpk').Hash
+"$h  fnstream-1.4.0.fpk" | Set-Content 'fnstream-1.4.0.fpk.sha256' -Encoding ascii
 ```
 
 3. 交付目录（本机）：`F:\data\_fpk_extract\v1.2.13\`，同时附对应 `.patch`（`git diff <base>..HEAD`）。
@@ -405,7 +412,7 @@ python tools/public_strip.py <copy-dir>
 
 ## 20. 发布与测试包
 
-- 测试包文件名不带版本号（fnmedia-ext-test.fpk），不为测试升 VERSION/写 CHANGELOG，
+- 测试包文件名不带版本号（fnstream-test.fpk），不为测试升 VERSION/写 CHANGELOG，
   包内构建戳保留。
 - 正式版才升 VERSION + 打 tag + Release 附 FPK 与 .sha256（updater 强制校验）。
 - 管理页文案保持精简：说明一句话，诊断只给结论不给原始字典。

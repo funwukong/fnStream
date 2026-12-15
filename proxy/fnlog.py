@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""fnmedia-ext 统一日志（P0）。
+"""飞流 fnStream 统一日志（P0）。
 
 约定：
 - 所有模块用 ``get_logger(__name__)``，日志名前缀统一为 ``fnmedia.``；
@@ -127,7 +127,7 @@ def setup_logging(level: str | None = None) -> None:
         log_dir = Path(__file__).resolve().parent.parent / "state" / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
         fh = TimedRotatingFileHandler(
-            log_dir / "fnmedia-ext.log", when="midnight", backupCount=7,
+            log_dir / "fnstream.log", when="midnight", backupCount=7,
             encoding="utf-8",
         )
         fh.setFormatter(fmt)

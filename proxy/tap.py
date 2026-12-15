@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""fnmedia-ext 抓包代理（可逆 Unix Socket 接管）。
+"""飞流 fnStream 抓包代理（可逆 Unix Socket 接管）。
 
 用途：在不改变飞牛影视 trim.media 任何行为的前提下，原子换走
 /var/run/trim_media.sock，把全部 HTTP 流量透传给官方后端（换名后的

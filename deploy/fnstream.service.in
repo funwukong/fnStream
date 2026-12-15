@@ -1,5 +1,5 @@
 [Unit]
-Description=fnmedia-ext 在线资源扩展（trim_media.sock 可逆接管）
+Description=飞流 fnStream 在线资源扩展（trim_media.sock 可逆接管）
 After=network.target
 After=trim-media.service
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================================
-# fnmedia-ext 外挂爬虫运行时 —— 一键引导（在【目标 NAS】上以 root 运行）
+# 飞流 fnStream 外挂爬虫运行时 —— 一键引导（在【目标 NAS】上以 root 运行）
 #
 # 跨机一键部署：镜像均发布在 Docker Hub（公开、不含第三方私有 jar），
 # 私有 jar/凭证只从本机【完整版 fpk】目录读取，绝不进公开镜像。
@@ -35,7 +35,7 @@ REPO_ROOT="$(cd "$RUNNER_ROOT/.." && pwd)"
 # venv 探测：包安装目录（TRIM_APPDEST/repo）→ 常见安装路径 → 开发树自带
 VENV_PY=""
 for _v in "${TRIM_APPDEST:-}/repo/.venv/bin/python" \
-          "/vol2/@appcenter/fnmedia-ext/repo/.venv/bin/python" \
+          "/vol2/@appcenter/fnstream/repo/.venv/bin/python" \
           "$REPO_ROOT/.venv/bin/python"; do
   [ -x "$_v" ] && VENV_PY="$_v" && break
 done
@@ -69,7 +69,7 @@ choose_runner_mode() {
 }
 RESOLVED_MODE="$(choose_runner_mode)"
 
-echo "== fnmedia-ext sidecar 引导（步骤:$STEP, runner:$RUNNER_MODE->$RESOLVED_MODE）=="
+echo "== fnStream sidecar 引导（步骤:$STEP, runner:$RUNNER_MODE->$RESOLVED_MODE）=="
 
 # ------------------------------------------------------------- 0) 依赖体检
 dep_check() {

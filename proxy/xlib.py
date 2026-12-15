@@ -518,7 +518,7 @@ class XiaoyaLibrary:
         if self.raw_denied(path):
             raise PermissionError("网盘直链风控冷却中")
         url = await self.signed_raw(path)
-        headers = {"User-Agent": "Mozilla/5.0 fnmedia-ext"}
+        headers = {"User-Agent": "Mozilla/5.0 fnStream"}
         if range_header:
             headers["Range"] = range_header
         client = _patched_media_client()

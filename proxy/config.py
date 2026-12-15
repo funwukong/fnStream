@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""fnmedia-ext 运行配置（可热加载）。state/config.json。"""
+"""飞流 fnStream 运行配置（可热加载）。state/config.json。"""
 from __future__ import annotations
 
 import copy
@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import threading
 import time as _time
 from pathlib import Path
@@ -30,6 +31,140 @@ _LOCK = threading.RLock()
 # maybe_reload 的 stat 节流窗口（秒）：热路径每次请求都会触发一次配置
 # 新鲜度检查，state 在机械盘/网络卷时 stat 开销可感知。
 _STAT_CHECK_INTERVAL = 1.0
+
+# ---- 旧版配置迁移（改名升级）----
+# 新包（fnstream）与旧包（fnmedia-ext）是两个应用，state 目录互不相通。
+# 首次启动且自身 state/config.json 不存在时，自动从旧版安装目录迁入
+# state（config/titles/history/idj/zhibo 订阅等）；已有新配置绝不覆盖。
+# 环境变量 FNSTREAM_LEGACY_STATE_DIR 可指定旧 state 目录（或旧 repo/
+# 应用根），设为 none/off/空则禁用自动迁移（便于测试与排障）。
+_MIGRATION_MARKER = ".fnstream-migrated.json"
+_LEGACY_MIGRATE_TRIED = False
+_LEGACY_MIGRATION: dict = {"migrated": False}
+_MIGRATE_SKIP_DIRS = {"logs", "poster_disk", "__pycache__", ".venv"}
+
+
+def _legacy_state_candidates(dest_state_dir: Path, env=None) -> list[Path]:
+    env = os.environ if env is None else env
+    override = env.get("FNSTREAM_LEGACY_STATE_DIR")
+    if override is not None:
+        if override.strip().lower() in ("", "none", "off"):
+            return []
+        return [Path(override.strip())]
+    repo = dest_state_dir.parent
+    cands: list[Path] = []
+    for base in (repo.parent, repo.parent.parent):
+        cands += [base / "fnmedia-ext" / "repo" / "state",
+                  base / "fnmedia-ext" / "state",
+                  base / "fnmedia-ext"]
+    for key in ("TRIM_PKGVAR", "TRIM_APPDEST"):
+        raw = (env.get(key) or "").strip()
+        if raw:
+            parent = Path(raw).parent
+            cands += [parent / "fnmedia-ext" / "repo" / "state",
+                      parent / "fnmedia-ext" / "state",
+                      parent / "fnmedia-ext"]
+    for pattern in ("/vol*/@appcenter/fnmedia-ext/repo/state",
+                    "/vol*/@appcenter/fnmedia-ext/state"):
+        try:
+            cands += sorted(Path("/").glob(pattern.lstrip("/")))
+        except OSError:
+            _log.debug("legacy state glob failed", exc_info=True)
+    seen: set[str] = set()
+    out: list[Path] = []
+    for cand in cands:
+        key = str(cand)
+        if key not in seen:
+            seen.add(key)
+            out.append(cand)
+    return out
+
+
+def _resolve_legacy_state(cand: Path, dest_state_dir: Path) -> Path | None:
+    for sub in (cand, cand / "state", cand / "repo" / "state"):
+        try:
+            if (sub / "config.json").is_file() and \
+                    sub.resolve() != dest_state_dir.resolve():
+                return sub
+        except OSError:
+            _log.debug("legacy state candidate check failed", exc_info=True)
+    return None
+
+
+def migrate_legacy_state(dest_state_dir=None, candidates=None,
+                         env=None) -> dict:
+    """把旧版 state 迁入新 state；只迁不覆盖，返回迁移结果 dict。"""
+    dest = Path(dest_state_dir) if dest_state_dir is not None else _STATE.parent
+    if (dest / "config.json").is_file():
+        return {"migrated": False, "reason": "config-exists"}
+    if candidates is None:
+        candidates = _legacy_state_candidates(dest, env=env)
+    src = None
+    for cand in candidates:
+        src = _resolve_legacy_state(Path(cand), dest)
+        if src is not None:
+            break
+    if src is None:
+        return {"migrated": False, "reason": "no-legacy-config"}
+    copied: list[str] = []
+    try:
+        dest.mkdir(parents=True, exist_ok=True)
+        for path in sorted(src.rglob("*")):
+            if not path.is_file() or path.is_symlink():
+                continue
+            rel = path.relative_to(src)
+            if any(part in _MIGRATE_SKIP_DIRS for part in rel.parts):
+                continue
+            if rel.parts[:2] == ("hongguo", "node"):
+                continue
+            if rel.name == _MIGRATION_MARKER or rel.suffix in (".lock", ".sock") \
+                    or ".tmp" in rel.name:
+                continue
+            target = dest / rel
+            if target.exists():
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp = target.with_name(target.name + f".migrate-{os.getpid()}")
+            shutil.copy2(path, tmp)
+            if rel.name == "config.json" and len(rel.parts) == 1:
+                os.chmod(tmp, 0o600)
+            tmp.replace(target)
+            copied.append(rel.as_posix())
+    except OSError as exc:
+        _log.warning("旧版配置迁移失败（%s）：%s", src, exc)
+        return {"migrated": False, "reason": "copy-failed",
+                "source": str(src), "error": type(exc).__name__}
+    if "config.json" not in copied:
+        return {"migrated": False, "reason": "config-not-copied",
+                "source": str(src)}
+    info = {"migrated": True, "source": str(src),
+            "files": len(copied), "at": int(_time.time())}
+    try:
+        marker = dest / _MIGRATION_MARKER
+        tmp = marker.with_name(marker.name + f".tmp-{os.getpid()}")
+        tmp.write_text(json.dumps(info, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(marker)
+    except OSError:
+        _log.debug("migration marker write failed", exc_info=True)
+    _log.info("已从旧版迁移配置与记录：%s -> %s（%d 个文件）；"
+              "确认无误后可卸载旧版", src, dest, len(copied))
+    return info
+
+
+def migration_status(dest_state_dir=None) -> dict:
+    """管理页提示用：本次进程迁移结果，或上次迁移留下的标记。"""
+    if _LEGACY_MIGRATION.get("migrated"):
+        return dict(_LEGACY_MIGRATION)
+    dest = Path(dest_state_dir) if dest_state_dir is not None else _STATE.parent
+    try:
+        info = json.loads((dest / _MIGRATION_MARKER).read_text(
+            encoding="utf-8"))
+        if isinstance(info, dict) and info.get("migrated"):
+            return info
+    except (OSError, ValueError):
+        _log.debug("migration marker read failed", exc_info=True)
+    return {"migrated": False}
+
 
 # 配置版本号：升级时按版本做迁移（见 Config.load）。
 # v2：多用户可见性默认改 fail-closed（acl_default_visible/acl_default_online
@@ -562,6 +697,10 @@ class Config:
 
     def load(self):
         with _LOCK:
+            global _LEGACY_MIGRATE_TRIED, _LEGACY_MIGRATION
+            if not _LEGACY_MIGRATE_TRIED and not _STATE.is_file():
+                _LEGACY_MIGRATE_TRIED = True
+                _LEGACY_MIGRATION = migrate_legacy_state(_STATE.parent)
             self._restored_from_backup = False
             _read_missing = False
             j, _read_missing, self._restored_from_backup = config_stages.read_raw(

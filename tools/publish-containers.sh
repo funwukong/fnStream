@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================================
-# 构建并（可选）发布 fnmedia-ext 外挂运行时公开镜像到 Docker Hub。
+# 构建并（可选）发布飞流 fnStream 外挂运行时公开镜像到 Docker Hub。
 #
 # 镜像（均【不含】第三方私有加密 jar / 凭证；公开可匿名拉取）：
 #   <REG>/fnmedia-spider-runner:<TAG>   JVM21+Node20 引擎（~476MB），

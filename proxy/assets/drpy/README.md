@@ -7,7 +7,7 @@
 ## 启动
 
 ```bash
-cd /vol1/1000/Ai工作区/fnmedia-ext/proxy/assets/drpy
+cd /vol1/1000/Ai工作区/fnStream/proxy/assets/drpy
 /var/apps/nodejs_v24/target/bin/node --import ./register.mjs sidecar.mjs
 ```
 

@@ -92,7 +92,7 @@ if [ "$DO_PUSH" -eq 1 ]; then
     DO_TAG="${DO_TAG:-v${VERSION}}"
   fi
   if [ -n "$DO_TAG" ]; then
-    git tag -f -a "$DO_TAG" -m "fnmedia-ext ${DO_TAG}（公开构建）" public >/dev/null
+    git tag -f -a "$DO_TAG" -m "fnStream 飞流 ${DO_TAG}（公开构建）" public >/dev/null
     # 远端已存在同名标签（重发热修版本）时先删除再推送
     if git ls-remote --exit-code --tags origin "refs/tags/${DO_TAG}" >/dev/null 2>&1; then
       git push origin ":refs/tags/${DO_TAG}" >/dev/null 2>&1
@@ -105,14 +105,14 @@ if [ "$DO_PUSH" -eq 1 ]; then
     command -v gh >/dev/null 2>&1 || { echo "ERROR: 未找到 gh，无法创建 Release（仍已推送代码/标签）" >&2; exit 1; }
 
     # —— 固定双版本发布：先全功能(-full)，后轻量(裸名与-lite)。
-    # 两个 build 都产出同一裸名 dist/fnmedia-ext-<ver>.fpk（互相覆盖），
+    # 两个 build 都产出同一裸名 dist/fnstream-<ver>.fpk（互相覆盖），
     # 故必须先构建全功能并复制为 -full，最后再构建轻量版占位裸名/-lite，
     # 保证无后缀裸名恒为轻量版（轻量版用户自更新按裸名下载）。
-    LITE_PUB="dist/fnmedia-ext-${VERSION}-public.fpk"
-    LITE_FPK="dist/fnmedia-ext-${VERSION}-lite.fpk"
-    LITE_BASE="dist/fnmedia-ext-${VERSION}.fpk"
-    FULL_PUB="dist/fnmedia-ext-${VERSION}.fpk"
-    FULL_FPK="dist/fnmedia-ext-${VERSION}-full.fpk"
+    LITE_PUB="dist/fnstream-${VERSION}-public.fpk"
+    LITE_FPK="dist/fnstream-${VERSION}-lite.fpk"
+    LITE_BASE="dist/fnstream-${VERSION}.fpk"
+    FULL_PUB="dist/fnstream-${VERSION}.fpk"
+    FULL_FPK="dist/fnstream-${VERSION}-full.fpk"
 
     # 1) 全功能版：全功能源码树构建（不剥离）；打包脚本已剔除维护者个人源/凭证/jar/APK。
     echo "[publish] 构建全功能版 fpk（剔除个人源）…"
@@ -166,11 +166,11 @@ if [ "$DO_PUSH" -eq 1 ]; then
 
     # 归档一份全功能版到本地仓库外目录（与 Release 的 -full 同源，已剔除个人源）。
     echo "[publish] 归档全功能版到本地目录…"
-    ARC="${FNM_LOCAL_ARCHIVE_DIR:-/vol1/1000/Ai工作区/fnmedia-ext-local-fpk}"
+    ARC="${FNM_LOCAL_ARCHIVE_DIR:-/vol1/1000/Ai工作区/fnstream-local-fpk}"
     mkdir -p "$ARC"
-    cp -f "$FULL_FPK" "$ARC/fnmedia-ext-${VERSION}-full.fpk"
-    ( cd "$ARC" && sha256sum "fnmedia-ext-${VERSION}-full.fpk" > "fnmedia-ext-${VERSION}-full.fpk.sha256" )
-    echo "[publish] 本地全功能归档：$ARC/fnmedia-ext-${VERSION}-full.fpk"
+    cp -f "$FULL_FPK" "$ARC/fnstream-${VERSION}-full.fpk"
+    ( cd "$ARC" && sha256sum "fnstream-${VERSION}-full.fpk" > "fnstream-${VERSION}-full.fpk.sha256" )
+    echo "[publish] 本地全功能归档：$ARC/fnstream-${VERSION}-full.fpk"
   fi
 else
   echo "[publish] 已提交到本地 public，未推送。确认无误后运行："

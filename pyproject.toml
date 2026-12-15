@@ -3,9 +3,9 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "fnmedia-ext"
+name = "fnstream"
 dynamic = ["version"]
-description = "飞牛影视（fnOS trim.media）在线资源扩展：可逆接管插件"
+description = "飞流 fnStream：飞牛影视（fnOS trim.media）在线资源扩展，可逆接管插件"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi==0.162.2",

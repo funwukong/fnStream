@@ -10,13 +10,13 @@ def test_admin_theme_restores_switches_and_resets():
     assert head.index(bootstrap) < head.index("<style>")
     _node_ok(r'''
 const assert = require('node:assert/strict');
-const key = 'fnmedia-ext.admin.theme.v1';
+const key = 'fnstream.admin.theme.v1';
 const root = {dataset:{}, style:new Map()};
 root.style.setProperty = root.style.set.bind(root.style);
 const system = {matches:true, addEventListener(_, fn){this.change = fn;}};
 const window = {matchMedia:()=>system, addEventListener(type, fn){this[type] = fn;}};
 const document = {documentElement:root};
-const store = new Map([['unrelated','untouched'], [key, JSON.stringify({
+const store = new Map([['unrelated','untouched'], ['fnmedia-ext.admin.theme.v1', JSON.stringify({
   mode:'light', palette:'custom', custom:'#FFFF00'
 })]]);
 let blocked = false;

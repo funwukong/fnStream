@@ -1,16 +1,16 @@
 {
     ".url": {
-        "fnmedia-ext.main": {
-            "title": "影视在线扩展管理",
+        "fnstream.main": {
+            "title": "飞流管理",
             "desc": "在线资源站 / 搜索播放 / 播放记录",
             "icon": "images/icon_{0}.png",
             "type": "iframe",
             "protocol": "http",
             "port": "",
-            "url": "/app/fnmedia-ext/",
+            "url": "/app/fnstream/",
             "allUsers": false,
-            "gatewaySocket": "fnmedia-ext.sock",
-            "gatewayPrefix": "/app/fnmedia-ext",
+            "gatewaySocket": "fnstream.sock",
+            "gatewayPrefix": "/app/fnstream",
             "control": {
                 "accessPerm": "readonly",
                 "portPerm": "hidden",

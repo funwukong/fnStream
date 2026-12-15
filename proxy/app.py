@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""fnmedia-ext 主代理（FastAPI）。
+"""飞流 fnStream 主代理（FastAPI）。
 
 链路：nginx(/v) -> 本代理(UDS) -> trim-media 官方后端(upstream UDS)
 策略：
@@ -6398,7 +6398,7 @@ async def online_poster(tok_path: str, request: Request):
 
 @app.get("/_ext/healthz")
 async def healthz():
-    return {"ok": True, "service": "fnmedia-ext", "upstream": _up_status()}
+    return {"ok": True, "service": "fnstream", "upstream": _up_status()}
 
 
 def _up_status() -> str:

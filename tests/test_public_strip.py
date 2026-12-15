@@ -37,7 +37,7 @@ def _tree(tmp_path: Path, leak: bool = False) -> Path:
     (root / "requirements.lock").write_text(
         f"fastapi==0.162.2\n{_WM}==49.0.0\n", encoding="utf-8")
     (root / "pyproject.toml").write_text(
-        "[project]\nname = \"fnmedia-ext\"\ndependencies = [\n"
+        "[project]\nname = \"fnstream\"\ndependencies = [\n"
         f"    \"fastapi==0.162.2\",\n"
         f"    \"{_WM}==49.0.0\",\n]\n",
         encoding="utf-8")

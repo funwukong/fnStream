@@ -5,7 +5,7 @@
 - 资产仅在本仓库自己的 Release 附件中按文件名规则挑选（轻量版/全功能版）；
 - 下载后强制 sha256 校验（Release 必须带同名 .sha256 附件），不符则拒绝安装；
 - 安装走 systemd-run 瞬态系统单元做自包含热替换（独立于本服务 cgroup，
-  停 fnmedia-ext 不会杀掉它）：先备份整份代码（tar，不含 .venv/state）与
+  停 fnStream 不会杀掉它）：先备份整份代码（tar，不含 .venv/state）与
   state→停服→解包 rsync 覆盖代码（保留 .venv）→恢复 state→install.sh
   渲染单元并重启；install.sh 失败或服务未起则从代码备份整体回滚并重启
   旧版；与 fpk 的 upgrade 生命周期等价；
@@ -47,7 +47,7 @@ try:
 except Exception:  # pragma: no cover
     features = None
 
-REPO_SLUG = "funwukong/fnmedia-ext"
+REPO_SLUG = "funwukong/fnStream"
 API_BASE = f"https://api.github.com/repos/{REPO_SLUG}/releases"
 # 检查结果缓存时长（秒）：避免频繁打 GitHub，也让管理页打开即时。
 CHECK_TTL = 30 * 60
@@ -71,7 +71,7 @@ _STATE: dict = {
 }
 
 _ROOT = Path(__file__).resolve().parent.parent
-_STATE_FILE = Path("/tmp/fnmedia-update/state.json")
+_STATE_FILE = Path("/tmp/fnstream-update/state.json")
 
 
 def _persist() -> None:
@@ -100,7 +100,7 @@ def _restore() -> None:
             if snap.get("status") in ("downloading", "installing"):
                 ok_ver = ""
                 try:
-                    _txt = Path("/tmp/fnmedia-update/apply-result").read_text(
+                    _txt = Path("/tmp/fnstream-update/apply-result").read_text(
                         encoding="utf-8").strip()
                     if _txt.startswith("OK "):
                         ok_ver = _txt[3:].strip()
@@ -114,7 +114,7 @@ def _restore() -> None:
                 else:
                     snap["status"] = "error"
                     snap["progress"] = ("安装被中断：重启后仍停留在下载/安装中，"
-                                        "请检查 /tmp/fnmedia-update/apply.log")
+                                        "请检查 /tmp/fnstream-update/apply.log")
                     snap["last_error"] = (snap.get("last_error")
                                           or "安装中断，未确认完成")
                     snap["finished_at"] = time.time()
@@ -165,24 +165,39 @@ def edition_full() -> bool:
 def _pick_asset(assets: list[dict], full: bool) -> dict | None:
     """在 Release 附件里挑目标安装包。
 
-    全功能版：fnmedia-ext-<ver>-full.fpk
-    轻量版：fnmedia-ext-<ver>.fpk（排除 -full / -lite / -public），
+    全功能版：fnstream-<ver>-full.fpk
+    轻量版：fnstream-<ver>.fpk（排除 -full / -lite / -public），
             找不到则退回 -lite.fpk。
+    兼容旧资产名 fnmedia-ext-*.fpk（同类里新名优先），便于改名前
+    已发布的 Release 仍可被识别。
     """
     lite_plain = lite_alt = full_pkg = None
+    old_plain = old_alt = old_full = None
     for a in assets:
         name = a.get("name") or ""
         if not name.endswith(".fpk"):
             continue
+        is_new = bool(re.match(r"^fnstream-.+\.fpk$", name))
+        is_old = bool(re.match(r"^fnmedia-ext-.+\.fpk$", name))
+        if not (is_new or is_old):
+            continue
         if re.search(r"-full\.fpk$", name):
-            full_pkg = a
+            if is_new:
+                full_pkg = a
+            else:
+                old_full = a
         elif re.search(r"-(lite|public)\.fpk$", name):
-            lite_alt = a
-        elif re.match(r"^fnmedia-ext-.+\.fpk$", name):
+            if is_new:
+                lite_alt = a
+            else:
+                old_alt = a
+        elif is_new:
             lite_plain = a
+        else:
+            old_plain = a
     if full:
-        return full_pkg
-    return lite_plain or lite_alt
+        return full_pkg or old_full
+    return lite_plain or old_plain or lite_alt or old_alt
 
 
 def _version_key(tag: str) -> tuple:
@@ -217,7 +232,7 @@ def _fetch_release_sync() -> dict | None:
     except Exception:
         _include_pre = False
     headers = {"Accept": "application/vnd.github+json",
-               "User-Agent": "fnmedia-ext-updater"}
+               "User-Agent": "fnStream-updater"}
     last_err = ""
     for proxy in _proxy_candidates():
         try:
@@ -423,7 +438,7 @@ def _download_with_fallbacks(url: str, dest: Path, total_hint: int = 0) -> None:
         try:
             kwargs = dict(timeout=httpx.Timeout(DOWNLOAD_TIMEOUT, connect=15),
                           follow_redirects=True, trust_env=False,
-                          headers={"User-Agent": "fnmedia-ext-updater"})
+                          headers={"User-Agent": "fnStream-updater"})
             if proxy:
                 kwargs["proxy"] = proxy
             with httpx.Client(**kwargs) as cli:
@@ -464,7 +479,7 @@ def _get_text_with_fallbacks(url: str) -> str:
         try:
             kwargs = dict(timeout=httpx.Timeout(30, connect=12),
                           follow_redirects=True, trust_env=False,
-                          headers={"User-Agent": "fnmedia-ext-updater"})
+                          headers={"User-Agent": "fnStream-updater"})
             if proxy:
                 kwargs["proxy"] = proxy
             with httpx.Client(**kwargs) as cli:
@@ -490,7 +505,7 @@ def _write_upgrade_script(pkg: Path, target_version: str) -> Path:
     if not _is_valid_tag(target_version):
         raise ValueError(f"拒绝生成更新脚本：版本号不合规范: {target_version!r}")
     root = _live_root()
-    work = Path("/tmp/fnmedia-update")
+    work = Path("/tmp/fnstream-update")
     script = work / "apply-update.sh"
     marker = work / "apply-result"
     extract = work / ("extract-" + target_version.replace(".", "_"))
@@ -499,9 +514,9 @@ def _write_upgrade_script(pkg: Path, target_version: str) -> Path:
     root_q = str(root)
     marker_q = str(marker)
     body = f"""#!/usr/bin/env bash
-# fnmedia-ext 自更新热替换（瞬态系统单元执行，与 fpk upgrade 生命周期等价）。
+# 飞流 fnStream 自更新热替换（瞬态系统单元执行，与 fpk upgrade 生命周期等价）。
 set -uo pipefail
-exec >/tmp/fnmedia-update/apply.log 2>&1
+exec >/tmp/fnstream-update/apply.log 2>&1
 echo "[upd] start $(date -Is) target={target_version}"
 PKG={pkg_q!r}; EXTRACT={extract_q!r}; ROOT={root_q!r}; MARK={marker_q!r}
 fail(){{ echo "[upd] FAIL: $*"; echo "FAIL $*" > "$MARK"; exit 1; }}
@@ -517,7 +532,7 @@ echo "[upd] new version=$NEWVER"
 # /tmp 剩余空间不足 200MB 时直接失败，不停服、不动代码。
 FREE_MB="$(df -Pm /tmp 2>/dev/null | tail -1 | awk '{{print $4}}')"
 if [ -n "$FREE_MB" ] && [ "$FREE_MB" -lt 200 ]; then fail "磁盘空间不足（/tmp 剩余 ${{FREE_MB}}MB，需 200MB），已中止，未动代码"; fi
-CODEBK=/tmp/fnmedia-update/code-backup.tar.gz
+CODEBK=/tmp/fnstream-update/code-backup.tar.gz
 rm -f "$CODEBK"
 tar --exclude='.venv' --exclude='state' --exclude='__pycache__' --exclude='*.pyc' \
     --exclude='proxy/assets/spiders' --exclude='proxy/assets/catvod' \
@@ -529,20 +544,20 @@ echo "[upd] code backup done: $CODEBK"
 restore_code(){{
   echo "[upd] rolling back code from $CODEBK"
   [ -f "$CODEBK" ] || {{ echo "[upd] WARN: no code backup, cannot roll back"; return 1; }}
-  systemctl stop fnmedia-ext.service || true
+  systemctl stop fnstream.service || true
   tar xzf "$CODEBK" -C "$ROOT" || {{ echo "[upd] rollback extract failed"; return 1; }}
   find "$ROOT/proxy" -name '__pycache__' -type d -prune -exec rm -rf {{}} + 2>/dev/null || true
   bash "$ROOT/deploy/install.sh" || {{ echo "[upd] rollback restart failed"; return 1; }}
   sleep 3
-  systemctl is-active --quiet fnmedia-ext.service
+  systemctl is-active --quiet fnstream.service
 }}
 fail_after_replace(){{
   restore_code || echo "[upd] WARN: rollback failed, manual reinstall required"
   fail "$*"
 }}
 # 备份运行态：state 和 DRPY 本地配置；已移除的 Jar 资产不再保留。
-BK=/tmp/fnmedia-update/state-backup.tar.gz
-rm -f "$BK" /tmp/fnmedia-update/localjson-backup.tar.gz
+BK=/tmp/fnstream-update/state-backup.tar.gz
+rm -f "$BK" /tmp/fnstream-update/localjson-backup.tar.gz
 TARARGS=()
 [ -d "$ROOT/state" ] && TARARGS+=(state)
 [ -d "$ROOT/proxy/assets/drpy" ] && TARARGS+=(proxy/assets/drpy)
@@ -550,9 +565,9 @@ if [ "${{#TARARGS[@]}}" -gt 0 ]; then
   tar --ignore-failed-read -czf "$BK" -C "$ROOT" "${{TARARGS[@]}}" || true
 fi
 ( cd "$ROOT" 2>/dev/null && find proxy -name '*local.json' -type f 2>/dev/null \
-  | tar --ignore-failed-read -czf /tmp/fnmedia-update/localjson-backup.tar.gz -T - ) || true
+  | tar --ignore-failed-read -czf /tmp/fnstream-update/localjson-backup.tar.gz -T - ) || true
 # 停服（supervise 自动还原官方 socket）
-systemctl stop fnmedia-ext.service || true
+systemctl stop fnstream.service || true
 sleep 2
 # 覆盖代码：绝不使用 --delete（避免删掉用户自导入源/jar）。仅把包内文件叠加
 # 覆盖到 ROOT，并显式排除全部用户运行数据；这些目录 live 上有用户文件、包里
@@ -575,14 +590,14 @@ else
 fi
 # 恢复运行态（state / 本地资产 / local.json）
 [ -f "$BK" ] && tar xzf "$BK" -C "$ROOT" || true
-[ -f /tmp/fnmedia-update/localjson-backup.tar.gz ] && tar xzf /tmp/fnmedia-update/localjson-backup.tar.gz -C "$ROOT" || true
+[ -f /tmp/fnstream-update/localjson-backup.tar.gz ] && tar xzf /tmp/fnstream-update/localjson-backup.tar.gz -C "$ROOT" || true
 # 仅清理字节码缓存（不碰任何数据文件）
 find "$ROOT/proxy" -name '__pycache__' -type d -prune -exec rm -rf {{}} + 2>/dev/null || true
 echo "[upd] code replaced; installed VERSION=$(cat "$ROOT/VERSION" 2>/dev/null)"
 # 渲染 systemd 单元并重启（install.sh 内部会 daemon-reload/enable/restart）
 bash "$ROOT/deploy/install.sh" || fail_after_replace "install.sh 启动失败"
 sleep 3
-if systemctl is-active --quiet fnmedia-ext.service; then
+if systemctl is-active --quiet fnstream.service; then
   echo "[upd] OK service active; VERSION=$(cat "$ROOT/VERSION")"
   echo "OK $NEWVER" > "$MARK"
 else
@@ -599,14 +614,14 @@ def _launch_transient_updater(pkg: Path, target_version: str) -> None:
     script = _write_upgrade_script(pkg, target_version)
     # 先清结果标记
     try:
-        (Path("/tmp/fnmedia-update") / "apply-result").unlink(missing_ok=True)
+        (Path("/tmp/fnstream-update") / "apply-result").unlink(missing_ok=True)
     except Exception:  # noqa: BLE001
         _log.debug("_launch_transient_updater failed", exc_info=True)
         pass
-    unit = "fnmedia-ext-auto-update.service"
+    unit = "fnstream-auto-update.service"
     if shutil.which("systemd-run"):
         cmd = ["systemd-run", "--unit", unit, "--collect",
-               "--description", "fnmedia-ext self update",
+               "--description", "fnStream self update",
                "/bin/bash", str(script)]
     else:
         # 兜底：setsid 完全脱离（无 systemd-run 的环境）
@@ -619,10 +634,10 @@ def _launch_transient_updater(pkg: Path, target_version: str) -> None:
 
 
 def _blocking_install(info: dict, binp: str) -> None:
-    tmp_dir = Path("/tmp/fnmedia-update")
+    tmp_dir = Path("/tmp/fnstream-update")
     try:
         tmp_dir.mkdir(parents=True, exist_ok=True)
-        pkg_name = info["asset_name"] or "fnmedia-ext.fpk"
+        pkg_name = info["asset_name"] or "fnstream.fpk"
         pkg_path = tmp_dir / pkg_name
 
         with _LOCK:
@@ -652,7 +667,7 @@ def _blocking_install(info: dict, binp: str) -> None:
         _persist()
 
         # 走自包含的瞬态系统单元完成热替换（systemd-run，独立于本服务的 cgroup，
-        # 停 fnmedia-ext 不会连带杀掉它）。它与 fpk 的 upgrade_init/callback 等价：
+        # 停 fnStream 不会连带杀掉它）。它与 fpk 的 upgrade_init/callback 等价：
         # 停服→备份 state→解包校验→rsync 覆盖 repo 代码（保留 .venv/state）→
         # 恢复 state→install.sh 渲染并重启服务。不依赖应用中心 wizard RPC。
         _launch_transient_updater(pkg_path, info["version"])

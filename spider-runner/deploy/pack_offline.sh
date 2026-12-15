@@ -76,7 +76,7 @@ ARG="\${1:-all}"
 # 找到随插件落地的 spider-runner
 SR="\${RUNNER_HINT:-}"
 [ -z "\$SR" ] && for c in "\$D/spider-runner" \\
-    /vol2/@appcenter/fnmedia-ext/repo/spider-runner \\
+    /vol2/@appcenter/fnstream/repo/spider-runner \\
     "\${TRIM_APPDEST:-}/repo/spider-runner"; do
   [ -f "\$c/deploy/bootstrap_sidecar.sh" ] && SR="\$c" && break
 done
@@ -97,7 +97,7 @@ EOF
 chmod +x "$OUT/install.sh"
 
 {
-  echo "fnmedia-ext sidecar offline bundle (redroid)"
+  echo "fnStream sidecar offline bundle (redroid)"
   echo "built_at=$(date '+%Y-%m-%d %H:%M:%S %z')"
   echo "with_runner=$WITH_RUNNER"
   echo "redroid_image=$REDROID_IMAGE"

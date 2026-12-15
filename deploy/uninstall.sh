@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# fnmedia-ext 卸载：停止并移除单元；supervise 会原子换回官方 socket。
+# 飞流 fnStream 卸载：停止并移除单元；supervise 会原子换回官方 socket。
 # 用法：sudo bash deploy/uninstall.sh [--purge]
 #   --purge 同时删除运行配置与缓存（state/），不影响官方任何数据
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-systemctl stop fnmedia-ext 2>/dev/null || true
-systemctl disable fnmedia-ext.service 2>/dev/null || true
-rm -f /etc/systemd/system/fnmedia-ext.service
+systemctl stop fnstream 2>/dev/null || true
+systemctl disable fnstream.service 2>/dev/null || true
+rm -f /etc/systemd/system/fnstream.service
 systemctl daemon-reload || true
 
 sleep 1

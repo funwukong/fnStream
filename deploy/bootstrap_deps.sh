@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# fnmedia-ext 运行时依赖引导（被 install_callback / upgrade_callback 复用）。
+# 飞流 fnStream 运行时依赖引导（被 install_callback / upgrade_callback 复用）。
 #
 # 目标：在“干净、可能无法直连 PyPI”的飞牛 NAS 上高成功率地准备 .venv。
 #   1) 创建独立 venv（系统 python3-venv 缺失时尝试 virtualenv / 自带 ensurepip 兜底）；
@@ -11,10 +11,10 @@
 # 环境变量：
 #   FNMEDIA_REQUIRE_NET=1   跳过离线、强制在线（排障用）
 #   FNMEDIA_PIP_INDEX=URL   追加自定义 pip 源
-#   FNMEDIA_LOG=路径         日志文件（由 _common 提供默认值）
+#   FNSTREAM_LOG=路径（兼容 FNMEDIA_LOG）         日志文件（由 _common 提供默认值）
 set -uo pipefail
 
-LOG="${FNMEDIA_LOG:-/tmp/fnmedia-app.log}"
+LOG="${FNSTREAM_LOG:-${FNMEDIA_LOG:-/tmp/fnstream-app.log}}"
 log(){ echo "[deps] $*" >> "$LOG" 2>&1 || true; }
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

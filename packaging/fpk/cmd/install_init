@@ -14,9 +14,9 @@ esac
 _norm="$(printf '%s' "${agree_raw}" | tr -d '[]"[:space:]' | tr 'A-Z' 'a-z')"
 [ "${_norm}" = "agree" ] && agree_ok=1
 if [ "${agree_ok}" -ne 1 ]; then
-  fnmedia_fail "请先阅读并勾选同意《免责声明》后再安装。本插件仅供学习交流，本身不内置任何影视资源。"
+  fnstream_fail "请先阅读并勾选同意《免责声明》后再安装。本插件仅供学习交流，本身不内置任何影视资源。"
 fi
 
-[ -S /var/run/trim_media.sock ] || fnmedia_fail "未检测到官方\"飞牛影视\"：请先安装并启动飞牛影视"
-command -v python3 >/dev/null 2>&1 || fnmedia_fail "需要 python3"
+[ -S /var/run/trim_media.sock ] || fnstream_fail "未检测到官方\"飞牛影视\"：请先安装并启动飞牛影视"
+command -v python3 >/dev/null 2>&1 || fnstream_fail "需要 python3"
 exit 0

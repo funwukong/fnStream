@@ -178,7 +178,7 @@ def _spawn() -> bool:
 def _spawn_resolver() -> None:
     """拉起官方 resolver（MacCMS 映射层，127.0.0.1:18821）。
 
-    与官方 fnmedia-ext 同架构：内核 compat /api/* → resolver driver
+    与官方同架构：内核 compat /api/* → resolver driver
     → MacCMS provide/vod，插件登记为普通 CMS 源 + 独立库。
     """
     global _resolver_proc

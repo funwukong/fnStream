@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# fnmedia-ext FPK 打包：组装骨架 + 项目主体 → fnpack build → dist/*.fpk
+# 飞流 fnStream FPK 打包：组装骨架 + 项目主体 → fnpack build → dist/*.fpk
 # 用法：packaging/fpk/build.sh [--public] [--stage-only DIR] [--fnpack /path] [--out dist]
 #   --public  公开包：只含通用公开能力（在全功能源码树上会先执行构建期裁剪）
 set -euo pipefail
@@ -133,7 +133,7 @@ echo "[fpk] 组装完成: ${STAGE} (version=${VERSION})"
 
 if [ "${USE_PY_FPK}" -eq 1 ]; then
   mkdir -p "${OUT_DIR}"
-  FINAL="${OUT_DIR}/fnmedia-ext-${VERSION}$([ "${PUBLIC}" -eq 1 ] && echo '-public' || true).fpk"
+  FINAL="${OUT_DIR}/fnstream-${VERSION}$([ "${PUBLIC}" -eq 1 ] && echo '-public' || true).fpk"
   "${PYTHON:-python3}" "${PY_FPKPACK}" --stage "${STAGE}" --out "${FINAL}" --verify
   ( cd "$(dirname "${FINAL}")" && sha256sum "$(basename "${FINAL}")" > "$(basename "${FINAL}").sha256" )
   echo "[fpk] Python fallback 打包完成: ${FINAL}"
@@ -177,7 +177,7 @@ BUILT="$(find "${WORK}" "${STAGE}" -maxdepth 2 -name '*.fpk' -print -quit 2>/dev
 [ -n "${BUILT}" ] || { echo "ERROR: fnpack 未产出 .fpk" >&2; exit 1; }
 mkdir -p "${OUT_DIR}"
 SUFFIX=""; [ "${PUBLIC}" -eq 1 ] && SUFFIX="-public"
-FINAL="${OUT_DIR}/fnmedia-ext-${VERSION}${SUFFIX}.fpk"
+FINAL="${OUT_DIR}/fnstream-${VERSION}${SUFFIX}.fpk"
 mv "${BUILT}" "${FINAL}"
 ( cd "$(dirname "${FINAL}")" && sha256sum "$(basename "${FINAL}")" > "$(basename "${FINAL}").sha256" )
 echo "[fpk] 打包完成: ${FINAL}"

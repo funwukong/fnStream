@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# 把【完整构建】部署到本机 NAS 的 fnmedia-ext 安装副本并重启。
+# 把【完整构建】部署到本机 NAS 的飞流 fnStream 安装副本并重启。
 # 约定：新版完整构建只部署到本地，不推送 GitHub；公开发布用 publish-public.sh。
 #
 # 用法：tools/deploy-local.sh [--no-restart]
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-DEST="${FNM_DEST:-/vol2/@appcenter/fnmedia-ext/repo}"
-SERVICE="${FNM_SERVICE:-fnmedia-ext.service}"
+DEST="${FNM_DEST:-/vol2/@appcenter/fnstream/repo}"
+SERVICE="${FNM_SERVICE:-fnstream.service}"
 RESTART=1
 [ "${1:-}" = "--no-restart" ] && RESTART=0
 

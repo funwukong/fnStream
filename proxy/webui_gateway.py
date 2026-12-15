@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""飞牛桌面应用网关：/app/fnmedia-ext → fnmedia FastAPI Unix socket。
+"""飞牛桌面应用网关：/app/fnstream → fnStream FastAPI Unix socket。
 
-App Center 桌面入口使用同源 HTTPS 路径 `/app/fnmedia-ext/`，并按
-ui/config 中的 gatewaySocket 连接应用根目录下的 fnmedia-ext.sock。
+App Center 桌面入口使用同源 HTTPS 路径 `/app/fnstream/`，并按
+ui/config 中的 gatewaySocket 连接应用根目录下的 fnstream.sock。
 本进程负责：
 1. 接受网关注入的 HTTP 请求；
-2. 去掉 `/app/fnmedia-ext` 前缀；
+2. 去掉 `/app/fnstream` 前缀；
 3. 原样转发到主代理的 Unix socket（默认 /var/run/trim_media.sock）。
 
 媒体播放仍走 nginx 的 /v/media 主 socket；该网关仅服务桌面管理窗口。
@@ -18,8 +18,8 @@ import sys
 import threading
 from pathlib import Path
 
-APP_PREFIX = "/app/fnmedia-ext"
-SOCK_NAME = "fnmedia-ext.sock"
+APP_PREFIX = "/app/fnstream"
+SOCK_NAME = "fnstream.sock"
 MAX_HEADER = 1 << 20
 MAX_BODY = 64 << 20  # 管理页提交数据很小；留出足够安全余量
 RELAY_TIMEOUT = 60
@@ -30,7 +30,7 @@ def gateway_socket_path(base: Path) -> Path:
     parent = base.resolve().parent
     if (parent / "ui").is_dir() and base.name == "repo":
         return parent / SOCK_NAME
-    run = Path("/run/fnmedia-ext")
+    run = Path("/run/fnstream")
     run.mkdir(parents=True, exist_ok=True)
     return run / SOCK_NAME
 
@@ -162,10 +162,10 @@ def serve(gateway_sock: Path, upstream_sock: Path) -> None:
         os.chown(gateway_sock, -1, upstream_sock.stat().st_gid)
         os.chmod(gateway_sock, 0o660)
     except OSError:
-        print("[fnmedia-gateway] socket 改组/改权失败，回退 0o666", flush=True)
+        print("[fnstream-gateway] socket 改组/改权失败，回退 0o666", flush=True)
         os.chmod(gateway_sock, 0o666)
     server.listen(64)
-    print(f"[fnmedia-gateway] {gateway_sock} -> {upstream_sock}", flush=True)
+    print(f"[fnstream-gateway] {gateway_sock} -> {upstream_sock}", flush=True)
     while True:
         client, _ = server.accept()
         threading.Thread(target=_handle, args=(client, upstream_sock), daemon=True).start()

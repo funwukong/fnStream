@@ -215,7 +215,7 @@ async def ext_titles_cache_clear(request: Request):
     def _restart():
         import os
         time.sleep(1.2)
-        os.system("systemctl restart fnmedia-ext >/dev/null 2>&1 &")
+        os.system("systemctl restart fnstream >/dev/null 2>&1 &")
 
     threading.Thread(target=_restart, daemon=True).start()
     return {"code": 0, "msg": "已清空，服务重启中"}
@@ -363,7 +363,7 @@ async def ext_cache_clear(request: Request):
                 _log.debug("_clear_titles_restart failed", exc_info=True)
                 pass
             time.sleep(1.0)
-            os.system("systemctl restart fnmedia-ext >/dev/null 2>&1 &")
+            os.system("systemctl restart fnstream >/dev/null 2>&1 &")
 
         threading.Thread(target=_clear_titles_restart, daemon=True).start()
     return {"code": 0, "data": {"cleared": done, "restart": need_restart},
@@ -804,6 +804,7 @@ async def ext_status(request: Request, catalog_only: bool = False):
         bool(config.read("acl_default_online", True))
     return {"ok": True,
             "build": BUILD_LABEL,
+            "legacy_migration": cfgmod.migration_status(),
             "identity": _id_health,
             **progress,
             "fail_open_warning": (

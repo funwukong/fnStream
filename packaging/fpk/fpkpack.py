@@ -5,7 +5,7 @@
 arm64/aarch64 均 404），在 aarch64 机器上跑不了（SIGILL）。本项目需要在
 arm64 环境（含 CI 容器）打 .fpk，因此按官方 fpk 的实际布局复刻打包逻辑。
 
-fpk 布局（对照官方 fnmedia-ext-0.2.41-public.fpk 实测确认）：
+fpk 布局（对照官方 fpk 实测确认）：
 
     .fpk = gzip(tar(
         manifest          顶层，键值对文本，"checksum = <md5(app.tgz)>"

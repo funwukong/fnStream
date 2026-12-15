@@ -577,7 +577,7 @@ class HttpCorePathsTests(unittest.IsolatedAsyncioTestCase):
         r = await self.client.get("/v/online-admin")
         self.assertEqual(r.status_code, 200)
         self.assertIn("text/html", r.headers.get("content-type", ""))
-        self.assertIn("fnmedia-ext 管理台", r.text)
+        self.assertIn("fnStream 飞流管理台", r.text)
         # 不再 no-store：改为可协商缓存，配 ETag 走 304
         self.assertIn("no-cache", r.headers.get("cache-control", ""))
         self.assertNotIn("no-store", r.headers.get("cache-control", ""))

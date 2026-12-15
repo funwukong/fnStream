@@ -372,7 +372,7 @@ function loadSource(source) {
 function makeHost(site) {
   const allow = (site.permissions && site.permissions.http) || [];
   const host = {
-    version: { app: "fnmedia-ext", spec: "idj1" },
+    version: { app: "fnStream", spec: "idj1" },
     has: (cap) => new Set(["http", "http.direct", "http.cookies", "cookie", "cookieShare",
       "html", "crypto.hash", "crypto.hmac", "crypto.aes", "crypto.rsa", "codec",
       "m3u8", "storage", "settings", "url"]).has(String(cap)),

@@ -3,11 +3,12 @@
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"/>
-<title>fnmedia-ext 管理台</title>
+<title>fnStream 飞流管理台</title>
 <script>
 /* Apply saved appearance before the page is painted. */
 const adminTheme = (() => {
-  const key = 'fnmedia-ext.admin.theme.v1';
+  const key = 'fnstream.admin.theme.v1';
+  const legacyKey = 'fnmedia-ext.admin.theme.v1';
   const presets = {
     indigo: '#4f46e5', blue: '#2563eb', teal: '#0f766e',
     rose: '#be185d', amber: '#b45309', slate: '#475569',
@@ -34,7 +35,7 @@ const adminTheme = (() => {
     catch { return {...defaults}; }
   };
   let state = {...defaults};
-  try { state = decode(window.localStorage.getItem(key)); } catch {}
+  try { state = decode(window.localStorage.getItem(key) || window.localStorage.getItem(legacyKey)); } catch {}
 
   const rgb = hex => hex.slice(1).match(/../g).map(channel => parseInt(channel, 16));
   const mix = (from, to, weight) => from.map((channel, i) => Math.round(channel + (to[i] - channel) * weight));
@@ -446,7 +447,7 @@ html[data-hide-score] .qbadge{font-size:10px}
   <aside class="sidebar">
     <div class="brand">
       <div class="brand-mark" aria-hidden="true"></div>
-      <div><div class="brand-name">fnmedia-ext</div><div class="brand-sub">管理台</div></div>
+      <div><div class="brand-name">飞流 fnStream</div><div class="brand-sub">管理台</div></div>
     </div>
     <nav class="nav" id="nav" aria-label="管理台页面">
       <button type="button" class="nav-item active" data-page="overview" aria-controls="page-overview" aria-current="page"><span class="nav-icon" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/></svg></span>概览</button>
@@ -479,10 +480,11 @@ html[data-hide-score] .qbadge{font-size:10px}
       </header>
 
       <div class="card">
-        <div class="card-title">fnmedia-ext 服务</div>
+        <div class="card-title">飞流服务</div>
         <label class="switch-row"><input type="checkbox" id="extensionEnabled" onchange="saveExtensionEnabled()"/>
-          <span>启用 fnmedia-ext 服务<span class="sub">关闭后影视请求由飞牛官方服务处理，管理页仍可用；重新开启会重载资源站路由与热门榜单。</span></span></label>
+          <span>启用飞流服务<span class="sub">关闭后影视请求由飞牛官方服务处理，管理页仍可用；重新开启会重载资源站路由与热门榜单。</span></span></label>
         <div class="hint" id="extensionEnabledMsg"></div>
+        <div class="hint" id="migrationHint"></div>
       </div>
 
       <div class="card">
@@ -1258,16 +1260,17 @@ html[data-hide-score] .qbadge{font-size:10px}
   <h2 class="page-title" id="title-about" tabindex="-1">关于</h2>
       </header>
       <div class="card">
-        <div class="card-title">🎬 fnmedia-ext · 飞牛影视在线扩展</div>
-        <p class="card-sub">在原生搜索 / 媒体库注入在线影视并直接调用飞牛原生播放器播放。</p>
+        <div class="card-title">🎬 飞流 fnStream</div>
+        <p class="card-sub">为飞牛影视注入多源在线影视、短剧与直播（自定义订阅），原生搜索、媒体库与播放器直接可用；支持源代理（socks5/socks5h/http/https）。不内置任何资源与频道，内容由你自行添加的接口与订阅提供。</p>
         <div class="stack sm muted">
-          <div>开发作者：<a href="https://github.com/funwukong/fnmedia-ext" target="_blank" rel="noopener">funwukong</a></div>
+          <div>开发作者：<a href="https://github.com/funwukong/fnStream" target="_blank" rel="noopener">funwukong</a></div>
         </div>
         <div class="stack sm muted">
           <div>· 热门资源：豆瓣真实榜单四库，点击搜源、优先高质量源播放。</div>
           <div>· 海量片库：苹果 CMS 分类深翻，跨源聚合成海量四库与单源独立库。</div>
         </div>
         <div class="hint" id="aboutEdition"></div>
+        <div class="hint" id="aboutMigrationHint"></div>
       </div>
 
       <div class="card">
@@ -1338,7 +1341,7 @@ html[data-hide-score] .qbadge{font-size:10px}
           <div><b>3. 版权归原权利人：</b>第三方接口返回内容的版权归原权利人所有。本项目不依附、不代表任何内容提供方，不对任何第三方内容的合法性、准确性、可用性负责；如涉及版权问题，请联系内容实际提供方处理。</div>
           <div><b>4. 仅供学习交流：</b>本工具仅供学习、研究与个人合法播放自有或已获授权内容使用，<b>不得用于商业用途，不得下载、录制、再传播任何侵权内容</b>。请遵守你所在地的法律法规。</div>
           <div><b>5. 风险与责任：</b>第三方接口可能失效、变更或包含不当内容；使用过程中产生的流量、账号、费用与一切法律责任均由<b>使用者本人</b>承担，与本工具作者无关。请合法、自律使用，并妥善管理设备与访问权限，避免 18 周岁以下人员接触不适宜内容。</div>
-          <div><b>6. 侵权处理：</b>如任何权利人认为本工具的某项技术实现涉及其合法权益，可通过<a href="https://github.com/funwukong/fnmedia-ext" target="_blank" rel="noopener">项目仓库</a> Issue 联系作者 funwukong，核实后将及时处理。</div>
+          <div><b>6. 侵权处理：</b>如任何权利人认为本工具的某项技术实现涉及其合法权益，可通过<a href="https://github.com/funwukong/fnStream" target="_blank" rel="noopener">项目仓库</a> Issue 联系作者 funwukong，核实后将及时处理。</div>
         </div>
       </div>
     </section>
@@ -1905,7 +1908,7 @@ async function copyDiagnosis(){
     const devs=LIVE_DATA;
     const now=new Date();
     const lines=[];
-    lines.push("fnmedia-ext 播放诊断 · "+now.toLocaleString());
+    lines.push("飞流 fnStream 播放诊断 · "+now.toLocaleString());
     lines.push("服务: "+location.host+" · 设备数 "+devs.length);
     devs.forEach((dv,i)=>{
       lines.push("");
@@ -3390,7 +3393,7 @@ async function exportCmsSources(){
     if(!list.length){toast("当前没有可导出的 CMS 源","fail");return;}
     const blob=new Blob([JSON.stringify(r.data,null,2)],{type:"application/json"});
     const a=document.createElement("a");a.href=URL.createObjectURL(blob);
-    a.download="fnmedia-cms-sources.json";document.body.appendChild(a);a.click();
+    a.download="fnstream-cms-sources.json";document.body.appendChild(a);a.click();
     setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove();},1000);
     toast("已导出 "+list.length+" 个 CMS 源");
   }catch(e){toast("导出失败："+e.message,"fail");}
@@ -3692,7 +3695,7 @@ async function exportConfigBackup(){
     if(r.code!==0)throw new Error(r.msg||'导出失败');
     const blob=new Blob([JSON.stringify(r.data,null,2)],{type:'application/json'});
     const a=document.createElement('a');a.href=URL.createObjectURL(blob);
-    a.download='fnmedia-config-redacted.json';document.body.appendChild(a);a.click();
+    a.download='fnstream-config-redacted.json';document.body.appendChild(a);a.click();
     setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove();},1000);
     toast('已导出脱敏配置');
   }catch(e){toast('导出失败：'+e.message,'fail');}
@@ -3725,7 +3728,7 @@ async function resetAll(){
     if(br.code!==0)throw new Error(br.msg||'备份导出失败，已取消重置');
     const blob=new Blob([JSON.stringify(br.data,null,2)],{type:'application/json'});
     const a=document.createElement('a');a.href=URL.createObjectURL(blob);
-    a.download='fnmedia-config-before-reset.json';document.body.appendChild(a);a.click();
+    a.download='fnstream-config-before-reset.json';document.body.appendChild(a);a.click();
     setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove();},1000);
     if(!confirm("备份已下载。\n\n再次确认：现在清空所有设置与资源站列表？"))return;
     const j=await jpost("/v/api/ext/config/reset",{});
@@ -3771,6 +3774,10 @@ async function loadStatus(){
   STATUS=await jget("/v/api/ext/status");
   CFG=STATUS.config;
   if($("extensionEnabled"))$("extensionEnabled").checked=CFG.extension_enabled!==false;
+  const _mig=STATUS.legacy_migration||{};
+  const _migText=_mig.migrated?"已自动迁移旧版配置与记录，确认无误后可卸载旧版。":"";
+  if($("migrationHint"))$("migrationHint").textContent=_migText;
+  if($("aboutMigrationHint"))$("aboutMigrationHint").textContent=_migText;
   PRIO=STATUS.source_priority||{};
 }
 async function saveExtensionEnabled(){
@@ -3781,7 +3788,7 @@ async function saveExtensionEnabled(){
     if(r.code!==0)throw new Error(r.msg||"保存失败");
     if(CFG)CFG.extension_enabled=enabled;
     msg.textContent=enabled?"服务已开启，正在重新载入资源站路由与榜单。":"服务已关闭，影视请求已恢复官方处理。";
-    toast(enabled?"fnmedia-ext 已开启":"fnmedia-ext 已关闭");
+    toast(enabled?"飞流已开启":"飞流已关闭");
   }catch(e){
     control.checked=!enabled;msg.textContent="设置失败："+e.message;
     toast("服务开关保存失败","fail");
@@ -3846,7 +3853,7 @@ async function downloadAcceptanceReport(){
     const blob=new Blob([JSON.stringify(d,null,2)],{type:"application/json"});
     const a=document.createElement("a");
     a.href=URL.createObjectURL(blob);
-    a.download="fnmedia-acceptance-"+ts+".json";
+    a.download="fnstream-acceptance-"+ts+".json";
     document.body.appendChild(a);a.click();a.remove();
     setTimeout(()=>URL.revokeObjectURL(a.href),3000);
     $("installCheckResult").textContent=

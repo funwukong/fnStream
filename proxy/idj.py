@@ -397,7 +397,7 @@ def _download(url: str, timeout: float = 15.0) -> str:
     """拉取订阅/manifest/入口 JS。"""
     _validate_download_url(url)
     with httpx.Client(timeout=timeout, follow_redirects=True,
-                      headers={"User-Agent": "fnmedia-ext/1.2.17"}) as c:
+                      headers={"User-Agent": "fnStream/1.4.0"}) as c:
         r = c.get(url)
         r.raise_for_status()
         data = r.content

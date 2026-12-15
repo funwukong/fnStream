@@ -16,7 +16,7 @@ from pathlib import Path
 _ASSET = Path(__file__).resolve().parent / "assets" / "admin.html"
 
 _FALLBACK = (
-    "<!doctype html><meta charset=utf-8><title>fnmedia-ext</title>"
+    "<!doctype html><meta charset=utf-8><title>fnStream 飞流</title>"
     "<p>管理页资源缺失：proxy/assets/admin.html（请重新安装扩展）。"
 )
 

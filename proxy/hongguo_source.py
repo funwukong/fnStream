@@ -21,7 +21,7 @@ def new_id(url: str) -> str:
 
 def _headers(source: dict) -> dict:
     token = str(source.get("token") or "").strip()
-    return {"User-Agent": "fnmedia-ext", "Accept": "application/json",
+    return {"User-Agent": "fnStream", "Accept": "application/json",
             **({"Authorization": f"Bearer {token}"} if token else {})}
 
 def stream_url(source: dict, episode_id: str, quality: str = "auto") -> str:

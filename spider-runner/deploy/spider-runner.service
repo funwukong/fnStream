@@ -1,17 +1,17 @@
 [Unit]
-Description=fnmedia-ext unified spider runner (JVM / Node / Android sidecar)
+Description=fnStream unified spider runner (JVM / Node / Android sidecar)
 After=network-online.target docker.service
 Wants=network-online.target
 
 [Service]
 Type=simple
 # 仓库部署目录（完整版）
-WorkingDirectory=/vol2/@appcenter/fnmedia-ext/repo/spider-runner/app
+WorkingDirectory=/vol2/@appcenter/fnstream/repo/spider-runner/app
 Environment=PYTHONUNBUFFERED=1
 Environment=RUNNER_HOST=0.0.0.0
 Environment=RUNNER_PORT=9100
-Environment=CATVOD_ASSET=/vol2/@appcenter/fnmedia-ext/repo/proxy/assets/catvod
-Environment=DRPY_ASSET=/vol2/@appcenter/fnmedia-ext/repo/proxy/assets/drpy
+Environment=CATVOD_ASSET=/vol2/@appcenter/fnstream/repo/proxy/assets/catvod
+Environment=DRPY_ASSET=/vol2/@appcenter/fnstream/repo/proxy/assets/drpy
 Environment=NODE_BIN=/var/apps/nodejs_v24/target/bin/node
 # Android bridge：redroid 容器把设备 9101 直映到 127.0.0.1:9110。
 # runner 不经过外网代理（android_bridge 模块内已强制 ProxyHandler({})）。
@@ -22,7 +22,7 @@ Environment=SIDECAR_IDLE_SECONDS=0
 # JVM / Node 内存上限
 Environment=JVM_MAX_HEAP=256m
 Environment=NODE_MAX_OLD=192
-ExecStart=/vol2/@appcenter/fnmedia-ext/repo/.venv/bin/python -u server.py
+ExecStart=/vol2/@appcenter/fnstream/repo/.venv/bin/python -u server.py
 Restart=on-failure
 RestartSec=3
 
