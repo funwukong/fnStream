@@ -1283,6 +1283,103 @@ async def ext_hgdj_refresh(request: Request):
     return {"code": 0, "msg": "", "data": hgdjmod.refresh_status()}
 
 
+@admin_router.get("/v/api/ext/zhibo/status")
+async def ext_zhibo_status():
+    """直播频道状态：开关/频道数/订阅状态（只读）。"""
+    import zhibo as _zb
+    return {"code": 0, "msg": "", "data": _zb.status()}
+
+
+@admin_router.post("/v/api/ext/zhibo/config")
+async def ext_zhibo_config(request: Request):
+    """直播开关/隐藏失效/播放方式（写端点，管理令牌由 admin_router 依赖守门）。"""
+    import zhibo as _zb
+    try:
+        body = await request.json()
+    except (ValueError, TypeError):
+        _log.debug("ext_zhibo_config body parse failed", exc_info=True)
+        body = {}
+    patch = {}
+    if isinstance(body, dict) and "enabled" in body:
+        patch["zhibo_enabled"] = bool(body["enabled"])
+    if isinstance(body, dict) and "hide_dead" in body:
+        patch["zhibo_hide_dead"] = bool(body["hide_dead"])
+    if isinstance(body, dict) and "direct" in body:
+        patch["zhibo_direct"] = bool(body["direct"])
+    if isinstance(body, dict) and isinstance(body.get("categories"), list):
+        picked = {str(x) for x in body["categories"]}
+        patch["zhibo_categories"] = [c for c in _zb.CATEGORIES
+                                     if c in picked]
+    if patch:
+        cfgmod.config.save(patch)
+    return {"code": 0, "msg": "", "data": _zb.status()}
+
+
+@admin_router.post("/v/api/ext/zhibo/refresh")
+async def ext_zhibo_refresh(request: Request):
+    """手动刷新全部自定义直播订阅（失败保留旧数据）。"""
+    import zhibo as _zb
+    data = await asyncio.to_thread(_zb.fetch_and_cache)
+    return {"code": 0, "msg": "", "data": data}
+
+
+async def _zhibo_body(request: Request) -> dict:
+    try:
+        body = await request.json()
+    except (ValueError, TypeError):
+        _log.debug("zhibo subscription body parse failed", exc_info=True)
+        body = {}
+    return body if isinstance(body, dict) else {}
+
+
+@admin_router.post("/v/api/ext/zhibo/subscription/add")
+async def ext_zhibo_subscription_add(request: Request):
+    """添加自定义直播订阅（json/m3u/txt 自动识别，立即拉取一次）。"""
+    import zhibo as _zb
+    body = await _zhibo_body(request)
+    try:
+        data = await asyncio.to_thread(
+            _zb.add_subscription, str(body.get("url") or ""))
+    except ValueError as exc:
+        return {"code": 400, "msg": str(exc), "data": _zb.status()}
+    return {"code": 0, "msg": "", "data": data}
+
+
+@admin_router.post("/v/api/ext/zhibo/subscription/toggle")
+async def ext_zhibo_subscription_toggle(request: Request):
+    """启停单个自定义直播订阅。"""
+    import zhibo as _zb
+    body = await _zhibo_body(request)
+    try:
+        data = _zb.set_subscription_enabled(
+            str(body.get("id") or ""), bool(body.get("enabled")))
+    except ValueError as exc:
+        return {"code": 400, "msg": str(exc), "data": _zb.status()}
+    return {"code": 0, "msg": "", "data": data}
+
+
+@admin_router.post("/v/api/ext/zhibo/subscription/remove")
+async def ext_zhibo_subscription_remove(request: Request):
+    """删除单个自定义直播订阅（含其落盘数据）。"""
+    import zhibo as _zb
+    body = await _zhibo_body(request)
+    try:
+        data = _zb.remove_subscription(str(body.get("id") or ""))
+    except ValueError as exc:
+        return {"code": 400, "msg": str(exc), "data": _zb.status()}
+    return {"code": 0, "msg": "", "data": data}
+
+
+@admin_router.post("/v/api/ext/zhibo/subscription/refresh")
+async def ext_zhibo_subscription_refresh(request: Request):
+    """刷新单个（带 id）或全部自定义直播订阅，失败保留旧数据。"""
+    import zhibo as _zb
+    body = await _zhibo_body(request)
+    await asyncio.to_thread(
+        _zb.refresh_subscriptions, None, str(body.get("id") or ""))
+    return {"code": 0, "msg": "", "data": _zb.status()}
+
+
 @admin_router.get("/v/api/ext/online")
 async def ext_online(q: str = "", limit: int = 200):
     from app import app, store  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
@@ -1477,8 +1574,12 @@ async def ext_set_config(request: Request):
         except (TypeError, ValueError):
             patch.pop("folder_bind_wait", None)
     if "update_proxy" in patch:
-        pu = str(patch["update_proxy"]).strip()[:300]
-        patch["update_proxy"] = pu if re.match(r"^(https?|socks5h?)://", pu) else ""
+        _pok, _pmsg, _pval = netutil.validate_proxy_url(
+            str(patch["update_proxy"] or ""))
+        if not _pok:
+            return JSONResponse({"code": 400, "msg": _pmsg},
+                                status_code=400)
+        patch["update_proxy"] = _pval
     if "pan_cache_ttl_hours" in patch:
         try:
             # 允许 1 小时 ~ 30 天（与上游钳制一致）
@@ -1695,7 +1796,7 @@ async def ext_set_config(request: Request):
 async def ext_set_subscription_proxy(request: Request):
     """设置/清空「仅拉取订阅资源」的代理（订阅配置/spider jar/DRPY脚本）。
 
-    播放、搜索、CMS 探测不走此代理。body: {"proxy":"http://user:pass@host:port"或""}
+    播放、搜索、CMS 探测不走此代理。body: {"proxy":"http(s)://user:pass@host:port"或"socks5h://host:port"或""}
     会即时保存并用该代理探测一次（拉一个轻量 URL），返回连通结果。
     """
     from app import app, config  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入

@@ -681,6 +681,41 @@ html[data-hide-score] .qbadge{font-size:10px}
         <div id="hgdjDiag" style="margin-top:8px"></div>
       </div>
       <div class="card">
+        <div class="card-title">📡 直播频道</div>
+        <p class="card-sub">不内置频道，请添加你自己的直播订阅；独立库，与影视库隔离，不进分类、榜单和全局搜索。未添加订阅时不显示直播库。</p>
+        <label class="switch-row">
+          <input type="checkbox" id="zhiboEnabled" onchange="saveZhiboCfg()"/>
+          <span>启用直播频道</span>
+        </label>
+        <label class="switch-row">
+          <input type="checkbox" id="zhiboHideDead" onchange="saveZhiboCfg()"/>
+          <span>隐藏失效频道
+            <span class="sub">无可用线路的频道不进直播库</span></span>
+        </label>
+        <div style="margin:8px 0">
+          <span>播放方式：</span>
+          <label style="margin-right:14px"><input type="radio" name="zhiboPlayMode" id="zhiboModeProxy" value="proxy" checked onchange="saveZhiboCfg()"/> 代理</label>
+          <label><input type="radio" name="zhiboPlayMode" id="zhiboModeDirect" value="direct" onchange="saveZhiboCfg()"/> 直连</label>
+          <div class="hint">直连时播放地址直接给客户端原始线路，不经本机转发；http 明文或需 UA 的线路直连可能播不了，播不了请切回代理。</div>
+        </div>
+        <div style="margin:8px 0">
+          <span>显示类别（勾的显示，没勾隐藏）：</span>
+          <div id="zhiboCategories" style="display:flex;gap:6px 14px;flex-wrap:wrap;margin-top:4px"></div>
+        </div>
+        <div class="btn-row">
+          <button class="small" onclick="refreshZhibo()">立即刷新订阅</button>
+        </div>
+        <div class="hint" id="zhiboStatus"></div>
+        <label class="field" style="margin-top:10px">
+          <span>你的直播订阅地址（json / m3u / txt 自动识别）</span>
+          <input type="url" id="zhiboSubUrl" placeholder="https://example.com/live.m3u"/>
+        </label>
+        <div class="btn-row">
+          <button class="small primary" onclick="addZhiboSub()">添加订阅</button>
+        </div>
+        <div id="zhiboSubs" style="margin-top:8px"></div>
+      </div>
+      <div class="card">
         <h3>观影统计</h3>
         <p class="card-sub">近 30 天观看条数、时长、最常看。</p>
         <div class="btn-row"><button class="small" onclick="loadViewingStats()">刷新统计</button><button class="small" onclick="loadLibraryCheckup()">媒体库体检</button></div>
@@ -776,13 +811,13 @@ html[data-hide-score] .qbadge{font-size:10px}
       <!-- 资源站取源代理（移植上游 v0.2.46/55；后端 /v/api/ext/source-proxy 已在） -->
       <details class="card">
         <summary class="card-title" style="cursor:pointer">🌐 资源站取源代理（可选 · 直连慢时）</summary>
-        <p class="card-sub" style="margin-top:8px">仅用于搜索、分类深翻、测速和播放地址解析；视频分片仍直连，不占代理带宽。留空即直连，不改变现有播放策略。</p>
+        <p class="card-sub" style="margin-top:8px">仅用于搜索、分类深翻、测速和播放地址解析；视频分片仍直连，不占代理带宽。留空即直连，不改变现有播放策略。支持 http/https/socks5/socks5h（如 <code>socks5h://用户:密码@主机:端口</code>，socks5h 由代理端解析域名，推荐）。</p>
         <div class="row">
           <label style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer">
             <input type="checkbox" id="srcProxyEnable" style="width:14px;height:14px;accent-color:var(--accent)" onchange="onSrcProxyToggle()"/> 已配置代理</label>
         </div>
         <div class="row">
-          <input type="text" id="srcProxyUrl" placeholder="http://Clash:密码@192.168.x.x:7890" style="flex:2" disabled/>
+          <input type="text" id="srcProxyUrl" placeholder="http://192.168.x.x:7890 或 socks5h://192.168.x.x:1080" style="flex:2" disabled/>
           <button class="small primary" id="srcProxySaveBtn" onclick="saveSrcProxy(true)" disabled>保存并测速</button>
           <button class="small ghost danger" id="srcProxyClearBtn" onclick="clearSrcProxy()" disabled>清空</button>
         </div>
@@ -827,9 +862,9 @@ html[data-hide-score] .qbadge{font-size:10px}
         <div class="card-title">订阅抓取代理（可选）
           <label style="float:right;display:flex;align-items:center;gap:6px;font-size:12px;font-weight:400;cursor:pointer">
             <input type="checkbox" id="subProxyEnable" style="width:14px;height:14px;accent-color:var(--accent)" onchange="onSubProxyToggle()"/> 启用代理</label></div>
-        <p class="card-sub">仅用于<strong>拉取订阅配置、DRPY 脚本</strong>（GitHub 等被墙/解析失败时可走 Clash）。<strong>播放、搜索、CMS 探测一律不走此代理</strong>。形如 <code>http://用户:密码@主机:端口</code>，清空=直连。</p>
+        <p class="card-sub">仅用于<strong>拉取订阅配置、DRPY 脚本</strong>（GitHub 等被墙/解析失败时可走 Clash）。<strong>播放、搜索、CMS 探测一律不走此代理</strong>。支持 http/https/socks5/socks5h，形如 <code>socks5h://用户:密码@主机:端口</code>（socks5h 由代理端解析域名），清空=直连。</p>
         <div class="row">
-          <input type="text" id="subProxyUrl" placeholder="http://Clash:密码@192.168.x.x:7890" style="flex:2" disabled/>
+          <input type="text" id="subProxyUrl" placeholder="http://192.168.x.x:7890 或 socks5h://192.168.x.x:1080" style="flex:2" disabled/>
           <button class="small" id="subProxySaveBtn" onclick="saveSubProxy(true)" disabled>保存并测试</button>
           <button class="small" id="subProxyClearBtn" onclick="clearSubProxy()" disabled>清空(直连)</button>
         </div>
@@ -1258,7 +1293,7 @@ html[data-hide-score] .qbadge{font-size:10px}
           <details style="margin-top:4px">
             <summary class="muted sm" style="cursor:pointer">下载慢 / 直连失败？点此设置更新代理（可选）</summary>
             <div style="display:flex;gap:6px;margin-top:6px;flex-wrap:wrap">
-              <input id="updProxy" type="text" class="input" placeholder="http://用户:密码@代理IP:端口（仅用于下载更新，留空直连）"
+              <input id="updProxy" type="text" class="input" placeholder="http://或socks5h://用户:密码@代理IP:端口（仅用于下载更新，留空直连）"
                      style="flex:1 1 240px;min-width:0">
               <button class="btn" id="updProxySave">保存代理</button>
             </div>
@@ -1624,10 +1659,10 @@ document.addEventListener("DOMContentLoaded",()=>{
   const ps=document.getElementById("updProxySave");
   if(ps)ps.addEventListener("click",async()=>{
     const v=(document.getElementById("updProxy").value||"").trim();
-    if(v && !/^(https?|socks5h?):\/\//.test(v)){alert("代理地址需以 http:// 或 https:// 或 socks5:// 开头");return;}
+    if(v && !/^(https?|socks5h?):\/\//i.test(v)){alert("代理地址需以 http://、https://、socks5:// 或 socks5h:// 开头，并带主机与端口，如 socks5h://192.168.x.x:1080");return;}
     try{
       const r=await jpost("/v/api/ext/config",{update_proxy:v});
-      if(r&&r.ok!==false){ps.textContent="已保存 ✓";setTimeout(()=>ps.textContent="保存代理",1500);loadUpdate(true);}
+      if(r&&r.code!==0){alert(r.msg||"保存失败");return;} if(r&&r.ok!==false){ps.textContent="已保存 ✓";setTimeout(()=>ps.textContent="保存代理",1500);loadUpdate(true);}
       else{alert("保存失败");}
     }catch(e){alert("保存失败："+e.message);}
   });
@@ -2131,6 +2166,7 @@ function renderLibrary(){
   if($("hgdjEnabled"))$("hgdjEnabled").checked=CFG.hgdj_enabled===true;
   if($("hgdjCacheMb"))$("hgdjCacheMb").value=CFG.hgdj_cache_max_mb??2048;
   renderHgdjStatus();
+  loadZhibo();
   if($("t4Libs"))$("t4Libs").innerHTML=LIBS.filter(x=>x.group==="t4").map(L=>libCardHtml(L,"📡")).join("");
   $("hotInterval").value=Math.round((CFG.hot_refresh_interval||21600)/3600);
   const c=STATUS.charts&&STATUS.charts.counts||{};
@@ -2217,6 +2253,78 @@ function renderHgdjStatus(){
   if(ni.state==="failed")parts.push("⚠️ Node 补装失败："+(ni.detail||""));
   if(e.last_error)parts.push("⚠️ "+e.last_error);
   el.textContent=parts.join(" · ");
+}
+async function loadZhibo(){
+  const el=$("zhiboStatus");if(!el)return;
+  try{
+    const r=await jget("/v/api/ext/zhibo/status");
+    if(r.code!==0)return;
+    const d=r.data||{};
+    if($("zhiboEnabled"))$("zhiboEnabled").checked=d.enabled!==false;
+    if($("zhiboHideDead"))$("zhiboHideDead").checked=d.hide_dead!==false;
+    if($("zhiboModeDirect"))$("zhiboModeDirect").checked=d.direct===true;
+    if($("zhiboModeProxy"))$("zhiboModeProxy").checked=d.direct!==true;
+    const parts=[];
+    parts.push(d.enabled===false?"已关闭":((d.subscriptions||[]).length?("库内 "+(d.channels_visible||0)+" 个频道"):"尚未添加订阅，添加后直播库会出现"));
+    if(d.channels_hidden_dead)parts.push("隐藏失效 "+d.channels_hidden_dead+" 个");
+    if(d.channels_hidden_category)parts.push("隐藏未勾类别 "+d.channels_hidden_category+" 个");
+    renderZhiboCategories(d.categories||[]);
+    if(d.last_ok===false&&(d.subscriptions||[]).length)parts.push("⚠️ 上次刷新失败，沿用旧数据");
+    if(d.subscriptions_failed)parts.push("⚠️ "+d.subscriptions_failed+" 个订阅拉取失败，沿用旧数据");
+    el.textContent=parts.join(" · ");
+    renderZhiboSubs(d.subscriptions||[]);
+  }catch(e){el.textContent="";}
+}
+function renderZhiboCategories(cats){
+  const box=$("zhiboCategories");if(!box)return;
+  box.innerHTML=cats.map(c=>`<label><input type="checkbox" class="zhibo-cat" value="${esc(c.name)}" ${c.enabled?"checked":""} onchange="saveZhiboCfg()"/> ${esc(c.name)}<span class="sub">（${c.channels||0}）</span></label>`).join("");
+}
+function renderZhiboSubs(subs){
+  const box=$("zhiboSubs");if(!box)return;
+  if(!subs.length){box.innerHTML="";return;}
+  box.innerHTML=subs.map(s=>{
+    const st=s.enabled===false?"已停用":(s.last_ok===false?"⚠️ 拉取失败，沿用旧数据":((s.channels||0)+" 个频道"+(s.format?" · "+esc(s.format):"")));
+    return `<div style="display:flex;gap:8px;align-items:center;margin:6px 0;flex-wrap:wrap">
+      <span style="flex:1;min-width:180px;word-break:break-all">${esc(s.url)}<span class="sub"> ${st}</span></span>
+      <button class="small" onclick="toggleZhiboSub('${esc(s.id)}',${s.enabled===false})">${s.enabled===false?"启用":"停用"}</button>
+      <button class="small" onclick="refreshZhiboSub('${esc(s.id)}')">刷新</button>
+      <button class="small" onclick="removeZhiboSub('${esc(s.id)}')">删除</button>
+    </div>`;}).join("");
+}
+async function addZhiboSub(){
+  const url=($("zhiboSubUrl").value||"").trim();
+  if(!url){toast("请填写订阅地址","fail");return;}
+  const r=await jpost("/v/api/ext/zhibo/subscription/add",{url});
+  if(r.code===0){toast("订阅已添加");$("zhiboSubUrl").value="";loadZhibo();}
+  else toast(r.msg||"添加失败","fail");
+}
+async function toggleZhiboSub(id,enabled){
+  const r=await jpost("/v/api/ext/zhibo/subscription/toggle",{id,enabled});
+  if(r.code===0)loadZhibo();else toast(r.msg||"操作失败","fail");
+}
+async function refreshZhiboSub(id){
+  const r=await jpost("/v/api/ext/zhibo/subscription/refresh",{id});
+  if(r.code===0){toast("订阅已刷新");loadZhibo();}
+  else toast(r.msg||"刷新失败","fail");
+}
+async function removeZhiboSub(id){
+  const r=await jpost("/v/api/ext/zhibo/subscription/remove",{id});
+  if(r.code===0){toast("订阅已删除");loadZhibo();}
+  else toast(r.msg||"删除失败","fail");
+}
+async function saveZhiboCfg(){
+  const body={enabled:$("zhiboEnabled").checked,hide_dead:$("zhiboHideDead").checked,direct:!!($("zhiboModeDirect")&&$("zhiboModeDirect").checked)};
+  const catBoxes=document.querySelectorAll(".zhibo-cat");
+  if(catBoxes.length)body.categories=[...catBoxes].filter(x=>x.checked).map(x=>x.value);
+  const r=await jpost("/v/api/ext/zhibo/config",body);
+  if(r.code===0){toast("直播设置已保存");loadZhibo();}
+  else toast(r.msg||"保存失败","fail");
+}
+async function refreshZhibo(){
+  const el=$("zhiboStatus");if(el)el.textContent="刷新中…";
+  const r=await jpost("/v/api/ext/zhibo/refresh",{});
+  if(r.code===0){toast("直播订阅已刷新");loadZhibo();}
+  else toast(r.msg||"刷新失败","fail");
 }
 async function saveHgdjCfg(){
   const body={hgdj_enabled:$("hgdjEnabled").checked};

@@ -400,7 +400,19 @@ def hgdj_enabled() -> bool:
 
 
 def standalone_sources_active() -> list[dict]:
-    return [s for s in config.enabled_sources() if s.get("standalone")]
+    out = [s for s in config.enabled_sources() if s.get("standalone")]
+    # 直播无内置频道：关闭或无可用自定义订阅频道时不显示空库卡片。
+    if any(s.get("kind") == "zhibo" for s in out):
+        show = False
+        if bool(config.read("zhibo_enabled", True)):
+            try:
+                import zhibo as _zb
+                show = _zb.total() > 0
+            except (ImportError, AttributeError, TypeError, ValueError):
+                _log.debug("zhibo visibility check failed", exc_info=True)
+        if not show:
+            out = [s for s in out if s.get("kind") != "zhibo"]
+    return out
 
 
 async def _catalog_card_posters(cat: str, *, scope: str = catalogmod.AGG_SCOPE,
@@ -495,6 +507,59 @@ def standalone_lib_name(src: dict) -> str:
         return "🔞" + base
     # <<< PRIVATE:ADULT
     return base
+
+
+# —— zhibo 直播频道：隔离独立库（不进影视/分类/榜单/全局搜索）——
+def _zhibo_active() -> bool:
+    try:
+        import zhibo as _zb
+        # 不走 standalone_sources_active：无数据时库卡隐藏，
+        # 但仍需允许后台拉取用户订阅。
+        return _zb.enabled() and any(
+            s.get("kind") == "zhibo" and s.get("standalone")
+            for s in config.enabled_sources())
+    except (ImportError, AttributeError, TypeError, ValueError):
+        _log.debug("_zhibo_active failed", exc_info=True)
+        return False
+
+
+def _zhibo_briefs() -> list[dict]:
+    """频道 brief 列表（落 store，播放/收藏走现有链路）。无数据时后台拉取。
+
+    全失效频道被隐藏时 titles 也为空，但已有缓存数据就不反复触发
+    刷新（等定时/手动刷新）。
+    """
+    import zhibo as _zb
+    titles = providers.zhibo_titles()
+    if not titles:
+        if not _zb.has_cached_data():
+            _zhibo_kick_refresh()
+        return []
+    if _zb.subscriptions_missing_data():
+        _zhibo_kick_refresh()
+    return store.remember_titles(titles)
+
+
+_ZHIBO_REFRESHING = False
+
+
+def _zhibo_kick_refresh() -> None:
+    global _ZHIBO_REFRESHING
+    if _ZHIBO_REFRESHING or not _zhibo_active():
+        return
+    _ZHIBO_REFRESHING = True
+
+    async def _run():
+        global _ZHIBO_REFRESHING
+        try:
+            import zhibo as _zb
+            await asyncio.to_thread(_zb.fetch_and_cache)
+        except (OSError, ValueError, RuntimeError):
+            _log.debug("zhibo refresh failed", exc_info=True)
+        finally:
+            _ZHIBO_REFRESHING = False
+
+    _managed_task(_run(), name="zhibo-refresh")
 
 
 # —— 网盘分享链接识别（原寄生在 guard_native.py，2026-11-12 上游同步去 guard
@@ -1484,14 +1549,21 @@ async def startup_prewarm_hot() -> None:
             # 未预热时每个 catalog 首页（客户端首屏 page_size=72，约 4 个 CMS 分页）都要
             # 现场跨源深翻（实测 0.9~3.9s），与二级目录冷片搜索争抢事件循环/连接池，把
             # folder 搜索从亚秒拖到 1.5s+ 触发安卓占位。预热 80 条覆盖首屏，库根命中内存。
+            # 与 _prewarm_catalog 同一并发纪律（信号量 4）：旧版 20 类
+            # 无界 gather + 独立源库再无界 gather，与 _hot_worker 首轮
+            # 预热重叠时把连接池/事件循环占满，真机表现为探活连续
+            # 失败被看门狗误杀、重启后预热再触发下一轮（2026-12-15）。
+            _warm_sem = asyncio.Semaphore(HOT_PREWARM_CONCURRENCY)
+
             async def _warm_one(cat):
-                try:
-                    if catalog.available(cat):
-                        await catalog.get_window(cat, 0, 80)
-                except Exception:
-                    _log.debug("startup prewarm warm_one failed: cat=%s",
-                               cat, exc_info=True)
-                    pass
+                async with _warm_sem:
+                    try:
+                        if catalog.available(cat):
+                            await catalog.get_window(cat, 0, 80)
+                    except Exception:
+                        _log.debug("startup prewarm warm_one failed: cat=%s",
+                                   cat, exc_info=True)
+                        pass
 
             try:
                 await asyncio.wait_for(
@@ -1504,13 +1576,14 @@ async def startup_prewarm_hot() -> None:
             # 预热 standalone 独立源库首屏窗口：这些库根首次打开要跨四类深翻
             # （1~5s），与二级目录冷片搜索争抢连接池。预热后命中短时缓存，秒回。
             async def _warm_standalone(sid):
-                try:
-                    if catalog.standalone_available(sid):
-                        await catalog.standalone_window(sid, 0, 72)
-                except Exception:
-                    _log.debug("startup prewarm warm_standalone failed: sid=%s",
-                               sid, exc_info=True)
-                    pass
+                async with _warm_sem:
+                    try:
+                        if catalog.standalone_available(sid):
+                            await catalog.standalone_window(sid, 0, 72)
+                    except Exception:
+                        _log.debug("startup prewarm warm_standalone failed: sid=%s",
+                                   sid, exc_info=True)
+                        pass
             try:
                 await asyncio.wait_for(
                     asyncio.gather(*[_warm_standalone(s["id"])
@@ -1561,6 +1634,18 @@ async def _hot_worker(app: FastAPI):
                 await _prewarm_catalog()
             finally:
                 app.state.catalog_prewarm = False
+        # 直播自定义订阅定时刷新（默认 12h，EPG 随订阅一并拉）。
+        try:
+            import zhibo as _zb
+            if _zhibo_active():
+                _st = _zb.status()
+                _hours = max(1, int(config.read("zhibo_refresh_hours", 12) or 12))
+                if (not _st["channels_total"]
+                        or time.time() - (_st["last_fetch_at"] or 0)
+                        >= _hours * 3600):
+                    _zhibo_kick_refresh()
+        except (ImportError, AttributeError, TypeError, ValueError):
+            _log.debug("zhibo scheduled refresh check failed", exc_info=True)
         try:
             await asyncio.wait_for(app.state.stop_hot.wait(), timeout=300)
         except asyncio.TimeoutError:
@@ -3360,6 +3445,18 @@ async def mediadb_list(request: Request):
         # 3) 单源独立媒体库（用户在管理页为某个源勾选“作为独立媒体库”）
         for s in standalone_sources_active():
             scope = s["id"]
+            if str(s.get("kind") or "") == "zhibo":
+                briefs = _zhibo_briefs()
+                ps = [inj._poster(b["poster"]) for b in briefs
+                      if b.get("poster")][:8]
+                inserts.append({
+                    "guid": standalone_lib_guid(scope),
+                    "title": standalone_lib_name(s),
+                    "poster": ps[0] if ps else "", "posters": ps,
+                    "category": "Mix", "view_type": 0, "poster_type": 0,
+                    "refresh_disabled": True,
+                })
+                continue
             if str(s.get("kind") or "") == "idj":
                 # idj 独立库首屏不阻塞库列表：立即出空海报卡，后台预暖
                 # providers.idj_home_titles（60s 缓存+单飞），下次刷新命中。
@@ -3649,6 +3746,20 @@ async def mdb_detail(guid: str, request: Request):
     sscope = standalone_source_of(guid)
     if sscope and any(s["id"] == sscope for s in standalone_sources_active()):
         src = next((s for s in config.all_sources() if s["id"] == sscope), {})
+        if str(src.get("kind") or "") == "zhibo":
+            posters = [inj._poster(b["poster"]) for b in _zhibo_briefs()
+                       if b.get("poster")][:8]
+            payload = {
+                "guid": guid, "name": standalone_lib_name(src),
+                "category": "Mix", "dir_list": [], "lan": "zh-CN",
+                "auto_scrap_subtitle": 0, "include_adult": False,
+                "subtitle_lan": "zh-CN", "poster": posters[0] if posters else "",
+                "poster_type": 0, "posters": posters, "view_type": 0,
+                "last_update_time": 0, "sort_num": 0,
+                "auto_progress_thumb": 0, "skip_filesize": 0,
+                "prefer_local_nfo": 0, "refresh_disabled": True,
+            }
+            return JSONResponse({"code": 0, "msg": "", "data": payload})
         if str(src.get("kind") or "") == "idj":
             try:
                 titles = await providers.idj_home_quick(
@@ -3773,6 +3884,13 @@ async def mediadb_sum(request: Request):
                 total_added += n
     for s in standalone_sources_active():
         scope = s["id"]
+        if str(s.get("kind") or "") == "zhibo":
+            import zhibo as _zb
+            n = _zb.total()
+            if n:
+                payload["data"][standalone_lib_guid(scope)] = n
+                total_added += n
+            continue
         if catalog.standalone_available(scope):
             pool = list(catalogmod.CATALOG_CATEGORIES)
             if catalogmod._welfare_on() and s.get("adult"):
@@ -4633,6 +4751,31 @@ async def item_list(request: Request):
             any(s["id"] == sscope for s in standalone_sources_active()):
         src = next((s for s in config.all_sources() if s["id"] == sscope), {})
         lib_name = standalone_lib_name(src)
+        if str(src.get("kind") or "") == "zhibo":
+            briefs = _zhibo_briefs()
+            page = max(1, int(body.get("page") or body.get("page_index") or 1))
+            page_size = max(1, min(int(body.get("page_size") or 22), 100))
+            offset = int(body["offset"]) if body.get("offset") is not None \
+                else (page - 1) * page_size
+            rows = []
+            for b in briefs[offset:offset + page_size]:
+                # 频道卡直达 TV 详情（选集墙每集一条线路），不再包
+                # Directory 线路墙——点线只是竞速种子、仍自动赛马，
+                # 不是「点哪条播哪条」。
+                row = inj.search_item(b)
+                row["title"] = (b.get("title") or "") + (
+                    f" ·{b['remarks']}" if b.get("remarks") else "")
+                row["ancestor_guid"] = aguid
+                row["ancestor_name"] = lib_name
+                row["ancestor_category"] = "Mix"
+                row["video_guid"] = video_guid(b["guid"])
+                _apply_marks(row)
+                rows.append(row)
+            rows = clientmod.normalize_cards(rows, client)
+            return JSONResponse({"code": 0, "msg": "", "data": {
+                "mdb_name": lib_name, "mdb_category": "Mix", "top_dir": "",
+                "dir": "", "total": len(briefs), "list": rows,
+                "jump_list": None}})
         if str(src.get("kind") or "") == "idj":
             try:
                 titles = await providers.idj_home_quick(
@@ -5116,6 +5259,17 @@ async def item_detail(guid: str, request: Request):
     if sscope is not None and \
             any(s["id"] == sscope for s in standalone_sources_active()):
         src = next((s for s in config.all_sources() if s["id"] == sscope), {})
+        if str(src.get("kind") or "") == "zhibo":
+            import zhibo as _zb
+            n = _zb.total()
+            data = inj._base_item(
+                guid=guid, type="MediaDB", title=standalone_lib_name(src),
+                can_play=1, number_of_episodes=n, local_number_of_episodes=n,
+                ancestor_guid="", ancestor_name="", ancestor_category="",
+                poster="", logic_type=0)
+            data["play_item_guid"] = ""
+            data["play_error"] = ""
+            return JSONResponse({"code": 0, "msg": "", "data": data})
         if str(src.get("kind") or "") == "idj":
             try:
                 titles = await providers.idj_home_quick(

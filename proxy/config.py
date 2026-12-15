@@ -447,6 +447,23 @@ DEFAULTS = {
     "tmdb_image_base": "https://image.tmdb.org/t/p",
     # 关联作品：开启后，详情页下方挂 recommendations 关联作品（同系列/同分类优先）。
     "related_enabled": True,
+    # 直播频道：不内置频道源，只播用户自定义订阅；与影视库隔离，
+    # 只进独立「直播频道」库，不进分类/榜单/全局搜索。
+    # 无可用订阅时不显示直播库。zhibo_sections 为旧键兼容保留，不再过滤。
+    "zhibo_enabled": True,
+    "zhibo_sections": [],
+    "zhibo_refresh_hours": 12,
+    # 隐藏全失效频道（无 alive=1 线路）：默认开，管理台可关。
+    "zhibo_hide_dead": True,
+    # 播放方式：False=代理（默认，经 fnmedia 转发/重写 HLS）；
+    # True=直连（播放地址直接给客户端原始线路 URL，不经转发）。
+    "zhibo_direct": False,
+    # 自定义直播订阅 [{id,url,enabled}]：json/m3u/txt 自动识别，
+    # 数据落 state/zhibo_subscriptions.json（见 proxy/zhibo.py）。
+    "zhibo_subscriptions": [],
+    # 频道类别勾选显示（默认全勾，没勾的类别不进直播库）。
+    "zhibo_categories": ["央视频道", "卫视频道", "地方频道", "港澳台",
+                         "影视剧场", "体育", "少儿", "其他"],
 }
 
 # 已废弃、需从旧配置里清除的键
@@ -1084,13 +1101,11 @@ class Config:
 
     def set_subscription_proxy(self, proxy_url: str) -> tuple[bool, str]:
         """保存「订阅资源抓取」专用代理（空串=直连）。仅用于订阅配置/jar/DRPY脚本，
-        不影响播放与搜索。仅接受 http(s)/socks5 URL 形态。"""
-        from urllib.parse import urlparse
-        p = (proxy_url or "").strip()
-        if p:
-            u = urlparse(p)
-            if u.scheme not in ("http", "https", "socks5", "socks5h") or not u.hostname:
-                return False, "代理地址格式应为 http://user:pass@host:port"
+        不影响播放与搜索。接受 http/https/socks5/socks5h（校验见 netutil.validate_proxy_url）。"""
+        import netutil
+        ok, msg, p = netutil.validate_proxy_url(proxy_url or "")
+        if not ok:
+            return False, msg
         with _LOCK:
             cfg = self._copy_current()
             cfg["subscription_proxy"] = p
@@ -1100,12 +1115,10 @@ class Config:
     def set_source_proxy(self, proxy_url: str) -> tuple[bool, str]:
         """保存「资源站取源」专用代理（空串=直连），issue #30。
         仅用于搜索/分类/探测/详情；不影响订阅抓取与媒体播放。"""
-        from urllib.parse import urlparse
-        p = (proxy_url or "").strip()
-        if p:
-            u = urlparse(p)
-            if u.scheme not in ("http", "https", "socks5", "socks5h") or not u.hostname:
-                return False, "代理地址格式应为 http://user:pass@host:port"
+        import netutil
+        ok, msg, p = netutil.validate_proxy_url(proxy_url or "")
+        if not ok:
+            return False, msg
         with _LOCK:
             cfg = self._copy_current()
             cfg["source_proxy"] = p

@@ -73,13 +73,42 @@ class CrossShowPanSouTests(unittest.TestCase):
     """真机时序的端到端回归。"""
 
     def test_switch_pansou_then_play_another_show(self):
-        asyncio.run(self._run())
+        # 自隔离：本用例 patch 了 httpx.AsyncClient（providers.httpx 与
+        # 全局同一模块对象）、app.config/store/history 与各 _STATE 路径。
+        # 清理若只放在 _run 末尾，断言一失败 patcher 就泄漏到后续全部
+        # 用例（lifespan 建 AsyncClient 直接 TypeError）。故快照恢复
+        # 必须走 finally，与断言成败无关。
+        self._patchers = []
+        self._temp = None
+        state_snap = {k: getattr(appmod.app.state, k, None)
+                      for k in ("ext", "up")}
+        pansou_snap = (dict(pansou._PANSOU_USER_PICK),
+                       dict(pansou._PANSOU_REAL_PLAY),
+                       dict(pansou._PANSOU_STATE))
+        try:
+            asyncio.run(self._run())
+        finally:
+            for p in reversed(self._patchers):
+                p.stop()
+            self._patchers = []
+            for k, v in state_snap.items():
+                setattr(appmod.app.state, k, v)
+            pansou._PANSOU_USER_PICK.clear()
+            pansou._PANSOU_USER_PICK.update(pansou_snap[0])
+            pansou._PANSOU_REAL_PLAY.clear()
+            pansou._PANSOU_REAL_PLAY.update(pansou_snap[1])
+            pansou._PANSOU_STATE.clear()
+            pansou._PANSOU_STATE.update(pansou_snap[2])
+            if self._temp is not None:
+                self._temp.cleanup()
+                self._temp = None
 
     async def _run(self):
         pansou._PANSOU_USER_PICK.clear()
         pansou._PANSOU_REAL_PLAY.clear()
         pansou._PANSOU_STATE.clear()
         temp = tempfile.TemporaryDirectory()
+        self._temp = temp
         patchers = []
         self._patchers = patchers
 
@@ -233,10 +262,7 @@ class CrossShowPanSouTests(unittest.TestCase):
 
         await client.aclose()
         await net.aclose()
-        for p in reversed(self._patchers):
-            p.stop()
-        self._patchers = []
-        temp.cleanup()
+        # patcher/state/temp 的恢复统一在 test 方法的 finally 里做。
 
 
 if __name__ == "__main__":

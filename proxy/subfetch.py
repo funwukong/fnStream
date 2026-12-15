@@ -2,7 +2,7 @@
 """订阅资源抓取的共享低层工具（仅服务 TVBox/订阅导入）。
 
 唯一职责：
-  - 读取用户为「拉取订阅资源」单独配置的 HTTP(S) 代理（订阅配置 / spider jar /
+  - 读取用户为「拉取订阅资源」单独配置的 HTTP(S)/SOCKS5 代理（http/https/socks5/socks5h）（订阅配置 / spider jar /
     DRPY 规则脚本）。播放、聚合搜索、CMS 探测等一律不用它，产品客户端始终
     trust_env=False 直连，避免误伤播放流量。
   - 统一构造带该代理（且仍 trust_env=False，不读系统 Clash 环境变量）的 httpx

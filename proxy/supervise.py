@@ -140,28 +140,57 @@ def rollback():
         log(f"回滚失败: {e}")
 
 
-def health_ok(staged, timeout=20):
+# 看门狗探活节奏：每 15s 探一次、单次上限 6s、连续失败达到上限才
+# 判定卡死并回滚重启。2026-12-15 真机日志里代理在预热/海报洪峰下
+# 事件循环被饿死 30s+（期间请求仍在完成，如 getAppAuthorizedDir
+# 32s 返回），旧阈值连续 3 次（约 45s）就杀进程，重启后预热风暴
+# 又触发下一轮，形成 14:11/14:12/14:15/14:26/14:41 连环重启。
+# 放宽到连续 6 次（约 90s 无响应）才动手：真卡死仍会被回收，
+# 只是多等约 45s；忙但活着的进程不再被误杀。可用环境变量调整。
+PROBE_INTERVAL_SECONDS = 15.0
+PROBE_TIMEOUT_SECONDS = 6.0
+PROBE_FAIL_LIMIT = max(1, int(os.environ.get(
+    "FNMEDIA_HEALTH_FAIL_LIMIT", "6")))
+
+
+def health_probe(staged, timeout=20):
+    """探活并返回 (是否健康, 失败原因)。原因供看门狗日志定位：
+    是连不上（进程真死）还是连上无响应（事件循环被饿死）。"""
     deadline = time.time() + timeout
+    reason = "无响应"
     while time.time() < deadline:
+        s = socket.socket(socket.AF_UNIX)
         try:
-            s = socket.socket(socket.AF_UNIX)
-            s.settimeout(2)
+            s.settimeout(max(0.1, min(2.0, deadline - time.time())))
             s.connect(str(staged))
             s.sendall(b"GET /_ext/healthz HTTP/1.0\r\nHost: x\r\n\r\n")
             data = b""
-            while True:
+            while time.time() < deadline:
+                s.settimeout(max(0.1, min(2.0, deadline - time.time())))
                 c = s.recv(4096)
                 if not c:
                     break
                 data += c
-            s.close()
+                if b'"ok":true' in data:
+                    break
             if b"200 OK" in data and b'"ok":true' in data:
-                return True
-        except Exception:
-            _log.debug("health_ok failed", exc_info=True)
-            pass
+                return True, ""
+            reason = (f"响应异常（{len(data)} 字节）" if data
+                      else "连上但无响应（事件循环疑似被占满）")
+        except (TimeoutError, socket.timeout):
+            reason = "探活超时（事件循环疑似被占满）"
+            _log.debug("health_probe timeout", exc_info=True)
+        except OSError as e:
+            reason = f"连接失败 {type(e).__name__}: {e}"
+            _log.debug("health_probe failed", exc_info=True)
+        finally:
+            s.close()
         time.sleep(0.3)
-    return False
+    return False, reason
+
+
+def health_ok(staged, timeout=20):
+    return health_probe(staged, timeout=timeout)[0]
 
 
 def main():
@@ -292,7 +321,7 @@ def main():
         # 再接管；旧逻辑 return 0，扩展会静默下线直至手动重启。
         abnormal = False
         _health_fail = 0
-        _next_probe = time.time() + 15
+        _next_probe = time.time() + PROBE_INTERVAL_SECONDS
         _gw_backoff = 5.0
         _gw_next = 0.0
         while not stopping["v"]:
@@ -302,13 +331,18 @@ def main():
                 abnormal = True
                 break
             if time.time() >= _next_probe:
-                _next_probe = time.time() + 15
-                if health_ok(TARGET, timeout=6):
+                _next_probe = time.time() + PROBE_INTERVAL_SECONDS
+                _ok, _reason = health_probe(
+                    TARGET, timeout=PROBE_TIMEOUT_SECONDS)
+                if _ok:
+                    if _health_fail:
+                        log(f"代理探活恢复（此前连续失败 {_health_fail} 次）")
                     _health_fail = 0
                 else:
                     _health_fail += 1
-                    log(f"代理探活失败（连续 {_health_fail}/3）")
-                    if _health_fail >= 3:
+                    log(f"代理探活失败（连续 {_health_fail}/"
+                        f"{PROBE_FAIL_LIMIT}）：{_reason}")
+                    if _health_fail >= PROBE_FAIL_LIMIT:
                         log("代理疑似卡死，终止并回滚，由 systemd 重启")
                         abnormal = True
                         child.kill()

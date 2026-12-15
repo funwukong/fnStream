@@ -14,6 +14,9 @@ def mode(target: dict | None) -> str:
         return "drpy"
     if target.get("idj"):
         return "idj"
+    if target.get("zhibo"):
+        # 直播直出流：m3u8 走 HLS 代理，其余走直链代理。
+        return "hls" if target.get("m3u8") else "direct"
     if target.get("xsrc"):
         return "xsrc"
     if target.get("redirect"):

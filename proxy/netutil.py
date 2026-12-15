@@ -50,6 +50,33 @@ async def run_blocking_source(func, *args):
         _BLOCKING_SOURCE_EXECUTOR, functools.partial(func, *args))
 
 
+def spawn_blocking_source(func, *args, name: str | None = None):
+    """把阻塞式源调用建成 Task，并保证其异常一定被回收。
+
+    调用方普遍用 ``wait_for(shield(task), timeout=...)`` 给等待设上限：
+    shield 只保护任务不被取消，等待方超时/被上层取消（如聚合搜索预算
+    到期批量 cancel）后就再无人 await 这个任务，线程里迟到的
+    SidecarBusy / sidecar 超时等异常会变成日志里的
+    ``Task exception was never retrieved``（2026-12-15 真机日志 4 次）。
+    这里给任务挂 done callback 主动取走异常并记 debug；callback 取过
+    异常不影响仍在等待的调用方——await 该任务照常抛同一异常。
+    """
+    task = asyncio.ensure_future(run_blocking_source(func, *args))
+    if name:
+        task.set_name(name)
+
+    def _retrieve(done):
+        if done.cancelled():
+            return
+        exc = done.exception()
+        if exc is not None:
+            _log.debug("blocking source task %s failed: %s: %s",
+                       done.get_name(), type(exc).__name__, exc)
+
+    task.add_done_callback(_retrieve)
+    return task
+
+
 def write_state_json(path, blob: str) -> None:
     """用户数据状态文件落盘：写前轮转备份（.bak1/.bak2）+ fsync + 原子替换。
 
@@ -185,15 +212,59 @@ def clear_proxy_hosts() -> None:
         _proxy_hosts.clear()
 
 
+PROXY_SCHEMES = ("http", "https", "socks5", "socks5h")
+_PROXY_EXAMPLE = ("http://用户:密码@主机:端口、https://主机:端口、"
+                  "socks5://用户:密码@主机:端口 或 socks5h://主机:端口"
+                  "（socks5h 为代理端解析域名，推荐）")
+
+
+def validate_proxy_url(px: str) -> tuple[bool, str, str]:
+    """校验代理地址，返回 (是否合法, 中文错误提示, 归一化地址)。
+
+    空串合法（直连）。支持 http/https/socks5/socks5h；必须带主机与
+    显式端口（Clash 等本地代理端口各异，缺端口多半是漏填，httpx
+    默认端口连不上只会表现为超时）；不允许路径/查询/片段与空白。
+    socks 依赖 httpx[socks]（socksio），已随 requirements 锁定。
+    """
+    p = str(px or "").strip()
+    if not p:
+        return True, "", ""
+    if any(ch.isspace() for ch in p) or len(p) > 300:
+        return False, f"代理地址不能含空格且长度须在 300 以内，格式应为 {_PROXY_EXAMPLE}", ""
+    try:
+        u = urlsplit(p)
+        port = u.port  # 端口非数字/越界时抛 ValueError
+    except ValueError:
+        return False, f"代理端口须为 1-65535 的数字，格式应为 {_PROXY_EXAMPLE}", ""
+    scheme = (u.scheme or "").lower()
+    if scheme not in PROXY_SCHEMES:
+        return False, (f"代理协议须为 http/https/socks5/socks5h，"
+                       f"格式应为 {_PROXY_EXAMPLE}"), ""
+    if not u.hostname:
+        return False, f"代理地址缺少主机，格式应为 {_PROXY_EXAMPLE}", ""
+    if port is None:
+        return False, f"代理地址缺少端口，格式应为 {_PROXY_EXAMPLE}", ""
+    if not (1 <= port <= 65535):
+        return False, f"代理端口须为 1-65535，格式应为 {_PROXY_EXAMPLE}", ""
+    if u.path not in ("", "/") or u.query or u.fragment:
+        return False, f"代理地址不要带路径/查询参数，格式应为 {_PROXY_EXAMPLE}", ""
+    # 归一化：协议小写、去掉末尾单个 /，其余（账号密码/IPv6）原样保留。
+    normalized = scheme + p[len(u.scheme):]
+    if normalized.endswith("/"):
+        normalized = normalized[:-1]
+    return True, "", normalized
+
+
 def _proxy_kwargs(px: str) -> dict:
     if not px:
         return {}
-    # httpx >= 0.26 使用 proxy=；极旧版用 proxies=
-    try:
-        httpx.AsyncClient(proxy=px)
-        return {"proxy": px}
-    except TypeError:
-        return {"proxies": px}
+    ok, msg, normalized = validate_proxy_url(px)
+    if not ok:
+        raise ValueError(msg)
+    # httpx >= 0.26 使用 proxy=（本仓库锁定 0.28.1）；socks5/socks5h
+    # 由 httpx[socks] 的 socksio 承接，缺依赖时构造客户端会抛
+    # ImportError 并提示安装 httpx[socks]，不在这里静默降级直连。
+    return {"proxy": normalized}
 
 
 def _client_kwargs(timeout: float, follow_redirects: bool, verify: bool) -> dict:

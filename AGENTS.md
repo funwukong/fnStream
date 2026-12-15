@@ -17,7 +17,7 @@
 | 项 | 值 |
 |---|---|
 | 包名 | `fnmedia-ext` |
-| 依赖 | `fastapi==0.162.2` / `uvicorn==0.54.0` / `httpx==0.28.1`（`wasmtime` 仅完整版网盘/DDUO 特性） |
+| 依赖 | `fastapi==0.162.2` / `uvicorn==0.54.0` / `httpx[socks]==0.28.1`（含 socksio，源代理 socks5/socks5h）（`wasmtime` 仅完整版网盘/DDUO 特性） |
 | Python | 声明 `>=3.11`；CI 用 3.12；本机开发是 3.13（见 §12 坑位） |
 | 安装依赖 | `install_dep_apps = trim.media` |
 | 管理页 | `/v/online-admin` |

@@ -1274,6 +1274,13 @@ async def media_range(mg: str, request: Request):
         return await forward_upstream_streaming(request)
     if target.get("t4"):
         return await t4_range(mg, request)
+    # zhibo 直连：原始线路 URL 直接 302 给客户端，不经转发/重写。
+    if target.get("zhibo"):
+        import zhibo as _zb
+        _raw = _zb.direct_play_url(target)
+        if _raw:
+            return RedirectResponse(_raw, status_code=302,
+                                    headers={"Cache-Control": "no-store"})
     # 同样【不在此同步解析】（会卡 App 起播、像点了没反应）：先瞬时 302 到对应代理，
     # 由 preset/main、direct 内部在播放加载阶段解析，并有双向 302 兜底。
     _wrapper, is_hls = _guess_wrapper(target)
@@ -1447,7 +1454,16 @@ async def play_play(request: Request):
                                     "index": target["index"]})
     else:
         q = urllib.parse.urlencode({"line": target["line"], "index": target["index"]})
-    if is_hls:
+    # zhibo 直连：播放地址直接给原始线路 URL，不经转发/重写、不预热。
+    _zhibo_raw = ""
+    if target.get("zhibo"):
+        import zhibo as _zb
+        _zhibo_raw = _zb.direct_play_url(target)
+    if _zhibo_raw:
+        play_link = _zhibo_raw
+        wrapper = "HLS" if re.search(r"\.m3u8(\?|$)", _zhibo_raw, re.I) \
+            else "MP4"
+    elif is_hls:
         play_link = f"{ONLINE_PREFIX}/{mg}/preset.m3u8?{q}"
         # 后台立刻预热该线路（含解析 + 播放列表），播放器取 main 时大概率已就绪
         try:
@@ -1767,6 +1783,13 @@ async def play_record(request: Request):
     parsed = ("title" if (store.get_title_by_guid(ig)
                           or chart_cache.is_chart_guid(ig)) else
               "episode" if store.get_episode(ig) else "unresolved")
+    _brief = store.get_title_by_guid(ig)
+    if _brief is None:
+        _ep = store.get_episode(ig) or {}
+        _brief = store.get_title_by_guid(_ep.get("online_guid", ""))
+    if _brief is not None and (_brief.get("locator") or {}).get("kind") == "zhibo":
+        # 直播不记续播进度、不进继续观看；本地吞掉不上报官方库。
+        return JSONResponse({"code": 0, "msg": "", "data": True})
     if ig and (store.get_title_by_guid(ig) or store.get_episode(ig)
                or chart_cache.is_chart_guid(ig)):
         # 记录在线播放进度到本地（继续观看），不上报官方库

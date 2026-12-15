@@ -338,7 +338,7 @@ python -m compileall -q proxy tests
 
 ## ✨ 本次更新
 
-> v0.2.42 / v1.1.0 的完整更新见 [CHANGELOG.md](./CHANGELOG.md)。以下为更早一版的更新记录。
+> v1.3.3 新增直播频道独立库（不内置频道、用户自定义订阅）、代理 socks/http 支持与稳定性修复，完整更新见 [CHANGELOG.md](./CHANGELOG.md)。以下为更早版本的更新记录。
 
 ### 新增分类库（热门/海量媒体库区）
 

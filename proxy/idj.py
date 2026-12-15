@@ -278,15 +278,28 @@ def _plugin_id(manifest: dict) -> str:
 
 
 def _check_integrity(manifest: dict, entry: str, source: str) -> bool:
-    """manifest.integrity.files[entry] = sha256-<base64>；缺声明则跳过比对。
+    """校验入口源码哈希；缺声明则跳过比对。
+
+    两种声明形态都见于真实订阅（2026-12-15 某公开订阅28 个插件中
+    11 个为前者、17 个为后者）：
+      - 裸字符串：``integrity: "sha256-<base64>"``，即入口文件哈希；
+      - 对象：``integrity: {files: {<entry>: "sha256-<base64>"}}``。
+    旧实现只认对象形态，对字符串调 .get 抛 AttributeError，且该异常
+    不在导入循环的单条捕获名单里，整批导入直接 502。
 
     返回 True=已校验通过，False=无声明（未校验）。无声明的插件仍可安装
     （多数第三方订阅无 integrity，默认拒绝会断掉现有订阅），但 _install
     会把 integrity_verified=False 记进 registry 与返回结果，管理页可
     明确标注“未校验”（P1-D6）。
     """
-    integ = (manifest.get("integrity") or {}).get("files") or {}
-    declared = integ.get(entry)
+    integ = manifest.get("integrity")
+    if isinstance(integ, str):
+        declared = integ.strip() or None
+    elif isinstance(integ, dict):
+        files = integ.get("files")
+        declared = files.get(entry) if isinstance(files, dict) else None
+    else:
+        declared = None
     if not declared:
         _log.warning("idj 插件无 integrity 声明，未校验: %s",
                      str(manifest.get("name") or manifest.get("id") or entry))
@@ -303,7 +316,9 @@ def _site_for(manifest: dict, entry_source: str, key: str) -> dict:
     integrity 由调用方 _install 事先校验（避免重复记日志），这里只组装 site。
     """
     entry = str(manifest.get("entry") or "main.js")
-    perms = manifest.get("permissions") or {}
+    perms = manifest.get("permissions")
+    if not isinstance(perms, dict):
+        perms = {}
     pid = _plugin_id(manifest)
     return {
         "id": pid,
@@ -314,10 +329,15 @@ def _site_for(manifest: dict, entry_source: str, key: str) -> dict:
         "script": _script_path(key),
         "entry": entry,
         "permissions": {
-            "http": [str(x) for x in (perms.get("http") or [])],
-            "media": [str(x) for x in (perms.get("media") or [])],
+            # 域名表必须是数组；写成裸字符串时逐字拆开会生成假域名表。
+            "http": [str(x) for x in perms["http"]]
+            if isinstance(perms.get("http"), (list, tuple)) else [],
+            "media": [str(x) for x in perms["media"]]
+            if isinstance(perms.get("media"), (list, tuple)) else [],
         },
-        "settings": manifest.get("settings") or {},
+        # 真实订阅里 settings 有写成空数组的；宿主侧按对象读，统一归一。
+        "settings": manifest["settings"]
+        if isinstance(manifest.get("settings"), dict) else {},
         "type": str(manifest.get("type") or "video"),
         "adult": bool(manifest.get("adult", False)),
     }
@@ -392,7 +412,11 @@ def parse_bundle(text: str) -> tuple[dict, str]:
     if not isinstance(obj, dict) or "manifest" not in obj:
         raise ValueError("不是合法的 .idjplugin（需要 {\"manifest\":…, \"files\":…}）")
     manifest = obj["manifest"]
-    files = obj.get("files") or {}
+    if not isinstance(manifest, dict):
+        raise ValueError("不是合法的 .idjplugin（manifest 必须是对象）")
+    files = obj.get("files")
+    if not isinstance(files, dict):
+        files = {}
     entry = str(manifest.get("entry") or "main.js")
     source = files.get(entry)
     if not isinstance(source, str):
@@ -618,7 +642,9 @@ def _import_subscription_inner(url: str, *, text: str | None = None) -> dict:
         raise ValueError("订阅 JSON 顶层必须是对象")
     if "plugins" not in obj and "manifest" in obj and "files" in obj:
         items = import_bundle(body)
-        return {"name": str((obj.get("manifest") or {}).get("name") or ""),
+        _man = obj.get("manifest")
+        return {"name": str(_man.get("name") or "")
+                if isinstance(_man, dict) else "",
                 "added": sum(1 for x in items if x["change"] == "add"),
                 "updated": sum(1 for x in items if x["change"] == "updated"),
                 "items": items, "errors": []}
@@ -664,7 +690,10 @@ def _import_subscription_inner(url: str, *, text: str | None = None) -> dict:
         _, pname, manifest, source = res
         try:
             out.append(_install(pname, manifest, source, reg, action="add"))
-        except (ValueError, OSError, RuntimeError, KeyError, TypeError) as exc:
+        except (ValueError, OSError, RuntimeError, KeyError, TypeError,
+                AttributeError) as exc:
+            # 单个插件 manifest 形态异常只记该条错误，不拖垮整批导入
+            # （integrity 裸字符串曾以 AttributeError 让整批 502）。
             _log.warning("idj 订阅项安装失败 name=%s err=%s", pname, exc)
             errors.append({"name": pname, "error": str(exc)[:120]})
     _write_registry(reg)

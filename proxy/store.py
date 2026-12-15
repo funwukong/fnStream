@@ -720,7 +720,7 @@ class Store:
                                     "resolve": bool(e.get("resolve")),
                                     "redirect": bool(e.get("redirect")),
                                     "xsrc": bool(e.get("xsrc") or e.get("dduo")),
-                                    "idj": bool(e.get("idj")),
+                                    "idj": bool(e.get("idj")), "zhibo": bool(e.get("zhibo")),
                                     "series_id": e.get("series_id", ""),
                                     "play_from": e.get("play_from", "")}
             if drop:
@@ -808,7 +808,7 @@ class Store:
             "resolve": one.get("resolve", False),
             "redirect": one.get("redirect", False),
             "xsrc": one.get("xsrc", False),
-            "idj": bool(one.get("idj")),
+            "idj": bool(one.get("idj")), "zhibo": bool(one.get("zhibo")),
             "series_id": one.get("series_id", ""),
             # >>> PRIVATE:CATVOD
             "catvod": bool(one.get("catvod")),
@@ -906,6 +906,7 @@ class Store:
                         "drpy": bool(eps[idx].get("drpy")),
                         # <<< PRIVATE:DRPY
                         "play_from": eps[idx].get("play_from", ""),
+                        "zhibo": bool(eps[idx].get("zhibo")),
                         "online_guid": og, "index": idx,
                         "headers": eps[idx].get("headers", {})})
         return out
@@ -1269,7 +1270,7 @@ class Store:
                         return {"online_guid": g, "url": e["url"],
                                 "headers": e.get("headers", {}), "line": ln,
                                 "index": i, "total": len(dirs),
-                                "idj": bool(e.get("idj")),
+                                "idj": bool(e.get("idj")), "zhibo": bool(e.get("zhibo")),
                                 "series_id": e.get("series_id", ""),
                                 "play_from": e.get("play_from", ""),
                                 "ep_title": e["title"], "title": brief.get("title", "")}
@@ -1323,7 +1324,7 @@ class Store:
                 "resolve": bool(ep.get("resolve")),
                 "redirect": bool(ep.get("redirect")),
                 "xsrc": bool(ep.get("xsrc") or ep.get("dduo")),
-                "idj": bool(ep.get("idj")),
+                "idj": bool(ep.get("idj")), "zhibo": bool(ep.get("zhibo")),
                 "series_id": ep.get("series_id", ""),
                 # >>> PRIVATE:CATVOD
                 "catvod": bool(ep.get("catvod")),

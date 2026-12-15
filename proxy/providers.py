@@ -119,6 +119,10 @@ DEFAULT_SOURCES: list[dict] = [
     {"id": "hongguo", "name": "红果短剧",
      "api": "http://127.0.0.1:18821/s/hongguo_web/provide/vod/at/json",
      "enabled": True, "standalone": True, "builtin": True},
+    # 直播频道（仅用户自定义订阅，无内置频道）：与影视库隔离，
+    # 只进独立库，不进分类/榜单/搜索；无可用订阅时库卡片不显示。
+    {"id": "zhibo", "name": "直播频道", "api": "zhibo://custom",
+     "kind": "zhibo", "enabled": True, "standalone": True, "builtin": True},
 ]
 # >>> PRIVATE:DDUO
 # 非标准源：多多影视，自研 JSON+WASM 解码，不是苹果CMS。默认关闭，在管理页勾选
@@ -245,6 +249,9 @@ class Episode:
     # 均传 id=seriesId）。旧实现把分集 id 同时当 id 传，部分插件
     #（如只读 id 的帝果）会拿错剧集而解不出流；此处由 _idj_map_* 填入。
     series_id: str = ""
+    # zhibo 直播：url 为直出流（m3u8/flv/mp4），走现有 HLS/直链代理；
+    # 标记用于不记续播进度与播放模式判定。
+    zhibo: bool = False
 
 
 @dataclass
@@ -938,7 +945,7 @@ def _source_kind_of(src: dict) -> str:
     恒为空 → T4 源全部掉进 CMS 分支用空 api 探测，判死误删。
     """
     k = str(src.get("kind") or "").strip().lower()
-    if k in ("t4", "catvod", "drpy", "spider", "dduo", "idj"):
+    if k in ("t4", "catvod", "drpy", "spider", "dduo", "idj", "zhibo"):
         return k
     if src.get("spider_src"):
         return "spider"
@@ -1137,7 +1144,8 @@ async def drpy_search_source(client, source: dict,
     import drpy
     try:
         site = _drpy_site(source)
-        fut = asyncio.ensure_future(netutil.run_blocking_source(drpy.search, site, keyword, False, 1))
+        fut = netutil.spawn_blocking_source(drpy.search, site, keyword, False, 1,
+                                            name="drpy-search")
         # 与爬虫搜索同一上限：8s 内无结果即放弃（shield：超时只断开等待，
         # 不取消底层的 to_thread 任务本身）。
         lst = await asyncio.wait_for(asyncio.shield(fut), timeout=8)
@@ -1251,7 +1259,7 @@ def _idj_home_cache_key(source: dict) -> str:
 
 async def _idj_home_fetch(source: dict) -> list[OnlineTitle]:
     import idj as _idjmod
-    fut = asyncio.ensure_future(netutil.run_blocking_source(_idjmod.home, source))
+    fut = netutil.spawn_blocking_source(_idjmod.home, source, name="idj-home")
     res = await asyncio.wait_for(asyncio.shield(fut), timeout=12)
     rows = (res.get("items") or []) if isinstance(res, dict) else (res or [])
     return [t for row in rows for t in [_idj_map_item(source, row)] if t and t.title]
@@ -1335,7 +1343,8 @@ async def idj_search_source(client, source: dict, keyword: str) -> list[OnlineTi
     try:
         # sidecar 内超时 8 秒（不是默认 45 秒）：asyncio 取消只取消等待方，
         # 线程仍占串行锁；给 sidecar 本身设限，卡死的插件搜索最多堵 8 秒。
-        fut = asyncio.ensure_future(netutil.run_blocking_source(_idjmod.search, source, keyword, 1, 8.0))
+        fut = netutil.spawn_blocking_source(_idjmod.search, source, keyword, 1, 8.0,
+                                            name="idj-search")
         res = await asyncio.wait_for(asyncio.shield(fut), timeout=12)
     except Exception as exc:
         _log.debug("idj_search_source failed: source=%s", source.get("id"),
@@ -1350,6 +1359,63 @@ async def idj_search_source(client, source: dict, keyword: str) -> list[OnlineTi
         return []
     rows = (res.get("items") or []) if isinstance(res, dict) else (res or [])
     return [t for row in rows for t in [_idj_map_item(source, row)] if t and t.title]
+
+
+# ---------------- zhibo 直播频道（隔离独立库） ----------------
+def zhibo_titles(source: dict | None = None) -> list[OnlineTitle]:
+    """频道 -> 伪剧集条目：每条线路一「集」，详情选集墙点哪条播哪条。
+
+    形态：单条播放线路「直播线路」下挂 N 集（线路1/线路2…，带
+    kbs 标注），而不是 N 条平行线路各 1 集——后者在客户端是
+    Directory 线路墙，点线只是竞速种子、仍自动赛马。单线路多集
+    时 store 按集序号确定性派生 episode_guid(og,"",i)，播放
+    target 只含该集那一条 url（target_lines/_episode_candidates
+    按集取线），不跨线竞速；播放中返回选集墙即可换线。
+    type_name 含「电视剧」使 inject.is_tv 判 TV（单线路频道也
+    出选集墙），locator.kind="zhibo" 供隔离判定（不进搜索/
+    分类/榜单、不记续播，收藏保留）。
+    provider 固定 "zhibo"，guid 走 make_guid 的 md5("on_zhibo_<频道id>")。
+    """
+    import zhibo as _zb
+    out: list[OnlineTitle] = []
+    for row in _zb.channels():
+        cid = str(row.get("id") or "")
+        eps: list[Episode] = []
+        for ln in row.get("lines") or []:
+            url = str(ln.get("url") or "").strip()
+            if not url:
+                continue
+            headers = {}
+            ua = str(ln.get("ua") or "").strip()
+            if ua:
+                headers["User-Agent"] = ua
+            i = len(eps)
+            try:
+                kbs = int(float(ln.get("kbs") or 0))
+            except (TypeError, ValueError):
+                kbs = 0
+            label = f"线路{i + 1}" + (f" · {kbs}kbs" if kbs > 0 else "")
+            eps.append(Episode(
+                title=label, url=url, direct=True, headers=headers,
+                play_from="zhibo", zhibo=True,
+                episode_key=f"zhibo|{cid}|{i}"))
+        if not eps:
+            continue
+        section = str(row.get("section") or "")
+        out.append(OnlineTitle(
+            provider="zhibo", vod_id=cid,
+            title=str(row.get("name") or cid),
+            type_name="直播电视剧", year="", area=section,
+            updated="", remarks=f"{section} · {len(eps)}条线路" if section
+            else f"{len(eps)}条线路", score="",
+            poster=str(row.get("logo") or ""),
+            overview=_zb.overview_of(row), actor="", director="",
+            sources={"直播线路": eps}, duration=0,
+            locator={"kind": "zhibo", "source_id": "zhibo",
+                     "source_name": "直播频道", "vod_id": cid,
+                     "section": section,
+                     "loaded_at": 1}))
+    return out
 
 
 # 每轮聚合搜索最多提交的 idj 插件数。sidecar 串行 + 5 秒预算下，
@@ -1399,7 +1465,9 @@ async def search_all(keyword: str, sources=None,
     """
     from itertools import zip_longest
     sources = DEFAULT_SOURCES if sources is None else sources
-    enabled = [s for s in sources if s.get("enabled")]
+    # zhibo 直播与影视库隔离：不进全局搜索（只在独立库内浏览）。
+    enabled = [s for s in sources if s.get("enabled")
+               and s.get("kind") != "zhibo"]
     # idj 插件全挤一个串行 sidecar：42 个一起提交只会排队堵锁（取消的
     # 线程仍会依次跑完），预算内真正能回的只有前几个。每轮限量轮转
     # （健康且快的排前面，窗口逐轮推进，人人有机会），其余本轮不提交。
@@ -1578,4 +1646,6 @@ async def _dispatch_search(client, source, keyword):
     # <<< PRIVATE:DDUO
     if source.get("kind") == "idj":
         return await idj_search_source(client, source, keyword)
+    if source.get("kind") == "zhibo":
+        return []  # 隔离：直播不进全局搜索
     return await search_source(client, source, keyword)

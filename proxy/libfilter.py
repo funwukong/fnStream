@@ -189,6 +189,10 @@ def brief_lib_keys(brief: dict) -> set[str]:
     if isinstance(locator, dict) and locator.get("kind") == "t4":
         # T4 标题不与 CMS 线路合并，唯一归属就是 T4 选片库。
         return {"t4"}
+    if isinstance(locator, dict) and locator.get("kind") == "zhibo":
+        # 直播频道与影视库隔离：唯一归属独立「直播频道」库，
+        # 不因 type_name="直播" 泄漏进 catalog:live 分类库。
+        return {"standalone:zhibo"}
 
     # 来源分类路由门（P0-6）：cat 有效即另加一张分类库；缺失/非法/为空
     # 时 route_cat 为 ""，只走类型名映射（旧缓存回退现有行为）。

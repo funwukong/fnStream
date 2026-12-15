@@ -66,6 +66,11 @@ DEDICATED = {
     "sources",
     # remove_source / restore_builtin 内部维护
     "removed_ids",
+    # POST /v/api/ext/zhibo/config（直播频道开关/分区/刷新间隔/隐藏失效）
+    # + /v/api/ext/zhibo/subscription/*（自定义订阅增删启停）
+    "zhibo_enabled", "zhibo_sections", "zhibo_refresh_hours",
+    "zhibo_hide_dead", "zhibo_subscriptions", "zhibo_direct",
+    "zhibo_categories",
     # POST /v/api/ext/linepredict/config
     "linepredict_enabled", "linepredict_max_lines", "linepredict_ttl_min",
     # POST /v/api/ext/source/priority
@@ -182,7 +187,7 @@ def test_defaults_fully_classified():
     # 106 → 107：P1-B2 新增 acl_v2_auto（v1→v2 自动翻转标记）。
     # 107 → 108：P1-A10 新增 updater_include_prerelease（自更新是否提示预发布版）。
     # 108 → 109：红果剧场内嵌引擎新增 hgdj_cache_max_mb（解密缓存上限）。
-    assert len(keys) == 110
+    assert len(keys) == 117  # 116 → 117：zhibo 频道类别勾选 1 键
     assert WHITELIST & DEDICATED == set()
     assert WHITELIST & NOT_WRITABLE == set()
     assert DEDICATED & NOT_WRITABLE == set()
