@@ -55,7 +55,9 @@ async function doFetch(req) {
   // drpyS 对 object body 会挪到 data
   let body = o.body;
   if (body == null && o.data != null) body = o.data;
-  if (body != null) init.body = typeof body === "string" ? body : (typeof body === "object" ? JSON.stringify(body) : String(body));
+  // 二进制请求体（guoapp 模块加密接口）：bodyBase64 原样还原字节
+  if (o.bodyBase64) init.body = Buffer.from(String(o.bodyBase64), "base64");
+  else if (body != null) init.body = typeof body === "string" ? body : (typeof body === "object" ? JSON.stringify(body) : String(body));
   // drpyS rule.timeout 单位是毫秒（默认 5000）；兼容调用方误传秒级小数
   const msTimeout = (o.timeout && o.timeout < 100) ? o.timeout * 1000 : (o.timeout || 20000);
   const ctrl = new AbortController();

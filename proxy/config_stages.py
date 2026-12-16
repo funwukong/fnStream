@@ -92,15 +92,12 @@ def maintain_admin_token(cfg: dict, *, now: int, new_token, log) -> bool:
     """Ensure current token metadata; return whether a persist is needed."""
     changed = False
     if not cfg.get("admin_token"):
-        token = new_token()
-        cfg["admin_token"] = token
+        # 首次/未设置：默认令牌 fnstream（owner 2026-12-16 决定）。
+        # 已有令牌（旧随机令牌或用户自定义）原样保留，不覆盖。
+        cfg["admin_token"] = "fnstream"
         cfg["admin_token_created_at"] = now
-        # 首次生成即记入服务日志（仅显示一次）：owner 凭它首次登录管理页，
-        # 登录后可在管理页轮换。日志只在 NAS 本地，读取权限等同于读
-        # state/config.json 的 admin_token 字段，不扩大信任边界。
-        log.warning("admin_token generated (first install, shown once): %s — "
-                    "请妥善保存，用于管理页登录；登录后可在管理页轮换",
-                    token)
+        log.warning("admin_token 未设置，使用默认令牌 fnstream 登录管理页；"
+                    "默认令牌是公开的，建议登录后在管理台改成自定义令牌")
         return True
     if not cfg.get("admin_token_created_at"):
         cfg["admin_token_created_at"] = now

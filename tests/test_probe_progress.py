@@ -46,7 +46,9 @@ def test_probe_progress_single_worker_and_legacy_result(probe_env, monkeypatch):
             started.set()
             assert release.wait(5)
             raise RuntimeError("offline")
-        return {"items": []}
+        # 健康口径：search 0 条算不健康（与 guoapp 一致），
+        # 健康的那家须返回非空 items。
+        return {"items": [{"id": "1"}]}
 
     async def background():
         return {"background": True}

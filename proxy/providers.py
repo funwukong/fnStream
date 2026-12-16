@@ -1144,8 +1144,11 @@ async def drpy_search_source(client, source: dict,
     import drpy
     try:
         site = _drpy_site(source)
-        fut = netutil.spawn_blocking_source(drpy.search, site, keyword, False, 1,
-                                            name="drpy-search")
+        # 超时下传到 sidecar 读循环（8s 与外层 wait_for 同口径）：
+        # 挂起站点只拖池内一个进程，预算到点自退/被杀，不堵其余源。
+        fut = netutil.spawn_blocking_source(
+            lambda: drpy.search(site, keyword, False, 1, timeout=8.0),
+            name="drpy-search")
         # 与爬虫搜索同一上限：8s 内无结果即放弃（shield：超时只断开等待，
         # 不取消底层的 to_thread 任务本身）。
         lst = await asyncio.wait_for(asyncio.shield(fut), timeout=8)
@@ -1249,7 +1252,7 @@ class _IdjHomeCacheEntry:
     fut: object = None
 
 
-_IDJ_HOME_CACHE_TTL = 60.0
+_IDJ_HOME_CACHE_TTL = 300.0
 _idj_home_cache: dict[str, _IdjHomeCacheEntry] = {}
 
 
@@ -1259,8 +1262,12 @@ def _idj_home_cache_key(source: dict) -> str:
 
 async def _idj_home_fetch(source: dict) -> list[OnlineTitle]:
     import idj as _idjmod
-    fut = netutil.spawn_blocking_source(_idjmod.home, source, name="idj-home")
-    res = await asyncio.wait_for(asyncio.shield(fut), timeout=12)
+    # sidecar 内超时与外层等待同为 20s：此前外层 12s 先放弃、线程
+    # 仍占串行锁（home 默认 45s），后续独立库打开全排在僵尸后面
+    # 超时回空墙。guoapp home=categories+catalogPage，慢模块需 >12s。
+    fut = netutil.spawn_blocking_source(
+        lambda: _idjmod.home(source, timeout=20.0), name="idj-home")
+    res = await asyncio.wait_for(asyncio.shield(fut), timeout=20)
     rows = (res.get("items") or []) if isinstance(res, dict) else (res or [])
     return [t for row in rows for t in [_idj_map_item(source, row)] if t and t.title]
 
@@ -1269,18 +1276,29 @@ def _idj_home_start(source: dict) -> "asyncio.Future":
     """Start one fetch task, register it as in-flight and cache the result."""
     key = _idj_home_cache_key(source)
 
+    prev = _idj_home_cache.get(key)
+    stale = list(prev.titles) if prev and prev.titles else []
+    stale_at = prev.built_at if prev else time.monotonic()
+
     async def _run():
         try:
             titles = await _idj_home_fetch(source)
         except Exception:
             _log.debug("idj_home fetch failed: source=%s", key, exc_info=True)
             titles = []
-        _idj_home_cache[key] = _IdjHomeCacheEntry(titles, time.monotonic(),
-                                                  fut=None)
-        return titles
+        if titles:
+            _idj_home_cache[key] = _IdjHomeCacheEntry(
+                titles, time.monotonic(), fut=None)
+            return titles
+        # 刷新失败/空结果保留旧首屏（stale-while-revalidate）：此前
+        # 一开刷就把缓存清成空、失败也落空，独立库打开必空墙。
+        # built_at 保留旧值，下次打开仍会重试刷新。
+        _idj_home_cache[key] = _IdjHomeCacheEntry(
+            stale, stale_at if stale else time.monotonic(), fut=None)
+        return stale
 
     fut = asyncio.ensure_future(_run())
-    _idj_home_cache[key] = _IdjHomeCacheEntry([], time.monotonic(), fut=fut)
+    _idj_home_cache[key] = _IdjHomeCacheEntry(stale, stale_at, fut=fut)
     return fut
 
 
@@ -1338,6 +1356,12 @@ async def idj_home_quick(source: dict, limit: int = 200,
     return list(titles)[:limit]
 
 
+def idj_home_cached_count(source: dict) -> int:
+    """已缓存首屏条数（mediadb/sum 计数用，不触发取数）。"""
+    entry = _idj_home_cache.get(_idj_home_cache_key(source))
+    return len(entry.titles) if entry and entry.titles else 0
+
+
 async def idj_search_source(client, source: dict, keyword: str) -> list[OnlineTitle]:
     import idj as _idjmod
     try:
@@ -1385,16 +1409,20 @@ def zhibo_titles(source: dict | None = None) -> list[OnlineTitle]:
             url = str(ln.get("url") or "").strip()
             if not url:
                 continue
-            headers = {}
-            ua = str(ln.get("ua") or "").strip()
-            if ua:
-                headers["User-Agent"] = ua
+            # UA 优先级：线路自带 > 全局自定义/预设 > 默认
+            # （默认由代理层兜底）；Referer 线路自带一并注入。
+            headers = _zb.line_headers(ln)
             i = len(eps)
             try:
                 kbs = int(float(ln.get("kbs") or 0))
             except (TypeError, ValueError):
                 kbs = 0
-            label = f"线路{i + 1}" + (f" · {kbs}kbs" if kbs > 0 else "")
+            origin = str(ln.get("_origin") or "")
+            origin_label = {"guoapp": "guoapp", "custom": "自定义",
+                            "both": "guoapp+自定义"}.get(origin, "")
+            label = f"线路{i + 1}" + (f" · {origin_label}" if origin_label
+                                      else "") + (f" · {kbs}kbs" if kbs > 0
+                                                  else "")
             eps.append(Episode(
                 title=label, url=url, direct=True, headers=headers,
                 play_from="zhibo", zhibo=True,
@@ -1402,17 +1430,26 @@ def zhibo_titles(source: dict | None = None) -> list[OnlineTitle]:
         if not eps:
             continue
         section = str(row.get("section") or "")
+        origins = [str(x) for x in (row.get("_origins") or [])]
+        source_label = ("guoapp+自定义订阅" if len(origins) > 1 else
+                        "guoapp直播" if origins == ["guoapp"] else
+                        "自定义订阅" if origins == ["custom"] else "")
+        cat_label = _zb.category_label(_zb.category_of(row))
+        remarks = " · ".join(x for x in (
+            source_label, cat_label,
+            section if section != cat_label else "",
+            f"{len(eps)}条线路") if x)
         out.append(OnlineTitle(
             provider="zhibo", vod_id=cid,
             title=str(row.get("name") or cid),
             type_name="直播电视剧", year="", area=section,
-            updated="", remarks=f"{section} · {len(eps)}条线路" if section
-            else f"{len(eps)}条线路", score="",
+            updated="", remarks=remarks, score="",
             poster=str(row.get("logo") or ""),
             overview=_zb.overview_of(row), actor="", director="",
             sources={"直播线路": eps}, duration=0,
             locator={"kind": "zhibo", "source_id": "zhibo",
                      "source_name": "直播频道", "vod_id": cid,
+                     "origins": origins,
                      "section": section,
                      "loaded_at": 1}))
     return out
@@ -1494,20 +1531,35 @@ async def search_all(keyword: str, sources=None,
         # 调用方显式传参（budget/timeout/soft_timeout）仍优先。
         budget = 5.0
     sem = asyncio.Semaphore(8)
-    # idj 用独立信号量（2 路）：它们等的是串行 sidecar，不该占 CMS 的
-    # 8 路并发名额；反过来 CMS 也不该把 idj 挤到预算耗尽才轮到。
-    # 等信号量期间被取消的 idj 任务不会真正提交 sidecar，不堵锁；
-    # 已提交的僵尸调用最多 2 个、每个 sidecar 内限时 8 秒。
-    idj_sem = asyncio.Semaphore(2)
+    # idj/drpy 等的是 Node 进程池：信号量按池容量放行（默认 4，小内存
+    # 档位自动收紧），不同插件并行、同一插件池内串行不竞速；不占 CMS
+    # 的 8 路名额。等信号量期间被取消的任务不会真正提交 sidecar。
+    try:
+        import drpy as _drpy_pool_mod
+        _pool_n = max(1, min(4, _drpy_pool_mod.pool_size()))
+    except (ImportError, AttributeError, TypeError, ValueError):
+        _log.debug("drpy pool size failed", exc_info=True)
+        _pool_n = 2
+    idj_sem = asyncio.Semaphore(_pool_n)
+    drpy_sem = asyncio.Semaphore(_pool_n)
+    # 每源结果数（可观测性）：汇总后落一条 INFO，只记源 id 与条数，
+    # 不记搜索关键词。排查「某源搜不到」先看这里是 0 条/失败/被取消。
+    per_source: dict[str, int] = {}
 
     async def _one(source):
         started = time.monotonic()
         sid = str(source.get("id") or "unknown")
         try:
-            async with (idj_sem if source.get("kind") == "idj" else sem):
-                rows = await _dispatch_search(client, source, keyword)
+            _sem = (idj_sem if source.get("kind") == "idj"
+                    else drpy_sem if source.get("drpy") else sem)
+            async with _sem:
+                # 单源有界：慢源 3.5s 不回就放弃，不占并发名额等满预算；
+                # 快源 1.2-1.6s 已回，早返回后其余慢源整批取消。
+                rows = await asyncio.wait_for(
+                    _dispatch_search(client, source, keyword), timeout=3.5)
+            per_source[sid] = len(rows) if isinstance(rows, list) else 0
             record_search_metric(sid, status="success", duration_ms=(time.monotonic()-started)*1000,
-                                 result_count=len(rows) if isinstance(rows, list) else 0)
+                                 result_count=per_source[sid])
             return rows
         except asyncio.CancelledError:
             record_search_metric(sid, status="cancelled",
@@ -1535,7 +1587,7 @@ async def search_all(keyword: str, sources=None,
             _caller_early = early_min_wait is not None \
                 or early_min_results is not None
             if early_min_results is None:
-                early_min_results = 25
+                early_min_results = 15
             if early_min_wait is None:
                 early_min_wait = 0.8
             loop = asyncio.get_running_loop()
@@ -1613,6 +1665,20 @@ async def search_all(keyword: str, sources=None,
     if failed:
         _log.warning("search_all: %d/%d sources failed: ids=%s",
                      len(failed), len(scheduled), failed)
+    _summary = []
+    for s, t in zip(scheduled, tasks):
+        sid = str(s.get("id") or "unknown")
+        if sid in per_source:
+            _summary.append(f"{sid}={per_source[sid]}")
+        elif t.cancelled():
+            _summary.append(f"{sid}=cancelled")
+        elif t.done() and t.exception() is not None:
+            _summary.append(f"{sid}=failed")
+        else:
+            _summary.append(f"{sid}=pending")
+    _log.info("search_all per-source results (%d sources, total=%d): %s",
+              len(scheduled), sum(per_source.values()),
+              " ".join(_summary))
     titles: list[OnlineTitle] = []
     for r in results:
         if isinstance(r, list):

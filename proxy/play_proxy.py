@@ -2094,6 +2094,19 @@ def _request_without_line(request: Request) -> Request:
 
 
 def _pick_episode(mg: str, request: Request) -> dict | None:
+    """选集目标 + 直播全局 UA 注入（线路自带 UA 不覆盖）。
+
+    providers 已按「线路 > 全局」注入 headers；这里再补一层
+    当前全局设置，覆盖改 UA 后未刷新的收藏/历史 brief。
+    """
+    target = _pick_episode_inner(mg, request)
+    if target is not None and target.get("zhibo"):
+        import zhibo as _zb
+        return _zb.inject_global_ua(target)
+    return target
+
+
+def _pick_episode_inner(mg: str, request: Request) -> dict | None:
     # PanSou 手动线（上游 hls_preset/main 同款语义）：显式点网盘线时，
     # 无手切意图一律忽略该线、走正常选线（网盘永不作默认/残留默认）；
     # 有意图时返回手动 target（ready 时直接返回转存快照），不解析 store。
@@ -2497,9 +2510,14 @@ async def _resolve_idj(picked: dict, timeout: float | None = None) -> bool:
             # 插件返回的流请求头原样带给代理取流：旧实现只留 UA/Referer/
             # Origin，带 Cookie/Authorization 的防盗链流会被代理以裸请求
             # 抓到 403。白名单仍只放媒体请求头，不放其他杂项。
+            # guoapp 模块的 CDN 鉴权头是自定义名（如 x-cdn-auth），一并放行；
+            # 只拦逐跳/主机类头，防插件改写代理请求目标。
             picked["headers"] = {k: v for k, v in (stream.get("headers") or {}).items()
-                                  if str(k).lower() in {"user-agent", "referer", "origin",
-                                                        "cookie", "authorization"}}
+                                  if str(k).lower() not in {
+                                      "host", "content-length", "connection",
+                                      "transfer-encoding", "te", "trailer",
+                                      "upgrade", "proxy-authorization",
+                                      "proxy-connection"}}
             picked["m3u8"] = bool(re.search(r"\.m3u8(\?|$)", url, re.I))
             return True
         picked["resolve_error"] = True

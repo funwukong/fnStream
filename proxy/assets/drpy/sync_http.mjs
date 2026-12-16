@@ -67,7 +67,9 @@ export function syncRequest(url, obj) {
   const mySeq = ++seq;
   // drpyS rule.timeout 为毫秒（默认 5000）；整体等待额外 +10s 给 worker 缓冲
   const tIn = (obj && obj.timeout) || 20000;
-  const timeoutMs = (tIn < 100 ? tIn * 1000 : tIn) + 10000;
+  let timeoutMs = (tIn < 100 ? tIn * 1000 : tIn) + 10000;
+  const _dl = Number(globalThis.__fnDeadlineMs || 0);
+  if (_dl) timeoutMs = Math.max(1000, Math.min(timeoutMs, _dl - Date.now()));
   const bodyPath = path.join(os.tmpdir(), "drpy_req_" + process.pid + "_" + mySeq + ".body");
   try {
     const payload = JSON.stringify({ url: String(url || ""), obj: obj || {} });

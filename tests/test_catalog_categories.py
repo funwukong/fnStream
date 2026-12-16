@@ -14,7 +14,7 @@ def _cats():
 def test_new_categories_registered():
     cats = _cats()
     assert cats["sports"] == ("⚽体育节目", "TV")
-    assert cats["live"] == ("📡直播", "TV")
+    assert cats["live"] == ("直播视频", "TV")
     assert cats["kids"] == ("🧒少儿", "Mix")
     assert cats["opera"] == ("🎭戏曲", "Mix")
     assert cats["music"] == ("🎵音乐MV", "Mix")

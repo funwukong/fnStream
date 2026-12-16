@@ -25,6 +25,23 @@ def test_search_metric_aggregation_contains_no_queries_or_urls():
     assert providers.search_metrics_snapshot()["sources"] == {}
 
 
+def test_search_all_logs_per_source_counts(monkeypatch, caplog):
+    async def fake_dispatch(client, source, keyword):
+        if source["id"] == "bad":
+            raise RuntimeError("boom")
+        return [object(), object()] if source["id"] == "good" else []
+    monkeypatch.setattr(providers, "_dispatch_search", fake_dispatch)
+    with caplog.at_level("INFO", logger="fnmedia.providers"):
+        asyncio.run(providers.search_all(
+            "kw", [{"id": "good", "enabled": True},
+                   {"id": "empty", "enabled": True},
+                   {"id": "bad", "enabled": True}], budget=2.0))
+    text = caplog.text
+    assert "search_all per-source results" in text
+    assert "good=2" in text and "empty=0" in text and "bad=failed" in text
+    assert "kw" not in text.split("per-source results")[1]
+
+
 def test_search_all_records_source_metrics(monkeypatch):
     async def fake_dispatch(client, source, keyword):
         if source["id"] == "bad":

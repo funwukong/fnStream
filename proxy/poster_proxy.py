@@ -152,26 +152,76 @@ _POSTER_NETWORK_ERRORS = (
 # 1 小时；有界内存缓存让重进/换页不再重复抓同一张图。
 _POSTER_OK_CACHE: "OrderedDict[str, tuple[float, bytes, str]]" = OrderedDict()
 _POSTER_OK_BYTES = 0
-_POSTER_OK_MAX_ITEMS = 512
+_POSTER_OK_MAX_ITEMS = 2048
 _POSTER_OK_MAX_BYTES = 64 * 1024 * 1024
 _POSTER_OK_TTL = 6 * 3600
 
+# 海报回源预算（单张）：排队+抓取（含全部重试）总墙钟 4s 封顶，单次
+# GET 超时 3s；信号量只留一层——全局 12 + 单 host 4，排队超 2s 直接
+# 占位（不再叠加 load 层全局门）。响应慢于 3s（哪怕最终 200）也计入
+# 熔断计数：慢图床与坏图床对海报墙的伤害相同。
+_POSTER_DEADLINE_S = 4.0
+_POSTER_PER_TRY_TIMEOUT_S = 3.0
+_POSTER_QUEUE_WAIT_S = 2.0
+_POSTER_GLOBAL_LIMIT = 12
+_POSTER_HOST_LIMIT = 4
+_POSTER_SLOW_S = 3.0
+_POSTER_CIRCUIT_THRESHOLD = 3
+_POSTER_CIRCUIT_COOLDOWN_S = 20.0
+
 
 class PosterQueue:
-    """单个事件循环的海报任务、回源并发和短期故障记录。"""
+    """单个事件循环的海报任务、回源并发和短期故障记录。
+
+    并发只留一层信号量（全局 12 + 单 host 4）：load 只做同 key 单飞
+    去重，不再叠加第二道全局门（双门互相等、排队预算叠加是旧版海报
+    几十秒才回的主因）。排队（等信号量）超 2s 直接返回 None 出占位图；
+    排队+抓取总墙钟 4s 封顶，超时同样占位并计入熔断。
+    """
 
     def __init__(self):
         self.pending = {}
-        self.limits = weakref.WeakValueDictionary()
+        self.limits = {}  # 强引用：弱引用会让信号量被回收、限流失效
         self.failures = OrderedDict()
 
     def _limit(self, host, capacity):
         limit = self.limits.get(host)
         if limit is None:
+            if len(self.limits) > 512:
+                # 清理 host 信号量防无界增长，但保留全局信号量，
+                # 否则正在持有的全局名额会被新信号量绕过、限流失效。
+                global_sem = self.limits.get(None)
+                self.limits.clear()
+                if global_sem is not None:
+                    self.limits[None] = global_sem
             limit = self.limits[host] = asyncio.Semaphore(capacity)
         return limit
 
+    def _circuit_open(self, host) -> bool:
+        count, until = self.failures.get(host, (0, 0))
+        return count >= _POSTER_CIRCUIT_THRESHOLD and time.monotonic() < until
+
+    def _record(self, host, status: int, elapsed: float) -> None:
+        """回源结果记账：0/429/5xx 或慢于 3s 计一次失败（连续 3 次熔断
+        20s）；快速 200 清零。慢 200 只记失败不清零——慢图床照样熔断，
+        但本次响应照常返回给调用方。"""
+        if (status == 0 or status == 429 or status >= 500
+                or elapsed > _POSTER_SLOW_S):
+            now = time.monotonic()
+            count, until = self.failures.pop(host, (0, 0))
+            count = count + 1 if now < until else 1
+            if count == _POSTER_CIRCUIT_THRESHOLD:
+                _log.warning("海报图床连续失败/过慢，暂停回源 20 秒 host=%s",
+                             host)
+            self.failures[host] = (count, now + _POSTER_CIRCUIT_COOLDOWN_S)
+            if len(self.failures) > 256:
+                self.failures.popitem(last=False)
+        elif status == 200:
+            self.failures.pop(host, None)
+
     async def load(self, key, fetch, register):
+        # 同 key 去重（pending 单飞）：并发点同一张图只回源一次；
+        # 并发上限只在 upstream 一层管，这里不再设门。
         task = self.pending.get(key)
         if task is None:
             task = register(fetch(), name="poster-load")
@@ -180,24 +230,51 @@ class PosterQueue:
         return await asyncio.shield(task)
 
     async def upstream(self, host, fetch):
-        async with self._limit(host, 4), self._limit(None, 16):
-            count, until = self.failures.get(host, (0, 0))
-            if count >= 3 and time.monotonic() < until:
+        # 熔断先行：已熔断的图床直接占位，不进队列排队（旧实现先拿
+        # 信号量再查熔断，队列里堆满等 20s+ 的请求，海报 69s 才回）。
+        if self._circuit_open(host):
+            return None
+        started = time.monotonic()
+        queue_deadline = started + _POSTER_QUEUE_WAIT_S
+        # 先单 host 后全局：等 host 名额时不占全局名额，免得一个慢图床
+        # 的排队者把全局 12 个名额全占住、饿死其它图床。
+        host_sem = self._limit(host, _POSTER_HOST_LIMIT)
+        global_sem = self._limit(None, _POSTER_GLOBAL_LIMIT)
+        try:
+            await asyncio.wait_for(
+                host_sem.acquire(),
+                timeout=max(0.0, queue_deadline - time.monotonic()))
+        except asyncio.TimeoutError:
+            return None
+        try:
+            try:
+                await asyncio.wait_for(
+                    global_sem.acquire(),
+                    timeout=max(0.0, queue_deadline - time.monotonic()))
+            except asyncio.TimeoutError:
                 return None
-            response = await fetch()
-            status = response.status_code if response is not None else 0
-            if status == 0 or status == 429 or status >= 500:
-                now = time.monotonic()
-                count, until = self.failures.pop(host, (0, 0))
-                count = count + 1 if now < until else 1
-                if count == 3:
-                    _log.warning("海报图床连续失败，暂停回源 20 秒 host=%s", host)
-                self.failures[host] = (count, now + 20)
-                if len(self.failures) > 256:
-                    self.failures.popitem(last=False)
-            elif status == 200:
-                self.failures.pop(host, None)
-            return response
+            try:
+                if self._circuit_open(host):
+                    return None
+                fetch_started = time.monotonic()
+                remain = _POSTER_DEADLINE_S - (fetch_started - started)
+                if remain <= 0:
+                    self._record(host, 0, fetch_started - started)
+                    return None
+                try:
+                    response = await asyncio.wait_for(fetch(), timeout=remain)
+                except asyncio.TimeoutError:
+                    # 总预算耗尽：占位 + 计熔断（status=0 口径）。
+                    self._record(host, 0, time.monotonic() - fetch_started)
+                    return None
+                elapsed = time.monotonic() - fetch_started
+            finally:
+                global_sem.release()
+        finally:
+            host_sem.release()
+        status = response.status_code if response is not None else 0
+        self._record(host, status, elapsed)
+        return response
 
 
 _queues = weakref.WeakKeyDictionary()
@@ -215,12 +292,12 @@ def poster_queue() -> PosterQueue:
 #   1) 只缓存成功抓到的真图（200 + 图片嗅探，失败/占位永不落盘）；
 #   2) 每个文件自带 mtime TTL（默认 7 天，过期即删不回旧内容）；
 #   3) 无任何后台预热循环——只在内存 LRU 未命中时读一次磁盘；
-#   4) 容量有界（poster_disk_cache_mb，默认 256MB，0=关闭），超限删最旧；
+#   4) 容量有界（poster_disk_cache_mb，默认 512MB，0=关闭），超限删最旧；
 #   5) 原子写（tmp + replace），断电不产生半截图。
 # 重启后海报不再冷启动打图床（首屏 9–22 张并发出图床 403/429 的主因）。
 _POSTER_DISK_DIR = Path(__file__).resolve().parent.parent / "state" / "poster_disk"
 _POSTER_DISK_TTL = 7 * 24 * 3600.0
-_POSTER_DISK_MAX_BYTES_DEFAULT = 256 * 1024 * 1024
+_POSTER_DISK_MAX_BYTES_DEFAULT = 512 * 1024 * 1024
 # 磁盘写/清理都丢线程池；同 URL 并发写只允许一个（防止重复写盘）。
 _poster_disk_writing: set[str] = set()
 _poster_disk_lock = threading.Lock()

@@ -54,6 +54,7 @@ DROP_FILES = {
    "proxy/assets/spiders",
    "proxy/runner_client.py",
     "proxy/idj.py",      # iDuanJu 插件桥（依赖 assets/drpy 的 Node 宿主），私有
+    "proxy/guoapp.py",   # guoapp 模块订阅安装（依赖 idj 桥），私有
    "spider-runner",     # 外挂爬虫运行时（JVM/Node/Android sidecar）
     "tools",            # 剥离器 / 部署与发布脚本（内部工具）
     ".dockerignore",    # 仅容器构建用，公开包不含 docker 资产

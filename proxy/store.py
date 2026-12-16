@@ -905,6 +905,13 @@ class Store:
                         # >>> PRIVATE:DRPY
                         "drpy": bool(eps[idx].get("drpy")),
                         # <<< PRIVATE:DRPY
+                        # idj/series_id 必须带：播放菜单/种子起播靠它认
+                        # idj 线并走 _filter_idj_playable + play() 解析，
+                        # 缺标记时 idj 线被当普通 url、过滤成死代码
+                        # （其它三处 _index_brief/_ep_resolve/
+                        # resolve_episode 都带，唯独这里漏）。
+                        "idj": bool(eps[idx].get("idj")),
+                        "series_id": eps[idx].get("series_id", ""),
                         "play_from": eps[idx].get("play_from", ""),
                         "zhibo": bool(eps[idx].get("zhibo")),
                         "online_guid": og, "index": idx,

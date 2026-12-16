@@ -88,6 +88,43 @@ class SidecarBusy(RuntimeError):
     """入队等待超过截止时间：快速失败，不再无限排队拖死调用方。"""
 
 
+def _pool_size() -> int:
+    """池进程数：FNM_DRPY_POOL 显式覆盖（夹 1..8）；默认按内存档位
+    tiny=1/small=2/normal=4（上游 1.4.16 默认 4 + 1.4.14 小内存收紧）。"""
+    env = os.environ.get("FNM_DRPY_POOL", "").strip()
+    if env:
+        try:
+            return max(1, min(8, int(env)))
+        except ValueError:
+            _log.debug("FNM_DRPY_POOL parse failed: %s", env, exc_info=True)
+            return 4
+    try:
+        import memguard
+        return max(1, min(8, int(memguard.budget("resident", 4))))
+    except (ImportError, TypeError, ValueError):
+        _log.debug("pool size tier failed", exc_info=True)
+        return 4
+
+
+def pool_size() -> int:
+    return _pool_size()
+
+
+def _heap_each_mb(size: int) -> int:
+    """单进程 Node heap：池总预算按进程数均分，夹 [64, 192]MB；
+    FNM_NODE_HEAP_MB 可显式指定单进程值。"""
+    env = os.environ.get("FNM_NODE_HEAP_MB", "").strip()
+    if env.isdigit() and int(env) > 0:
+        return max(32, min(1024, int(env)))
+    try:
+        import memguard
+        total = int(memguard.budget("node_heap_mb", 384))
+    except (ImportError, TypeError, ValueError):
+        _log.debug("node heap budget failed", exc_info=True)
+        total = 384
+    return max(64, min(192, total // max(1, size)))
+
+
 class Sidecar:
     """常驻 Node sidecar（单进程，JSONL，内部严格串行）。
 
@@ -97,7 +134,8 @@ class Sidecar:
     一个慢插件拖死全部 drpy/idj 搜索详情播放。
     """
 
-    def __init__(self):
+    def __init__(self, heap_mb: int | None = None):
+        self.heap_mb = heap_mb
         self._lock = threading.Lock()
         self._proc = None
         self._seq = 0
@@ -128,7 +166,10 @@ class Sidecar:
             if self._engine == engine:
                 return
             self.stop()  # 引擎开关变了：重启 sidecar
-        cmd = [_node(), "--import", "./register.mjs", "sidecar.mjs"]
+        cmd = [_node()]
+        if self.heap_mb:
+            cmd.append(f"--max-old-space-size={int(self.heap_mb)}")
+        cmd += ["--import", "./register.mjs", "sidecar.mjs"]
         env = {**os.environ, "DRPY_ENGINE": engine}
         env.setdefault("NODE_OPTIONS", "")
         env.setdefault("PYTHONUTF8", "1")
@@ -217,7 +258,10 @@ class Sidecar:
             self._start()
             self._seq += 1
             cid = str(self._seq)
-            payload = {"id": cid, **payload}
+            # 超时真正下传：剩余预算随请求给 sidecar（sync_http 桥据此
+            # 收紧单次 HTTP 超时），读循环也用同一 timeout 封顶（见下）。
+            payload = {"id": cid, "timeout_ms": int(timeout * 1000),
+                       **payload}
             try:
                 self._proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
                 self._proc.stdin.flush()
@@ -230,6 +274,12 @@ class Sidecar:
                         "drpy sidecar 无响应（已退出，exit=%s%s)" % (
                             rc, f"，stderr: {tail}" if tail else ""))
                 resp = json.loads(line)
+                if isinstance(resp, dict) and resp.get("id") not in (None, cid):
+                    # 迟到响应串话：本进程协议已错位，重启该进程（池内
+                    # 只拖一个成员），绝不把别人的结果当自己的返回。
+                    raise RuntimeError(
+                        f"sidecar 响应 id 错位（期望 {cid}，收到 "
+                        f"{resp.get('id')}）")
             except Exception as exc:
                 with self._stats_lock:
                     self._failures += 1
@@ -256,7 +306,115 @@ class Sidecar:
         self._stderr_tail = None
 
 
-_sidecar = Sidecar()
+class SidecarPool:
+    """Node 进程池（上游 1.4.16 适配）：默认 4 进程，不同站点/插件并行，
+    挂起站点只拖一个进程（超时只重启该成员）。
+
+    分发：按站点身份亲和（同插件落同进程，复用已加载脚本/状态；同一
+    插件调用不竞速——亲和进程忙时优先等它，池内有空闲才借道）；队列
+    等待计入调用 timeout，剩余预算下传成员读循环；排队超截止抛
+    SidecarBusy（健康口径：队列拥堵不记插件坏，idj 侧已按 transient
+    处理，池化后保持）。
+    """
+
+    def __init__(self, size: int | None = None):
+        self.size = max(1, int(size)) if size else _pool_size()
+        heap = _heap_each_mb(self.size)
+        self._members = [Sidecar(heap_mb=heap) for _ in range(self.size)]
+        self._cond = threading.Condition()
+        self._busy: set[int] = set()
+        self._inflight: set[str] = set()
+        self._waiting = 0
+        self._busy_rejects = 0
+
+    @staticmethod
+    def _ident(payload: dict) -> str:
+        site = payload.get("site") or {}
+        ident = "|".join(str(site.get(k) or "") for k in
+                         ("engine", "id", "script", "ext", "api"))
+        return ident if ident.strip("|") else str(
+            payload.get("engine") or "drpy")
+
+    @classmethod
+    def _affinity(cls, payload: dict, size: int) -> int:
+        return int(hashlib.sha1(
+            cls._ident(payload).encode()).hexdigest()[:8], 16) % size
+
+    def call(self, payload: dict, timeout: float = 90.0,
+             queue_timeout: float | None = None):
+        import time as _time
+        if queue_timeout is None:
+            queue_timeout = max(2.0, min(15.0, timeout * 0.5))
+        deadline = _time.monotonic() + min(queue_timeout, timeout)
+        pref = self._affinity(payload, self.size)
+        ident = self._ident(payload)
+        idx = None
+        with self._cond:
+            self._waiting += 1
+            try:
+                while True:
+                    # 同一插件/站点已有调用在途：必须等它（不竞速、
+                    # 不并行同插件，状态只在一进程内演进）。
+                    if ident not in self._inflight:
+                        if pref not in self._busy:
+                            idx = pref
+                            break
+                        idle = [i for i in range(self.size)
+                                if i not in self._busy]
+                        if idle:  # 不同站点借道空闲进程并行
+                            idx = idle[0]
+                            break
+                    remain = deadline - _time.monotonic()
+                    if remain <= 0:
+                        self._busy_rejects += 1
+                        raise SidecarBusy(
+                            f"sidecar 池队列繁忙（{self.size} 进程全忙，"
+                            f"等 {queue_timeout:.0f}s 未轮到）")
+                    self._cond.wait(timeout=remain)
+                self._busy.add(idx)
+                self._inflight.add(ident)
+            finally:
+                self._waiting -= 1
+        waited = queue_timeout - max(0.0, deadline - _time.monotonic()) \
+            if _time.monotonic() < deadline else queue_timeout
+        try:
+            # 排队时间从总预算扣除，剩余真正下传读循环。
+            remain_timeout = max(1.0, timeout - waited)
+            return self._members[idx].call(
+                payload, timeout=remain_timeout,
+                queue_timeout=remain_timeout)
+        finally:
+            with self._cond:
+                self._busy.discard(idx)
+                self._inflight.discard(ident)
+                self._cond.notify_all()
+
+    def stats(self) -> dict:
+        agg = {"waiting": 0, "calls": 0, "busy_rejects": self._busy_rejects,
+               "failures": 0, "max_wait_ms": 0, "last_wait_ms": 0,
+               "running": 0, "deprivileged": False,
+               "pool_size": self.size}
+        for m in self._members:
+            s = m.stats()
+            agg["waiting"] += s["waiting"]
+            agg["calls"] += s["calls"]
+            agg["busy_rejects"] += s["busy_rejects"]
+            agg["failures"] += s["failures"]
+            agg["max_wait_ms"] = max(agg["max_wait_ms"], s["max_wait_ms"])
+            agg["last_wait_ms"] = max(agg["last_wait_ms"], s["last_wait_ms"])
+            agg["running"] += 1 if s["running"] else 0
+            agg["deprivileged"] = agg["deprivileged"] or s["deprivileged"]
+        with self._cond:
+            agg["waiting"] += self._waiting
+            agg["busy_members"] = len(self._busy)
+        return agg
+
+    def stop(self):
+        for m in self._members:
+            m.stop()
+
+
+_sidecar = SidecarPool()
 
 # sidecar 调用超时按方法分级（P1-D8）：全局串行锁下，一个 90s 卡死爬虫会
 # 阻塞全部 drpy/idj 请求；列表类操作 45s、播放解析 60s、其余默认 60s。
@@ -267,8 +425,10 @@ _METHOD_TIMEOUTS = {
 _DEFAULT_CALL_TIMEOUT = 60.0
 
 
-def _call(site: dict, method: str, args: list | None = None):
-    _timeout = _METHOD_TIMEOUTS.get(method, _DEFAULT_CALL_TIMEOUT)
+def _call(site: dict, method: str, args: list | None = None,
+          timeout: float | None = None):
+    _timeout = timeout if timeout is not None else _METHOD_TIMEOUTS.get(
+        method, _DEFAULT_CALL_TIMEOUT)
     # 部署了独立 spider-runner 容器时（FNM_RUNNER_URL）走统一 HTTP 服务；
     # 部署了独立 spider-runner 容器时（FNM_RUNNER_URL）走统一 HTTP 服务；
     # 否则用进程内 Node sidecar。
@@ -295,8 +455,8 @@ def _call(site: dict, method: str, args: list | None = None):
 
 # —— 高层接口（阻塞；调用方 asyncio.to_thread）——
 
-def home(site: dict) -> dict:
-    return _call(site, "home")
+def home(site: dict, timeout: float | None = None) -> dict:
+    return _call(site, "home", timeout=timeout)
 
 
 def home_vod(site: dict) -> dict:
@@ -308,8 +468,8 @@ def category(site: dict, tid: str, pg=1, extend: dict | None = None) -> dict:
                                     False, extend or {}])
 
 
-def detail(site: dict, vod_id: str) -> dict:
-    res = _call(site, "detail", [[vod_id]])
+def detail(site: dict, vod_id: str, timeout: float | None = None) -> dict:
+    res = _call(site, "detail", [[vod_id]], timeout=timeout)
     if isinstance(res, dict):
         lst = res.get("list") or []
         if lst:
@@ -317,15 +477,19 @@ def detail(site: dict, vod_id: str) -> dict:
     return res if isinstance(res, dict) else {}
 
 
-def search(site: dict, keyword: str, quick: bool = False, pg=1) -> list[dict]:
-    res = _call(site, "search", [keyword, quick, int(pg) if str(pg).isdigit() else pg])
+def search(site: dict, keyword: str, quick: bool = False, pg=1,
+           timeout: float | None = None) -> list[dict]:
+    res = _call(site, "search", [keyword, quick,
+                                 int(pg) if str(pg).isdigit() else pg],
+                timeout=timeout)
     if isinstance(res, dict):
         return res.get("list") or []
     return res if isinstance(res, list) else []
 
 
-def play(site: dict, flag: str, vid: str) -> dict:
-    res = _call(site, "play", [flag, vid])
+def play(site: dict, flag: str, vid: str,
+         timeout: float | None = None) -> dict:
+    res = _call(site, "play", [flag, vid], timeout=timeout)
     return res if isinstance(res, dict) else {"url": str(res)}
 
 

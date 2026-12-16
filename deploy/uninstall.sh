@@ -9,6 +9,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 systemctl stop fnstream 2>/dev/null || true
 systemctl disable fnstream.service 2>/dev/null || true
 rm -f /etc/systemd/system/fnstream.service
+# 一并移除安装时写入的内存上限 drop-in（否则重装/换机沿用旧档位）
+rm -f /etc/systemd/system/fnstream.service.d/60-memory.conf
 systemctl daemon-reload || true
 
 sleep 1

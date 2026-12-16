@@ -55,4 +55,9 @@ def is_slow_line(target: dict | None) -> bool:
     if needs_special_resolution(target):
         return True
     line = str(target.get("line") or "")
-    return line.startswith(("spider-", "drpy-"))
+    if line.startswith(("spider-", "drpy-")):
+        return True
+    # 红果线：首次点播要等 resolver 解密+HEVC 转 H264，清单常要
+    # 数秒才出；走慢源占位预算，播放器周期重拉转正，不弹失败。
+    url = str(target.get("url") or "")
+    return "hongguo_web" in url or "18821" in url

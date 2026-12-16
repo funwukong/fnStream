@@ -23,6 +23,11 @@ systemctl stop fnstream 2>/dev/null || true
 sed -e "s#@ROOT@#$ROOT#g" "$SRC_IN" > "$DST"
 chmod 0644 "$DST"
 systemctl daemon-reload
+# 按整机内存写 MemoryHigh/MemoryMax 兜底（幂等分档，失败不阻断安装）。
+if [ -f "$ROOT/tools/apply-mem-limits.sh" ]; then
+  bash "$ROOT/tools/apply-mem-limits.sh" || echo "[WARN] 内存上限设置失败（不影响运行）" >&2
+  systemctl daemon-reload
+fi
 systemctl enable fnstream.service
 systemctl restart fnstream.service
 

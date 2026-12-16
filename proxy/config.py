@@ -424,7 +424,7 @@ DEFAULTS = {
     "hls_reg_cache_mb": 64,     # HLS 线路注册表缓存字节上限
     "poster_cache_mb": 64,      # 成功海报内存 LRU 字节上限
     # 成功海报磁盘缓存上限（MB）；0 = 关闭磁盘缓存（恢复纯透传行为）
-    "poster_disk_cache_mb": 256,
+    "poster_disk_cache_mb": 512,
 
     # 海报防盗链镜像：命中左侧 host 的图片改抓右侧 CDN。内置表见
     # adfilter.HOSTS_MIRROR（品牌词匹配，覆盖该品牌所有图床子域）；
@@ -587,18 +587,31 @@ DEFAULTS = {
     # 无可用订阅时不显示直播库。zhibo_sections 为旧键兼容保留，不再过滤。
     "zhibo_enabled": True,
     "zhibo_sections": [],
-    "zhibo_refresh_hours": 12,
+    # 订阅自动刷新间隔固定 10 小时（zhibo.AUTO_REFRESH_HOURS）；
+    # 本键兼容保留，开关在 zhibo_auto_refresh。
+    "zhibo_refresh_hours": 10,
+    "zhibo_auto_refresh": True,
     # 隐藏全失效频道（无 alive=1 线路）：默认开，管理台可关。
     "zhibo_hide_dead": True,
-    # 播放方式：False=代理（默认，经 fnmedia 转发/重写 HLS）；
-    # True=直连（播放地址直接给客户端原始线路 URL，不经转发）。
-    "zhibo_direct": False,
-    # 自定义直播订阅 [{id,url,enabled}]：json/m3u/txt 自动识别，
-    # 数据落 state/zhibo_subscriptions.json（见 proxy/zhibo.py）。
+    # 播放方式：True=直连（默认，播放地址直接给客户端原始线路 URL）；
+    # False=代理（经 fnmedia 转发/重写 HLS）。已手动设置过的保留其选择。
+    "zhibo_direct": True,
+    # 全局 UA（预设/自定义，空=不用）：线路自带 UA 优先于全局。
+    # 需 UA 线路自动走代理（默认开）：直连时带 UA/Referer 的线路
+    # 或设了全局 UA 的频道自动走代理注入，其余仍直连。
+    "zhibo_ua": "",
+    "zhibo_ua_auto_proxy": True,
+    # 直播订阅 [{id,url,enabled,...}]：手动 json/m3u/txt 自动识别；
+    # guoapp zhibo 托管订阅另带 origin/module_id/epg_urls/
+    # refresh_minutes=15。数据落 state/zhibo_subscriptions.json。
     "zhibo_subscriptions": [],
-    # 频道类别勾选显示（默认全勾，没勾的类别不进直播库）。
-    "zhibo_categories": ["央视频道", "卫视频道", "地方频道", "港澳台",
-                         "影视剧场", "体育", "少儿", "其他"],
+    # 频道类别勾选显示（默认除测试频道外全勾，含 4K/国外；内部键 18频道；
+    # 没勾的类别不进直播库）。zhibo_categories_v2 为老配置迁移
+    # 标记（补勾 4K/国外只跑一次，见 zhibo.enabled_categories）。
+    "zhibo_categories": ["4K频道", "国外频道", "央视频道", "港澳台",
+                         "卫视频道", "少儿", "体育", "影视剧场",
+                         "地方频道", "其他"],
+    "zhibo_categories_v2": False,
 }
 
 # 已废弃、需从旧配置里清除的键
@@ -1002,6 +1015,23 @@ class Config:
             cfg["admin_token_created_at"] = now
             self._persist(cfg)
             return new_tok, admin_auth.token_info(cfg, now)
+
+    def set_admin_token(self, new_token: str, now=None):
+        """自定义管理令牌：落盘持久、旧令牌立即失效（无宽限期），
+        已登录会话 cookie 因签名密钥随令牌变化一并失效。
+        返回令牌状态（不含原文）。空令牌由调用方先拦截。"""
+        import admin_auth
+        import time as _time
+        with _LOCK:
+            cfg = json.loads(json.dumps(self._cfg))
+            now = int(_time.time()) if now is None else int(now)
+            cfg["admin_token"] = str(new_token)
+            cfg["admin_token_created_at"] = now
+            cfg["admin_token_previous"] = ""
+            cfg["admin_token_previous_expires_at"] = 0
+            cfg["admin_setup_done"] = True
+            self._persist(cfg)
+            return admin_auth.token_info(cfg, now)
 
     def _persist(self, cfg: dict, backup: bool = True):
         """原子写配置（P1-B11）：跨进程文件锁 + 唯一临时文件名 + fsync。

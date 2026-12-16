@@ -197,11 +197,17 @@ def test_library_named_categories_route_to_own_library(monkeypatch):
 
 
 def test_library_named_categories_hidden_when_welfare_off(monkeypatch):
-    """福利开关关时：成人库名同名词一律不进任何库（合规不变）。"""
+    """福利开关关时：成人库名同名词一律不进任何库（合规不变）。
+
+    教育类（教育/教学/公开课）不是福利分类，不受福利开关门控，
+    开关关时仍进教育库（见 catalog.classify 的 _EDUCATION_KW 判定）。
+    """
     _welfare_off(monkeypatch)
-    for name in ("日韩成人", "国产系列", "欧美专区", "教育",
-                 "日韩无码", "欧美视频", "国产成人", "教学", "公开课"):
+    for name in ("日韩成人", "国产系列", "欧美专区",
+                 "日韩无码", "欧美视频", "国产成人"):
         assert classify_source_class(name, adult_allowed=False) is None, name
+    for name in ("教育", "教学", "公开课"):
+        assert classify_source_class(name, adult_allowed=False) == "ted", name
 
 
 def test_mainstream_categories_not_stolen_by_new_keywords(monkeypatch):

@@ -156,6 +156,14 @@ streams / play / media / favorite / history` 等类；`_LIVE_MERGE_PATHS` 是需
   AI伦理短剧 / AI情色短剧 / 成人短剧 / 成人漫剧 / 成人微短剧`。
   判定顺序必须是 `_AI_ADULT_KW` → `_AI_COMIC_KW` → `_EXCLUDE_KW`，否则「AI成人漫剧」会被
   「漫剧」抢进 AI 漫剧库、被排除表裸词「AI」丢弃。
+- `ai_adult` 合成路由（2026-12-16 owner 要求重新喂入）：启用的成人
+  idj 短剧插件 + 已装启用的成人 guoapp 短剧模块（`kind=idj` +
+  `adult=true` + 短剧 type，普通短剧/成人非短剧不进）合成路由并入
+  聚合库，与 CMS 显式/派生路由合并去重（显式 → 合成 → 派生）。
+  停用/删除动态剔除，健康失败冷却 10 分钟后自动恢复入选，福利关
+  不建；深翻 home=第 1 页、category 至多 12 页，合并页取页预算内
+  部分返回、攒够提前收手、单插件失败跳过，空页不越界前移游标，
+  probe partial 合并保留旧路由。catalog schema v7。
 - 新增分类要同步 5 处：`CATALOG_GUIDS`（固定 guid）、`catalog_title`、`WELFARE_CATS`、
   `libfilter._KNOWN_CATALOG_CATS` 与福利集合、`app.py` 里 `ADULT_CAT` 的四处门控。
 - **二级库目录（二级分类卡）已整体下线（v1.2.30）**：`catalog.SUBCAT_CATS = frozenset()`，
@@ -212,6 +220,43 @@ idj1 = iDuanJu 插件协议：**单文件 JS** `export default { home, category,
 
 这四个接口与 UI 卡片都在 `PRIVATE:IDJ` 块内，公开构建会被剥离。
 
+### guoapp 模块（订阅式安装，2026-12-16 试作）
+
+- 订阅只拉**目录**不全装：默认索引 `zhao-zg/index` 的 `index.json`
+  （`{modules:[{id,name,version,repo,tag,path,sha256}]}`，文件经
+  raw.githubusercontent 拉取并校验 sha256）；也支持通用
+  `{modules:[{id,name,version,manifest}]}` 清单。目录落
+  `state/guoapp/catalog.json`（原子写）。
+- 管理台勾选才安装（`POST /v/api/ext/guoapp/install`），未装不运行；
+  已装可启停/删除。**每 24 小时自动检测更新**（app lifespan 小时级
+  tick + `guoapp.due_for_check()`）：刷新目录、已装有新版（版本或
+  main.js sha256 变化）自动更新、失败保留旧版、未装不自动装；
+  管理台显示版本/上次检测/更新结果。
+- 运行复用 idj 链路不新增源类型：脚本同存 `state/idj/sub/`、注册
+  `config.sources` 为 `kind="idj"` + `engine="guoapp"`，sidecar 按
+  `site.engine` 分流 `guoapp_host.mjs`：同步 host 垫片
+  （fetch/fetchText 走 sync_http、parseHtml/parseUrl/resolveUrl/
+  utf8/base64/prepareWebMedia 等，域名限 manifest
+  hosts/hostSuffixes/aliases/baseUrl 声明）+ 契约映射
+  categories/catalogPage/search/detail/resolveMedia →
+  home/category/search/detail/play，输出 idj 同形
+  （`{items}`/`{id,title,lines}`/`{streams}`）。
+- 兼容性如实标注：crdj91 已实测目录/搜索/详情/播放通；heitao
+  目录/搜索/详情通、播放被源站会员拦截待真机验；其余模块标「未实测」，
+  host 能力差异可能跑不起来，不要宣称全兼容。
+- idj 新导入**默认不启用**（2026-12-16 定规）：`_install`
+  `default_enabled=False`，升版继承旧启用位、存量不受影响；
+  guoapp 勾选安装显式 `default_enabled=True`。
+- **zhibo 直播模块接入飞流直播库**（2026-12-16 owner 拍板）：
+  勾选安装 `zhibo` 后 `guoapp.sync_live_source()` 登记托管订阅
+  （`config.zhibo_subscriptions` 里 origin=guoapp/module_id=zhibo），
+  channels.json 与独立 epg.json 配对多镜像拉取、EPG 过期整份跳过
+  保留旧节目单、每 15 分钟刷新（普通订阅仍 10 小时）；类别勾选/
+  UA/直连代理等直播机制同样生效。停用同步停用、删除同步移除
+  （含落盘数据），存量已装靠 status/直播库打开自动补登记；
+  未安装无此源，不破坏无内置频道。托管订阅不能在直播卡单独
+  启停/删除。
+
 ## 9. DRPY 子系统
 
 - `drpy.py` 启动/复用一个 Node 进程（`sidecar.mjs`），Python 侧按 JSONL 收发，内部严格串行。
@@ -228,11 +273,12 @@ idj1 = iDuanJu 插件协议：**单文件 JS** `export default { home, category,
 - 鉴权（2026-12-05 起）：`/v/api/ext/*` **写端点须带管理令牌**
   （`Authorization: Bearer` 或 `x-fnmedia-admin-token` 头，后端
   `admin_api._require_admin_write`）；登录接口与只读 GET 放行。
-  令牌首次生成时记入服务日志（仅显示一次）与 `state/config.json` 的
-  `admin_token` 字段；登录卡另有“生成令牌”首次取令牌入口（`POST
-  /v/api/ext/admin/token/setup`，仅从未成功登录过时可用，首次成功登录后
-  永久关闭），登录后“管理令牌”卡片可“显示 / 复制当前令牌”（`POST
-  /v/api/ext/admin/token/reveal`，须已登录）。此前 2026-11-09 曾决定不加鉴权，
+  首次/未设置时默认令牌为 `fnstream`（2026-12-16 owner 决定，公开的，
+  页面提示建议改自定义；已有令牌不覆盖），存 `state/config.json` 的
+  `admin_token` 字段；登录后“管理令牌”卡片可自定义修改（`POST
+  /v/api/ext/admin/token/custom`，旧令牌立即失效）、“显示 / 复制当前
+  令牌”（`POST /v/api/ext/admin/token/reveal`，须已登录）或重新生成
+  随机令牌。此前 2026-11-09 曾决定不加鉴权，
   已由 owner 在 2026-12-05 重新决定取代。
 - 新增页面卡片时，记得在 `switchPage("<page>")` 的钩子里补一次加载调用。
 

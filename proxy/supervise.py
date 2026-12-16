@@ -239,6 +239,10 @@ def main():
     env = os.environ.copy()
     env["FNMEDIA_UPSTREAM_SOCK"] = str(UPSTREAM)
     env["PYTHONUNBUFFERED"] = "1"
+    # 同 systemd 模板：fpk 路径不经模板渲染时也收敛 malloc arena
+    # （setdefault 尊重用户显式设置）。
+    env.setdefault("MALLOC_ARENA_MAX", "2")
+    env.setdefault("MALLOC_TRIM_THRESHOLD_", "65536")
     child = subprocess.Popen(
         [str(PY), "-m", "uvicorn", "app:app", "--app-dir", str(PROXY),
          "--uds", str(staged), "--no-access-log"],

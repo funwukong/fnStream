@@ -310,22 +310,50 @@ def _check_integrity(manifest: dict, entry: str, source: str) -> bool:
     return True
 
 
-def _site_for(manifest: dict, entry_source: str, key: str) -> dict:
+def _resolve_type_adult(manifest: dict, fallback_type: str = "",
+                        fallback_adult: bool = False) -> tuple[str, bool]:
+    """type/adult 判定：manifest 为主，订阅条目自带值回退补齐。
+
+    此前只认 manifest：订阅条目写了 type=shortdrama/adult=true、
+    manifest 没写 type（默认 video）时，安装后 type=video/adult=False，
+    ai_adult 合成入选（kind=idj+adult+短剧 type）永远进不去。
+    口径：manifest 显式短剧 type 或 shortDrama 优先；manifest type
+    缺失/为默认 video 而订阅条目给了非 video type 时用订阅值；
+    adult 任一为真即真（订阅目录的分类标注与 manifest 同等可信）。
+    """
+    mtype = str(manifest.get("type") or "").strip()
+    ftype = str(fallback_type or "").strip()
+    if manifest.get("shortDrama") and mtype in ("", "video"):
+        mtype = "shortdrama"
+    if mtype in ("", "video") and ftype and ftype != "video":
+        typ = ftype
+    else:
+        typ = mtype or ftype or "video"
+    adult = bool(manifest.get("adult", False)) or bool(fallback_adult)
+    return typ, adult
+
+
+def _site_for(manifest: dict, entry_source: str, key: str,
+              engine: str = "idj", fallback_type: str = "",
+              fallback_adult: bool = False) -> dict:
     """manifest + 入口源码 → sidecar site dict。
 
     integrity 由调用方 _install 事先校验（避免重复记日志），这里只组装 site。
+    fallback_type/fallback_adult 为订阅条目自带分类，manifest 没写时回退。
     """
     entry = str(manifest.get("entry") or "main.js")
     perms = manifest.get("permissions")
     if not isinstance(perms, dict):
         perms = {}
     pid = _plugin_id(manifest)
+    typ, adult = _resolve_type_adult(manifest, fallback_type,
+                                     fallback_adult)
     return {
         "id": pid,
         "name": str(manifest.get("name") or pid),
         "version": str(manifest.get("version") or ""),
-        "engine": "idj",
-        # 绝对路径：idj_host.mjs 对绝对路径直接读取，升级/目录变化不受影响。
+        "engine": engine,
+        # 绝对路径：宿主对绝对路径直接读取，升级/目录变化不受影响。
         "script": _script_path(key),
         "entry": entry,
         "permissions": {
@@ -338,8 +366,8 @@ def _site_for(manifest: dict, entry_source: str, key: str) -> dict:
         # 真实订阅里 settings 有写成空数组的；宿主侧按对象读，统一归一。
         "settings": manifest["settings"]
         if isinstance(manifest.get("settings"), dict) else {},
-        "type": str(manifest.get("type") or "video"),
-        "adult": bool(manifest.get("adult", False)),
+        "type": typ,
+        "adult": adult,
     }
 
 
@@ -389,12 +417,15 @@ def _validate_download_url(url: str) -> None:
             rip = ipaddress.ip_address(sockaddr[0])
         except ValueError:
             continue
-        if not rip.is_global:
+        # 198.18.0.0/15 是基准测试段，Clash 等代理的 fake-ip DNS 用它
+        # 应答公网域名，连接会进代理隧道而非内网；不放行则 fake-ip
+        # 环境下订阅/manifest 下载全灭。该段不是真实内网地址。
+        if not rip.is_global and rip not in ipaddress.ip_network("198.18.0.0/15"):
             raise ValueError(f"下载地址解析到内网 IP: {host} -> {rip}")
 
 
-def _download(url: str, timeout: float = 15.0) -> str:
-    """拉取订阅/manifest/入口 JS。"""
+def _download_bytes(url: str, timeout: float = 15.0) -> bytes:
+    """拉取订阅/manifest/入口 JS 原始字节（sha256 校验须按字节算）。"""
     _validate_download_url(url)
     with httpx.Client(timeout=timeout, follow_redirects=True,
                       headers={"User-Agent": "fnStream/1.4.0"}) as c:
@@ -403,7 +434,12 @@ def _download(url: str, timeout: float = 15.0) -> str:
         data = r.content
         if len(data) > _MAX_SCRIPT:
             raise ValueError(f"响应超过 {_MAX_SCRIPT // 1024 // 1024}MB 上限: {url}")
-        return data.decode("utf-8", "replace")
+        return data
+
+
+def _download(url: str, timeout: float = 15.0) -> str:
+    """拉取订阅/manifest/入口 JS。"""
+    return _download_bytes(url, timeout=timeout).decode("utf-8", "replace")
 
 
 def parse_bundle(text: str) -> tuple[dict, str]:
@@ -429,7 +465,11 @@ def _entry_md5(manifest: dict, source: str) -> str:
 
 
 def _install(name: str, manifest: dict, source: str,
-             reg: dict, *, action: str = "add") -> dict:
+             reg: dict, *, action: str = "add", engine: str = "idj",
+             default_enabled: bool = False,
+             extra_site: dict | None = None,
+             fallback_type: str = "",
+             fallback_adult: bool = False) -> dict:
     """校验 integrity → 写脚本落盘 → 更新 registry → 注册进 config.sources。
 
     单一事实来源 = config.sources：导入后插件即出现在「资源站」列表，可单独
@@ -442,7 +482,11 @@ def _install(name: str, manifest: dict, source: str,
     spath = _script_path(key)
     Path(_SUB_DIR).mkdir(parents=True, exist_ok=True)
     Path(spath).write_text(source, encoding="utf-8")
-    site = _site_for(manifest, source, key)
+    site = _site_for(manifest, source, key, engine=engine,
+                     fallback_type=fallback_type,
+                     fallback_adult=fallback_adult)
+    if extra_site:
+        site.update(extra_site)
     disp = name or str(manifest.get("name") or site["id"])
     # 同插件 id 的旧版（key 含版本号，升版必换 key）：替换而非并存，
     # 否则新旧两份一起进搜索，旧的坏了还占 sidecar 队列。
@@ -458,7 +502,7 @@ def _install(name: str, manifest: dict, source: str,
         en = reg[key]["enabled"]
         change = "updated"
     else:
-        en = True
+        en = bool(default_enabled)
         if old_keys:
             old_row = cfg_rows.get("idj-" + old_keys[0]) or {}
             en = bool(old_row.get(
@@ -529,6 +573,7 @@ def _register_in_config(site: dict, key: str, disp: str, enabled: bool) -> None:
             "name": disp,
             "api": f"idj://{key}",
             "kind": "idj",
+            "engine": str(site.get("engine") or "idj"),
             "enabled": bool(enabled),
             "builtin": False,
             "standalone": False,
@@ -543,13 +588,18 @@ def _register_in_config(site: dict, key: str, disp: str, enabled: bool) -> None:
         _log.debug("_register_in_config failed", exc_info=True)
 
 
-def import_bundle(bundle_text: str, name: str = "") -> list[dict]:
+def import_bundle(bundle_text: str, name: str = "",
+                  _quiet: bool = False) -> list[dict]:
     """导入单个 .idjplugin 整包。"""
     manifest, source = parse_bundle(bundle_text)
     reg = _read_registry()
     out = [_install(name, manifest, source, reg)]
     _write_registry(reg)
     _prune_orphan_scripts(reg)
+    if not _quiet:
+        _log.info("idj 导入完成（整包）: added=%d updated=%d errors=0",
+                  sum(1 for x in out if x["change"] == "add"),
+                  sum(1 for x in out if x["change"] == "updated"))
     return out
 
 
@@ -590,7 +640,11 @@ def _fetch_one(p: dict, base: str) -> tuple:
     mname = str(manifest.get("name") or pname).strip()
     if _is_filtered(mname, mtype):
         return ("filtered", pname or mname)
-    return ("ok", pname, manifest, source)
+    # 订阅条目自带 type/adult 一并带回安装阶段作回退（manifest 没写
+    # type/adult 时不丢弃订阅分类，否则 ai_adult 入选永远进不去）。
+    sub_type = ptype or ("shortdrama" if p.get("shortDrama") else "")
+    sub_adult = bool(p.get("adult", False))
+    return ("ok", pname, manifest, source, sub_type, sub_adult)
 
 
 def import_subscription(url: str, *, text: str | None = None) -> dict:
@@ -604,6 +658,11 @@ def import_subscription(url: str, *, text: str | None = None) -> dict:
     if url and text is None:
         _record_subscription(url, name=str(result.get("name") or ""),
                              result=result)
+    _log.info("idj 导入完成: name=%s added=%d updated=%d errors=%d",
+              result.get("name") or "",
+              int(result.get("added") or 0),
+              int(result.get("updated") or 0),
+              len(result.get("errors") or []))
     return result
 
 
@@ -641,7 +700,7 @@ def _import_subscription_inner(url: str, *, text: str | None = None) -> dict:
     if not isinstance(obj, dict):
         raise ValueError("订阅 JSON 顶层必须是对象")
     if "plugins" not in obj and "manifest" in obj and "files" in obj:
-        items = import_bundle(body)
+        items = import_bundle(body, _quiet=True)
         _man = obj.get("manifest")
         return {"name": str(_man.get("name") or "")
                 if isinstance(_man, dict) else "",
@@ -687,9 +746,11 @@ def _import_subscription_inner(url: str, *, text: str | None = None) -> dict:
             _log.warning("idj 订阅项失败 name=%s err=%s", pname, exc)
             errors.append({"name": pname, "error": str(exc)[:120]})
             continue
-        _, pname, manifest, source = res
+        _, pname, manifest, source, sub_type, sub_adult = res
         try:
-            out.append(_install(pname, manifest, source, reg, action="add"))
+            out.append(_install(pname, manifest, source, reg, action="add",
+                                fallback_type=sub_type,
+                                fallback_adult=sub_adult))
         except (ValueError, OSError, RuntimeError, KeyError, TypeError,
                 AttributeError) as exc:
             # 单个插件 manifest 形态异常只记该条错误，不拖垮整批导入
@@ -797,6 +858,7 @@ def remote_status(include_all: bool = True) -> list[dict]:
             "adult": bool(site.get("adult")),
             "enabled": bool(row.get("enabled", r.get("enabled"))),
             "standalone": bool(row.get("standalone")),
+            "engine": str(site.get("engine") or "idj"),
             "script_ready": os.path.exists(spath) and os.path.getsize(spath) > 0,
             "script": r.get("script", ""),
             "health": health.get(key) or None,
@@ -925,13 +987,32 @@ def clear_standalone() -> dict:
     return {"cleared": int(n or 0)}
 
 
+def _is_transient_sidecar_error(exc: BaseException | str) -> bool:
+    """sidecar 队列拥堵/超时是调度问题，不是插件坏。
+
+    这类失败不记 health.json：此前排队超时的插件全被记坏，ai_adult
+    合成入选按健康冷却 10 分钟整批剔除，拥堵一次整库空十分钟。
+    判定：SidecarBusy（入队截止）、TimeoutError（含 sidecar 读超时
+    RunnerTimeoutError）、信封 message 里的超时/队列繁忙文案。
+    """
+    if isinstance(exc, TimeoutError):
+        return True
+    if type(exc).__name__ == "SidecarBusy":
+        return True
+    msg = str(exc).lower()
+    return ("队列繁忙" in msg or "sidecarbusy" in msg
+            or "timeout" in msg or "timed out" in msg
+            or "超时" in msg)
+
+
 def health_probe(keys: list[str] | None = None, *,
                  per_timeout: float = 5.0,
                  budget: float = 90.0, progress=None, stop=None) -> dict:
     """逐个插件跑一次 search("a") 探活（sidecar 串行，只能逐个）。
 
     总预算内探不完的记 skipped，不让管理请求挂数分钟。
-    结果经 _call 记入 health.json，管理页列表直接显示。
+    结果经 _call 记入 health.json，管理页列表直接显示；search 返回
+    0 条算不健康（与 guoapp home 0 条同口径，此前 idj 0 条记健康）。
     """
     reg = _read_registry()
     want = [str(k) for k in keys] if keys else list(reg.keys())
@@ -948,19 +1029,41 @@ def health_probe(keys: list[str] | None = None, *,
             continue
         source = {"id": "idj-" + key, "kind": "idj", "_script_key": key,
                   "name": reg[key].get("name") or key}
+        # guoapp 模块同在 registry：用 home 判定（与 guoapp 健康检测
+        # 同口径），不能用 idj search 口径误杀 home 正常/search 不通的
+        # 模块——一键测试失败自动删除时尤其不能误删。
+        engine = str((reg[key].get("site") or {}).get("engine") or "idj")
         t0 = time.monotonic()
         try:
-            res = search(source, "a", 1, timeout=per_timeout)
+            if engine == "guoapp":
+                res = home(source, timeout=max(per_timeout, 30.0))
+            else:
+                res = search(source, "a", 1, timeout=per_timeout)
             rows = (res.get("items") or []) if isinstance(res, dict) \
                 else (res or [])
-            results.append({"key": key, "name": source["name"], "ok": True,
-                            "ms": int((time.monotonic() - t0) * 1000),
-                            "count": len(rows), "error": ""})
+            ms = int((time.monotonic() - t0) * 1000)
+            if rows:
+                results.append({"key": key, "name": source["name"],
+                                "ok": True, "ms": ms,
+                                "count": len(rows), "error": ""})
+            else:
+                # 0 条算不健康（与 guoapp 一致）：_call 已按调用成功
+                # 记了健康，这里覆盖为失败，ai_adult 冷却/一键停用
+                # 才能认出这种「能调通但没数据」的坏插件。
+                err = ("home" if engine == "guoapp" else "search") + " 无数据（0 条，源站可能拦截或暂无内容）"
+                _record_health(key, False, ms, err,
+                               "home" if engine == "guoapp" else "search")
+                results.append({"key": key, "name": source["name"],
+                                "ok": False, "ms": ms,
+                                "count": 0, "error": err})
         except (ValueError, OSError, RuntimeError, KeyError, TypeError) as exc:
             _log.debug("idj health probe failed: %s", key, exc_info=True)
             results.append({"key": key, "name": source["name"], "ok": False,
                             "ms": int((time.monotonic() - t0) * 1000),
-                            "count": 0, "error": str(exc)[:160]})
+                            "count": 0, "error": str(exc)[:160],
+                            # 队列拥堵/超时是调度问题不是插件坏：
+                            # 一键测试自动删除时跳过这类，避免误删好源。
+                            "transient": _is_transient_sidecar_error(exc)})
     return {"results": results, "skipped": skipped,
             "ok_count": sum(1 for r in results if r["ok"]),
             "fail_count": sum(1 for r in results if not r["ok"])}
@@ -1030,7 +1133,7 @@ def import_payload(rows: list[dict], scripts: dict[str, str]) -> int:
             continue
         site = dict(row.get("site") or {})
         site.update({
-            "engine": "idj",
+            "engine": str(site.get("engine") or "idj"),
             "script": _script_path(str(key)),
             "id": site.get("id") or row.get("id") or f"idj-{key}",
             "name": site.get("name") or row.get("name") or str(key),
@@ -1067,15 +1170,31 @@ def _call(source: dict, method: str, arg: dict | None = None,
     t0 = time.monotonic()
     try:
         out = drpy._sidecar.call({
-            "engine": "idj",
+            "engine": str(site.get("engine") or "idj"),
             "site": site,
             "method": method,
             "args": [arg or {}],
         }, timeout=_timeout)
     except (ValueError, OSError, RuntimeError, KeyError, TypeError) as exc:
-        _record_health(key, False, (time.monotonic() - t0) * 1000,
-                       str(exc), method)
+        # 队列拥堵/超时不记插件坏（不触发 ai_adult 健康冷却误伤），
+        # 其余失败照常记 health.json。
+        if not _is_transient_sidecar_error(exc):
+            _record_health(key, False, (time.monotonic() - t0) * 1000,
+                           str(exc), method)
         raise
+    # sidecar 宿主（idj_host/guoapp_host）统一回信封 {ok, result|message}，
+    # 此前没解包：调用方按 {items}/{streams} 取值永远取到空，表现为
+    # guoapp 健康检测全失败「home 无数据」、独立库/搜索无数据、播放无流；
+    # ok=false 也被当成功记健康。统一在这里解包，失败带具体原因抛错。
+    if isinstance(out, dict) and "ok" in out and (
+            "result" in out or "message" in out):
+        if not out.get("ok"):
+            msg = str(out.get("message") or "插件调用失败")
+            if not _is_transient_sidecar_error(msg):
+                _record_health(key, False, (time.monotonic() - t0) * 1000,
+                               msg, method)
+            raise RuntimeError(msg)
+        out = out.get("result")
     _record_health(key, True, (time.monotonic() - t0) * 1000, "", method)
     return out
 
@@ -1094,9 +1213,11 @@ def home(source: dict, timeout: float | None = None) -> dict:
     return _call(source, "home", {}, timeout=timeout)
 
 
-def category(source: dict, tid: str, page: int = 1, filters=None) -> dict:
+def category(source: dict, tid: str, page: int = 1, filters=None,
+             timeout: float | None = None) -> dict:
     return _call(source, "category",
-                 {"id": tid, "page": int(page), "filters": filters or {}})
+                 {"id": tid, "page": int(page), "filters": filters or {}},
+                 timeout=timeout)
 
 
 def detail(source: dict, vod_id: str) -> dict:

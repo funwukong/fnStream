@@ -39,6 +39,9 @@ TOKEN_BYTES = 32
 # 常量时间比较处理（不因长度单独放行或拒绝，是否有效只看是否相等）。
 LEGACY_MIN_HEX_LEN = 16
 
+# 默认管理令牌（owner 2026-12-16 决定：鉴权别太麻烦）：首次/未设置时用它，
+# 登录后可在管理台自定义修改。它是公开的，页面会提示建议改自定义。
+DEFAULT_TOKEN = "fnstream"
 DEFAULT_GRACE_HOURS = 24
 DEFAULT_MAX_AGE_DAYS = 0  # 0 = 不按年龄强制过期
 DEFAULT_MAX_FAILURES = 5
@@ -106,6 +109,7 @@ def token_info(cfg: dict, now: float | None = None) -> dict:
         grace_remaining = max(0, int(prev_expires - now))
     return {
         "masked": mask_token(token),
+        "is_default": token == DEFAULT_TOKEN,
         "length": len(token),
         "bits": len(token) * 4,
         "created_at": created_at or None,

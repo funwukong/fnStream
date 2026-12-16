@@ -73,6 +73,13 @@ async function ensureIdjHost() {
   return idjHost;
 }
 
+// ---------- guoapp 模块宿主（同步 CommonJS，契约映射到 idj 同形） ----------
+let guoappHost = null;
+async function ensureGuoappHost() {
+  if (!guoappHost) guoappHost = await import(path.join(HERE, "guoapp_host.mjs"));
+  return guoappHost;
+}
+
 // ---------- 选择器 ----------
 const sel = await import(path.join(HERE, "selectors.mjs"));
 await sel.initSelectors();
@@ -520,6 +527,10 @@ function patchSelectorBase(rec) {
 
 async function handleRequest(req) {
   const site = req.site || {};
+  if (String(site.engine || "").toLowerCase() === "guoapp") {
+    const gh = await ensureGuoappHost();
+    return await gh.handleGuoappRequest(req);
+  }
   if (String(site.engine || "").toLowerCase() === "idj" || site.idj) {
     const ih = await ensureIdjHost();
     return await ih.handleIdjRequest(req);
@@ -557,6 +568,10 @@ async function processLine(line) {
     process.stdout.write(JSON.stringify({ id: null, error: "bad request json: " + e.message }) + "\n");
     return;
   }
+  // Python 下传的剩余预算：同步桥/宿主 fetch 据此收紧单次 HTTP 超时，
+  // 挂起站点在预算内自退，不必等 Python 杀进程。
+  globalThis.__fnDeadlineMs = req.timeout_ms
+    ? Date.now() + Number(req.timeout_ms) : 0;
   try {
     const result = await handleRequest(req);
     process.stdout.write(JSON.stringify({ id: req.id, result }) + "\n");

@@ -113,6 +113,34 @@ class IdjBundleTests(unittest.TestCase):
         self.assertEqual(res["added"], 1)
         self.assertEqual(len(idjmod.remote_sources()), 1)
 
+    def test_import_subscription_type_adult_fallback(self):
+        # 订阅条目自带 type/adult、manifest 不写：安装后须保留，
+        # 否则 ai_adult 合成入选（adult+短剧 type）永远进不去。
+        bundle = make_bundle()
+        bundle["manifest"].pop("type")
+        bundle["manifest"].pop("adult")
+        sub = {"name": "成人短剧订阅", "plugins": [{
+            "name": "成人短剧插件", "type": "shortdrama", "adult": True,
+            "manifest": "https://example.test/idj/manifest.json"}]}
+
+        def fake_download(url, timeout=15.0):
+            if url.endswith("manifest.json"):
+                return json.dumps(bundle)
+            if url.endswith("main.js"):
+                return LEGAL
+            raise AssertionError("unexpected " + url)
+
+        with patch.object(idjmod, "_download", side_effect=fake_download), \
+                self.assertLogs("fnmedia.idj", level="INFO") as logs:
+            res = idjmod.import_subscription("", text=json.dumps(sub))
+        self.assertEqual(res["added"], 1)
+        srcs = idjmod.remote_sources()
+        self.assertEqual(srcs[0]["type"], "shortdrama")
+        self.assertTrue(srcs[0]["adult"])
+        # 导入结果落 INFO（added/updated/errors 数）
+        self.assertTrue(any("added=1" in x and "errors=0" in x
+                            for x in logs.output))
+
 
 class IdjConfigSyncTests(unittest.TestCase):
     """单一事实来源：idj 导入进 config.sources，资源站可管理，启停/删除双向同步。"""
@@ -150,7 +178,8 @@ class IdjConfigSyncTests(unittest.TestCase):
         self.assertEqual(len(idj_rows), 1)
         self.assertEqual(idj_rows[0]["id"], "idj-" + key)
         self.assertEqual(idj_rows[0]["_script_key"], key)
-        self.assertTrue(idj_rows[0]["enabled"])
+        # 新导入默认不启用（2026-12-16 定规），用户手动启用
+        self.assertFalse(idj_rows[0]["enabled"])
 
     def test_secondary_import_preserves_resource_enabled_state(self):
         items = idjmod.import_bundle(json.dumps(make_bundle()))
@@ -343,13 +372,46 @@ class IdjAggregateTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(t)
         playable_by_line = {}
         for lname, eps in t.sources.items():
-            play = [e for e in eps if e.direct or e.resolve]
+            # 与 app.__aggregate_briefs_inner 同口径：idj 占位集放行
+            play = [e for e in eps if e.direct or e.resolve or e.idj]
             if play:
                 playable_by_line[lname] = play
-        # 占位集 direct=False/resolve=False → playable 为空 → 标题丢
-        # 这是当前实现的选择：idj 必须靠真实 detail/play 才有可播集。
-        # 若要让搜索结果直接可播，需在占位 Episode 上标 direct 或 resolve。
-        self.assertEqual(playable_by_line, {})
+        # 占位集 direct=False/resolve=False/idj=True → 进候选不丢，
+        # 点开靠 locator 懒加载 detail 换真实分集（idj 不竞速不变）。
+        self.assertEqual(list(playable_by_line), ["播放"])
+        self.assertEqual(len(playable_by_line["播放"]), 1)
+        self.assertTrue(playable_by_line["播放"][0].idj)
+        self.assertFalse(playable_by_line["播放"][0].direct)
+
+    async def test_aggregate_keeps_idj_and_merges_cms_line(self):
+        # 真聚合：idj 占位条目进 brief，同名 CMS 条目合并成附加线路，
+        # 不再 100% 丢 idj（成人源全局搜索排除口径不在此测）。
+        import app as appmod
+        src = {"id": "idj-abc", "name": "测试", "kind": "idj",
+               "_script_key": "k", "api": "idj://k", "enabled": True}
+        idj_title = providers._idj_map_item(
+            src, {"id": "1", "title": "聚合大剧XYZ"})
+        cms_title = providers.OnlineTitle(
+            provider="cms1", vod_id="9", title="聚合大剧XYZ",
+            type_name="电视剧", year="", area="", updated="",
+            remarks="", score="", poster="", overview="",
+            actor="", director="",
+            sources={"正片": [providers.Episode(
+                title="第1集", url="https://cms.test/1.m3u8",
+                direct=True)]})
+        appmod._AGG_CACHE.clear()
+        with patch.object(providers, "search_all",
+                          new=AsyncMock(return_value=[cms_title,
+                                                      idj_title])), \
+                patch.object(appmod.config, "enabled_sources",
+                             return_value=[src]):
+            briefs = await appmod._aggregate_briefs(
+                "聚合大剧XYZ", refresh=True)
+        self.assertEqual(len(briefs), 1)
+        lines = briefs[0]["lines"]
+        self.assertIn("cms1::正片", lines)
+        self.assertIn("idj-abc::播放", lines)
+        self.assertTrue(lines["idj-abc::播放"][0]["idj"])
 
     async def test_map_detail_loaded_sources_playable(self):
         src = {"id": "idj-abc", "name": "测试", "kind": "idj"}
@@ -364,6 +426,100 @@ class IdjAggregateTests(unittest.IsolatedAsyncioTestCase):
             if play:
                 playable_by_line[lname] = play
         self.assertEqual(len(playable_by_line), 1)
+
+    def test_target_lines_carry_idj_and_series_id(self):
+        # target_lines 此前不带 idj/series_id：播放菜单/种子起播丢
+        # idj 线、_filter_idj_playable 成死代码。补标记后须带出。
+        st = object.__new__(storemod.Store)
+        st._lock = storemod.threading.RLock()
+        st._titles = {"g1": {"guid": "g1", "title": "大剧", "lines": {
+            "cms1::正片": [{"title": "第1集",
+                            "url": "https://cms.test/1.m3u8",
+                            "direct": True}],
+            "idj-abc::正片": [{"title": "第1集", "url": "e1",
+                               "direct": True, "idj": True,
+                               "series_id": "s1",
+                               "play_from": "idj-abc"}],
+        }}}
+        rows = st.target_lines({"online_guid": "g1", "index": 0})
+        by_line = {r["line"]: r for r in rows}
+        self.assertTrue(by_line["idj-abc::正片"]["idj"])
+        self.assertEqual(by_line["idj-abc::正片"]["series_id"], "s1")
+        self.assertFalse(by_line["cms1::正片"]["idj"])
+        self.assertEqual(by_line["cms1::正片"]["series_id"], "")
+
+
+class IdjTypeAdultFallbackTests(unittest.TestCase):
+    def test_resolve_type_adult_fallback(self):
+        # manifest 不写 type/adult → 回退订阅条目（ai_adult 入选前提）
+        self.assertEqual(
+            idjmod._resolve_type_adult({}, "shortdrama", True),
+            ("shortdrama", True))
+        # manifest 默认 video + 订阅短剧 → 用订阅值
+        self.assertEqual(
+            idjmod._resolve_type_adult({"type": "video"},
+                                       "shortdrama", True),
+            ("shortdrama", True))
+        # manifest 显式短剧优先，adult 任一为真即真
+        self.assertEqual(
+            idjmod._resolve_type_adult(
+                {"type": "shortdrama", "adult": False}, "video", True),
+            ("shortdrama", True))
+        # 都没写 → video/False 不误入选
+        self.assertEqual(idjmod._resolve_type_adult({}, "", False),
+                         ("video", False))
+
+
+class IdjHealthUnifiedTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self._old_sub = idjmod._SUB_DIR
+        self._old_reg = idjmod._REG
+        idjmod._SUB_DIR = str(Path(self._tmp.name) / "idj_sub")
+        idjmod._REG = str(Path(self._tmp.name) / "idj_sub" / "plugins.json")
+        idjmod._HEALTH_CACHE = None
+        idjmod._HEALTH_WRITTEN_AT.clear()
+
+    def tearDown(self):
+        idjmod._SUB_DIR = self._old_sub
+        idjmod._REG = self._old_reg
+        idjmod._HEALTH_CACHE = None
+        self._tmp.cleanup()
+
+    def test_health_probe_zero_items_unhealthy(self):
+        idjmod._write_registry({"k1": {"name": "空插件", "site": {}}})
+        with patch.object(idjmod, "search",
+                          return_value={"items": []}):
+            out = idjmod.health_probe(["k1"])
+        self.assertEqual(out["ok_count"], 0)
+        self.assertEqual(out["fail_count"], 1)
+        self.assertIn("无数据", out["results"][0]["error"])
+        self.assertFalse(idjmod.health_snapshot()["k1"]["ok"])
+
+    def test_sidecar_busy_and_timeout_not_recorded_bad(self):
+        import drpy
+        source = {"id": "idj-k1", "kind": "idj", "_script_key": "k1"}
+        for exc in (drpy.SidecarBusy("sidecar 队列繁忙（等 2s 未轮到）"),
+                    TimeoutError("drpy sidecar 超时（4s 未返回）")):
+            with patch.object(idjmod, "_site", return_value={}), \
+                    patch("drpy._sidecar.call", side_effect=exc):
+                with self.assertRaises(type(exc)):
+                    idjmod._call(source, "search", {}, timeout=4)
+            self.assertNotIn("k1", idjmod.health_snapshot())
+        # 信封超时文案同样不记坏；普通失败照常记
+        with patch.object(idjmod, "_site", return_value={}), \
+                patch("drpy._sidecar.call",
+                      return_value={"ok": False,
+                                    "message": "请求超时：example.test"}):
+            with self.assertRaises(RuntimeError):
+                idjmod._call(source, "search", {}, timeout=4)
+        self.assertNotIn("k1", idjmod.health_snapshot())
+        with patch.object(idjmod, "_site", return_value={}), \
+                patch("drpy._sidecar.call",
+                      return_value={"ok": False, "message": "boom"}):
+            with self.assertRaises(RuntimeError):
+                idjmod._call(source, "search", {}, timeout=4)
+        self.assertFalse(idjmod.health_snapshot()["k1"]["ok"])
 
 
 class IdjStandaloneTests(unittest.IsolatedAsyncioTestCase):

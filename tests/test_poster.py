@@ -165,7 +165,8 @@ def test_poster_mirror_and_global_limits(monkeypatch):
 
     monkeypatch.setattr(appmod, "_poster_get_retry", fetch)
     asyncio.run(run())
-    assert peaks.pop("all") == 16
+    # 单层信号量：全局 12 + 单 host 4（旧双重全局门 8/2 已去掉）
+    assert peaks.pop("all") == 12
     assert len(peaks) == 6 and max(peaks.values()) == 4
 
 
@@ -215,7 +216,7 @@ def test_serve_online_poster_retries_then_succeeds():
     assert len(fake.calls) == 1  # 主路 1 次
     assert len(calls) == 1  # netutil 1 次
     assert calls[0][0] == IMG_URL
-    assert timeouts == [12.0]
+    assert timeouts == [3.0]
 
 
 def test_serve_online_poster_403_retries_with_own_origin_referer():
@@ -254,7 +255,7 @@ def test_serve_online_poster_failure_returns_jpeg_fallback():
     assert len(fake.calls) == 1  # 主路只取 1 次
     assert len(calls) == 1  # netutil 按上游做法只再试一次
     assert calls[0][0] == IMG_URL
-    assert timeouts == [12.0]
+    assert timeouts == [3.0]
 
 
 def test_serve_online_poster_netutil_retry_succeeds():
@@ -272,7 +273,7 @@ def test_serve_online_poster_netutil_retry_succeeds():
     assert len(fake.calls) == 1  # P1-9：主路只取 1 次，不再内部重试 3 次
     assert len(calls) == 1
     assert calls[0][0] == IMG_URL
-    assert timeouts == [12.0]
+    assert timeouts == [3.0]
 
 
 def test_serve_online_poster_netutil_retry_not_used_on_http_error():
@@ -421,3 +422,178 @@ def test_serve_online_poster_500_retried_once_then_fallback():
     assert r.media_type == "image/jpeg"
     assert r.body[:2] == b"\xff\xd8"
     assert len(fake.calls) == 2  # 原请求 + 一次 5xx 重试
+
+
+def test_poster_budget_and_cache_constants():
+    """海报预算/缓存参数锁死：总预算 4s、单次 3s、排队 2s、全局 12、
+    单 host 4、慢阈值 3s；内存 LRU 2048 项、磁盘默认 512MB。"""
+    import config as cfgmod
+    import poster_proxy
+    assert appmod._POSTER_DEADLINE_S == 4.0
+    assert appmod._POSTER_PER_TRY_TIMEOUT_S == 3.0
+    assert poster_proxy._POSTER_QUEUE_WAIT_S == 2.0
+    assert poster_proxy._POSTER_GLOBAL_LIMIT == 12
+    assert poster_proxy._POSTER_HOST_LIMIT == 4
+    assert poster_proxy._POSTER_SLOW_S == 3.0
+    assert poster_proxy._POSTER_OK_MAX_ITEMS == 2048
+    assert poster_proxy._POSTER_DISK_MAX_BYTES_DEFAULT == 512 * 1024 * 1024
+    assert cfgmod.DEFAULTS["poster_disk_cache_mb"] == 512
+    # load 层不再有第二道全局门
+    assert not hasattr(poster_proxy.PosterQueue(), "load_sem")
+
+
+def test_poster_lru_holds_2048_items():
+    import poster_proxy
+    for i in range(2049):
+        appmod._poster_ok_put(f"https://img.test/{i}.jpg", b"x" * 8,
+                              "image/jpeg")
+    assert len(poster_proxy._POSTER_OK_CACHE) == 2048
+    assert appmod._poster_ok_get("https://img.test/0.jpg") is None
+    assert appmod._poster_ok_get("https://img.test/2048.jpg") is not None
+
+
+def test_poster_get_retry_deadline_and_per_try_timeout(monkeypatch):
+    """每次尝试都带 timeout=3 + 同一 deadline（约 4s 后），含 403 重试。"""
+    import time as _t
+    calls = []
+
+    async def fake_ext(req, url, headers=None, tries=1, timeout=None,
+                       deadline=None):
+        calls.append((timeout, deadline))
+        return _Resp(status=403, content=b"no", ctype="text/html") \
+            if len(calls) == 1 else _Resp()
+
+    monkeypatch.setattr(appmod, "ext_get_retry", fake_ext)
+    before = _t.monotonic()
+    r = asyncio.run(appmod._poster_get_retry(
+        None, IMG_URL, "p.lztutu.com", None))
+    assert r.status_code == 200
+    assert [c[0] for c in calls] == [3.0, 3.0]
+    assert calls[0][1] == calls[1][1]  # 同一总预算 deadline
+    # loop.time() 与 monotonic 同源：deadline 约在开始后 4s
+    assert 3.9 < calls[0][1] - before <= 4.1
+
+
+def test_poster_get_retry_budget_exhausted_skips_retry(monkeypatch):
+    """预算耗尽后不再发起重试（429 也不等不再抓）。"""
+    calls = []
+
+    async def fake_ext(req, url, headers=None, tries=1, timeout=None,
+                       deadline=None):
+        calls.append(url)
+        await asyncio.sleep(0.06)
+        return _Resp(status=429, content=b"slow", ctype="text/html")
+
+    monkeypatch.setattr(appmod, "_POSTER_DEADLINE_S", 0.05)
+    monkeypatch.setattr(appmod, "ext_get_retry", fake_ext)
+    r = asyncio.run(appmod._poster_get_retry(
+        None, IMG_URL, "p.lztutu.com", None))
+    assert r.status_code == 429
+    assert len(calls) == 1
+
+
+def test_poster_queue_wait_over_limit_returns_placeholder(monkeypatch):
+    """排队超限直接占位（None），不调用 fetch、不无限等。"""
+    import poster_proxy
+    monkeypatch.setattr(poster_proxy, "_POSTER_QUEUE_WAIT_S", 0.05)
+
+    async def run():
+        queue = poster_proxy.PosterQueue()
+        release = asyncio.Event()
+        started = []
+
+        async def blocking():
+            started.append(1)
+            await release.wait()
+            return _Resp()
+
+        tasks = [asyncio.create_task(queue.upstream("img.test", blocking))
+                 for _ in range(4)]  # 占满单 host 4
+        await asyncio.sleep(0.05)
+        assert len(started) == 4
+        called = []
+
+        async def fetch():
+            called.append(1)
+            return _Resp()
+
+        assert await queue.upstream("img.test", fetch) is None
+        assert called == []
+        release.set()
+        assert all(r.status_code == 200
+                   for r in await asyncio.gather(*tasks))
+
+    asyncio.run(run())
+
+
+def test_poster_slow_response_counts_toward_circuit(monkeypatch):
+    """慢响应（>阈值）哪怕 200 也计熔断；连续 3 次后直接占位。
+    慢+5xx 只计一次，不双计。"""
+    import poster_proxy
+    monkeypatch.setattr(poster_proxy, "_POSTER_SLOW_S", 0.01)
+
+    async def run():
+        queue = poster_proxy.PosterQueue()
+        calls = []
+
+        async def slow_ok():
+            calls.append(1)
+            await asyncio.sleep(0.02)
+            return _Resp()
+
+        for _ in range(3):
+            assert (await queue.upstream("slow.test", slow_ok)).status_code == 200
+        assert queue.failures["slow.test"][0] == 3
+        assert await queue.upstream("slow.test", slow_ok) is None
+        assert len(calls) == 3  # 熔断后不再回源
+
+        async def slow_err():
+            await asyncio.sleep(0.02)
+            return _Resp(status=500, content=b"e", ctype="text/html")
+
+        await queue.upstream("err.test", slow_err)
+        assert queue.failures["err.test"][0] == 1
+
+        async def fast_ok():
+            return _Resp()
+
+        # 快速 200 清零慢计数
+        await queue.upstream("err.test", fast_ok)
+        assert "err.test" not in queue.failures
+
+    asyncio.run(run())
+
+
+def test_poster_badge_and_crop_results_cached(monkeypatch):
+    """角标/裁切合成结果入缓存：第二次同参数不再合成、不再回源。"""
+    import posterbadge
+    badge_calls, crop_calls = [], []
+
+    def fake_badge(content, pan_label, health_grade):
+        badge_calls.append((pan_label, health_grade))
+        return JPEG + b"badged"
+
+    def fake_landscape(content):
+        crop_calls.append(1)
+        return JPEG + b"cropped"
+
+    monkeypatch.setattr(posterbadge, "available", lambda: True)
+    monkeypatch.setattr(posterbadge, "badge", fake_badge)
+    monkeypatch.setattr(posterbadge, "landscape", fake_landscape)
+
+    fake = _FakeExt([_Resp(), _Resp()])
+    tok = inject._poster_badged(IMG_URL, "夸克", 0).split("/online/", 1)[1]
+    r1 = asyncio.run(appmod._serve_online_poster(tok, _fake_request(fake)))
+    r2 = asyncio.run(appmod._serve_online_poster(tok, _fake_request(fake)))
+    assert r1.body == r2.body == JPEG + b"badged"
+    assert badge_calls == [("夸克", 0)]
+    assert len(fake.calls) == 1
+
+    req = _fake_request(fake)
+    req.query_params = {"crop": "16x9"}
+    plain = _tok("https://img.test/crop.jpg")
+    r3 = asyncio.run(appmod._serve_online_poster(plain, req))
+    r4 = asyncio.run(appmod._serve_online_poster(plain, req))
+    assert r3.body == r4.body == JPEG + b"cropped"
+    assert len(crop_calls) == 1
+    assert len(fake.calls) == 2

@@ -50,7 +50,7 @@ CATALOG_CAT_LABEL = {
     "adult": "扩展资源",
     "jp_adult": "日韩成人", "domestic": "国产系列", "europe_adult": "欧美专区",
     "ai_adult": "AI成人短剧",
-    "sports": "体育节目", "live": "直播", "kids": "少儿",
+    "sports": "体育节目", "live": "直播视频", "kids": "少儿",
 "music": "音乐MV",
 }
 

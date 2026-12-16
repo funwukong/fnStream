@@ -161,8 +161,9 @@ def test_fresh_config_generates_256bit_token_and_persists(monkeypatch, tmp_path)
     state = _patch_state(monkeypatch, tmp_path)
     c = configmod.Config()
     tok = c.get()["admin_token"]
-    assert len(tok) == 64
-    int(tok, 16)
+    assert tok == "fnstream"  # 首次/未设置默认令牌（owner 2026-12-16）
+    assert c.verify_admin_token("fnstream") == (True, "ok")
+    assert c.admin_token_info()["is_default"] is True
     assert c.get()["admin_token_created_at"] > 0
     # 落盘了：重启（重新加载）后令牌不变。
     c2 = configmod.Config()
@@ -273,8 +274,9 @@ def test_admin_token_status_never_returns_raw_token(tmp_path, monkeypatch):
     assert r.json()["code"] == 0
     body = json.dumps(r.json())
     assert raw not in body
-    assert r.json()["data"]["length"] == 64
-    assert r.json()["data"]["masked"].startswith(raw[:4])
+    assert r.json()["data"]["length"] == len(raw)
+    assert r.json()["data"]["is_default"] is True
+    assert r.json()["data"]["masked"].startswith(raw[:2])
 
 
 def test_admin_login_ok_wrong_and_lockout(tmp_path, monkeypatch):
@@ -388,3 +390,29 @@ def test_admin_session_expires_and_rejects_tampering():
     assert not admin_auth.valid_session(cfg, cookie + "x", now=1001)
     assert not admin_auth.valid_session(cfg, cookie, now=1000 + admin_auth.SESSION_SECONDS)
     assert not admin_auth.valid_session({"admin_token": "rotated"}, cookie, now=1001)
+
+
+def test_custom_token_old_invalid_immediately_and_persists(tmp_path, monkeypatch):
+    cfg = _fresh_env(tmp_path, monkeypatch)
+    assert cfg.read("admin_token") == "fnstream"
+    with TestClient(appmod.app, raise_server_exceptions=False) as cli:
+        # 未登录不能改
+        assert cli.post("/v/api/ext/admin/token/custom",
+                        json={"new_token": "my-secret-1"}).status_code == 401
+        cli.headers["x-fnmedia-admin-token"] = "fnstream"
+        # 太短拒绝
+        assert cli.post("/v/api/ext/admin/token/custom",
+                        json={"new_token": "ab"}).status_code == 400
+        r = cli.post("/v/api/ext/admin/token/custom",
+                     json={"new_token": "my-secret-1"})
+        assert r.status_code == 200 and r.json()["code"] == 0
+        assert r.json()["data"]["token"]["is_default"] is False
+        # 旧令牌（默认）立即失效，新令牌可登录
+        assert cli.post("/v/api/ext/admin/login",
+                        json={"token": "fnstream"}).status_code == 401
+        assert cli.post("/v/api/ext/admin/login",
+                        json={"token": "my-secret-1"}).status_code == 200
+    # 落盘持久：重新加载仍是自定义令牌
+    c2 = configmod.Config()
+    assert c2.get()["admin_token"] == "my-secret-1"
+    assert c2.verify_admin_token("fnstream") == (False, "invalid")

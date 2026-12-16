@@ -44,6 +44,31 @@ def _monotonic() -> float:
     return time.monotonic()
 
 
+async def _gather_partial(coros, timeout):
+    """有界等待一批协程：超时只取消未完成的，已完成结果保留。
+
+    旧实现 wait_for(gather(...)) 超时后整批结果被丢弃（first=[None]*n），
+    慢源拖满 150s 时连已探通的分类（如 ai_adult）也一起没了。
+    返回 (results, timed_out)：results 与 coros 等长，未完成/异常为 None。
+    """
+    tasks = [asyncio.ensure_future(c) for c in coros]
+    if not tasks:
+        return [], False
+    done, pending = await asyncio.wait(tasks, timeout=timeout)
+    timed_out = bool(pending)
+    for t in pending:
+        t.cancel()
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+    out = []
+    for t in tasks:
+        if t in done and not t.cancelled() and t.exception() is None:
+            out.append(t.result())
+        else:
+            out.append(None)
+    return out, timed_out
+
+
 PAGE_SIZE = 20
 # 每个大类最多可浏览的页数（页数×20=条数）。250 页 ≈ 5000 部。
 MAX_PAGES = 250
@@ -69,7 +94,7 @@ ROUTE_STATE_TTL = 6 * 3600
 # 密集缓冲快照：冷启动后首窗直接命中，不用等跨源翻页。
 # 测试用临时目录隔离（FNM_STATE_DIR），绝不读写真实 state/。
 DENSE_STATE = Path(__file__).resolve().parent.parent / "state" / "catalog_dense.json"
-CATALOG_SCHEMA_VERSION = 3
+CATALOG_SCHEMA_VERSION = 7  # v7: ai_adult 合成 idj/guoapp 路由，旧路由/dense 作废重建
 # 空页（多为慢源抖动超时）只短缓存，避免该页被长时间冻结
 EMPTY_TTL = 15
 HTTP_TIMEOUT = 12.0
@@ -81,6 +106,17 @@ _DENSE_TOTAL_MAX = 50000  # dense 去重列表全作用域总条数（10 作用�
 _DENSE_PER_SCOPE_MAX = 5000  # 单作用域上限（P1-C8）：仅聚合作用域活跃时
 # 单作用域可达约 10 万条，总量上限形同虚设；单作用域超限即按类淘汰。
 _PAGE_CACHE_MAX = 500      # 页缓存总页数（每页 ≤20 条 brief，500 页约万条量级）
+
+
+def _mem_cap(key: str, fallback: int) -> int:
+    """小内存档位收紧上限（memguard）；normal 档与历史值一致。"""
+    try:
+        import memguard
+        val = int(memguard.budget(key, fallback))
+        return min(fallback, val) if val > 0 else fallback
+    except (ImportError, TypeError, ValueError):
+        _log.debug("catalog mem cap failed", exc_info=True)
+        return fallback
 
 
 def _log_background_task(task: asyncio.Task) -> None:
@@ -129,7 +165,7 @@ CATALOG_DEFS = {
     "ai_comic": ("AI漫剧", "Mix"),
     "ted": ("教育", "Mix"),
     "sports": ("体育节目", "TV"),
-    "live": ("直播", "TV"),
+    "live": ("直播视频", "TV"),
     "kids": ("少儿", "Mix"),
     "music": ("音乐MV", "Mix"),
 }
@@ -243,10 +279,169 @@ _AI_COMIC_KW = ("AI漫剧", "AI动漫", "AI漫画", "动态漫画", "漫剧")
 # 判定必须在 _AI_COMIC_KW 之前（否则「AI成人漫剧」会被「漫剧」抢进 AI 漫剧库），
 # 也必须在 _EXCLUDE_KW 之前（排除表里有裸词「AI」）。
 # 全小写 + n.lower() 匹配：源站分类名 AI/ai/Ai 混写、带空格都能命中。
-_AI_ADULT_KW = ("ai成人", "ai 成人", "ai短剧", "ai 短剧", "ai伦理", "ai 伦理",
-                "ai情色", "ai色情", "ai福利", "ai擦边",
+# 宁缺毋滥（真机 2026-12-15：ai_adult 40 条全是普通短剧）：裸「ai短剧」
+# 是普通 AI 短剧分类、「ai伦理」多为伦理剧情，均已移除，只认显式成人词。
+# 真机 2026-12-16（114 CMS 源全启用）：显式叶子仍为 0，near-miss 里只有
+# 「成人黄剧」这类显式成人短剧名未被词表覆盖，其余是 AI短剧/AI漫剧/
+# 擦边短剧等候选叶子——前者补进词表整类收，后者只走派生路由逐条过滤
+# （见 _AI_ADULT_CANDIDATES），绝不整类放宽。
+_AI_ADULT_KW = ("ai成人", "ai 成人",
+                "ai情色", "ai色情", "ai福利", "ai擦边", "ai擦邊",
                 "ai成人短剧", "ai成人漫剧", "ai成人动漫", "ai成人动画",
-                "成人短剧", "成人漫剧", "成人微短剧")
+                "成人短剧", "成人漫剧", "成人微短剧",
+                "成人黄剧", "成人黃劇",
+                # 显式成人变体（繁体/倒序/18禁标记/英文）：仍只认成人词，
+                # 不含裸「ai短剧/ai伦理」，普通短剧不会因此误入。
+                "成人短劇", "成人漫劇", "成人微短劇", "成人ai", "ai成人向",
+                "ai18禁", "18禁ai", "air18", "r18ai", "ai黄漫",
+                "aiadult", "aiporn", "aihentai")
+# ai_adult 派生候选叶子（归一化名 → 探测优先级，越小越先探）：
+# 显式 ai_adult 路由不足时才探这些叶子的第一页，按标题/备注成人信号
+# 逐条过滤，命中足够才建派生路由（route["derived"]=True），浏览时
+# _briefs_from_vods 对派生路由再逐条过滤——候选整类永不进 ai_adult，
+# 叶子本身仍归原库（擦边短剧→adult、AI短剧→shortdrama、AI漫剧→ai_comic）。
+# 只认精确类名（真机 near-miss 实测名），不做子串放宽。
+_AI_ADULT_CANDIDATES = {"擦边短剧": 0, "擦邊短劇": 0,
+                        "ai短剧": 1, "ai短劇": 1,
+                        "ai漫剧": 2, "ai漫劇": 2}
+# 派生条目成人信号（只看标题/备注，不看 type_name——否则擦边叶子
+# 整类靠类名过关，等于整类放宽）。强信号单独过关；弱信号是普通短剧
+# 也常见的成人向题材词，须两个不同弱信号（或擦边叶子先验+一个弱信号）
+# 才过关。总裁/娇妻/美女/秘书/姐姐这类普通短剧高频词一律不入表。
+_AI_ADULT_STRONG_KW = ("成人", "情色", "色情", "擦边", "擦邊", "福利",
+                        "里番", "三级", "三級", "18禁", "r18", "无码", "無碼",
+                        "黄剧", "黃劇", "黄漫", "黄片", "女优", "女優",
+                        "情欲", "肉欲", "性欲", "性爱", "做爱", "床戏",
+                        "伦理", "淫", "porn", "hentai")
+_AI_ADULT_WEAK_KW = ("性感", "诱惑", "丝袜", "黑丝", "白丝", "人妻",
+                      "少妇", "熟女", "女仆", "制服", "内衣", "暧昧",
+                      "出轨", "偷情", "情人", "小三", "尤物", "禁忌",
+                      "禁欲", "欲望", "激情", "午夜", "包养", "泳装",
+                      "比基尼", "睡衣", "按摩", "肌肤", "身体")
+# 派生建路由门槛：第一页至少这么多条命中且命中率不低于下限，
+# 否则该叶子成人条目太稀疏，建了也翻不出内容，不建。
+_AI_ADULT_DERIVED_MIN_HITS = 3
+_AI_ADULT_DERIVED_MIN_RATIO = 0.15
+# 显式路由达到这个数就不再探候选（显式优先且足够，省请求保纯度）；
+# 不足时派生补充——真机只有一个「成人黄剧」显式叶子时，单源探测
+# 失败/内容太少仍会整库为空，不能因有一个显式叶子就关掉派生。
+_AI_ADULT_EXPLICIT_ENOUGH = 4
+# ai_adult 合成路由（成人 idj 插件 + 已装成人 guoapp 模块，2026-12-16
+# owner 要求重新喂入）：CMS 显式/派生路由只有百余条，插件才是成人
+# 短剧主力。深翻有界：home=第 1 页，category 至多翻到第 12 页；
+# 单插件失败跳过不拖垮整批；健康失败冷却 10 分钟后自动恢复入选
+# （此前健康失败永久剔除、游标中毒打开无数据，这次带齐修复）。
+AI_ADULT_IDJ_MAX_PAGES = 12
+AI_ADULT_IDJ_HEALTH_COOLDOWN = 600.0
+# 合成页取页预算：首屏有界等待（app 层 6s）内部分返回，攒够提前
+# 收手；预算外插件留到后续页轮转覆盖，不让 sidecar 串行队列堵死首屏。
+AI_ADULT_PAGE_BUDGET = 5.5
+AI_ADULT_IDJ_CALL_TIMEOUT = 4.0
+_AI_ADULT_IDJ_TYPE_ID = "__idj__"
+
+
+def _is_adult_shortdrama_source(source: dict) -> bool:
+    """成人短剧插件判定：kind=idj（含 engine=guoapp）+ adult 显式标记
+    + 短剧类型。普通短剧插件（adult=False）与成人非短剧（type 为
+    video/novel/music/live 等）都不进 ai_adult，误分类防线不放宽。"""
+    if not isinstance(source, dict):
+        return False
+    if str(source.get("kind") or "") != "idj":
+        return False
+    if not source.get("adult"):
+        return False
+    typ = _norm_cat(str(source.get("type") or ""))
+    if any(k in typ for k in ("shortdrama", "duanju", "短剧", "微短剧")):
+        return True
+    # 类型字段缺失时看名称里的短剧信号（老插件 manifest 可能不写 type）。
+    if not typ and "短剧" in str(source.get("name") or ""):
+        return True
+    return False
+
+
+def _ai_adult_health_snapshot() -> dict:
+    try:
+        import idj as _idjmod
+        return _idjmod.health_snapshot()
+    except (ImportError, OSError, RuntimeError):
+        _log.debug("ai_adult health snapshot failed", exc_info=True)
+        return {}
+
+
+def ai_adult_synthetic_routes(sources=None, health=None,
+                              now: float | None = None) -> list[dict]:
+    """启用的成人 idj/guoapp 短剧源 → ai_adult 合成路由（健康排序）。
+
+    - 福利开关关时不建（返回 []）；
+    - 停用/删除（不在启用列表或 enabled=False）自动剔除；
+    - 健康最近失败且在冷却期内剔除，冷却到期自动恢复入选；
+    - 健康且快的排前面，未探测居中，冷却后恢复的排后面。
+    sources=None 时读 config 全部源（enabled 位在此判定，停用即剔除，
+    不等路由重建）。
+    """
+    if not _welfare_on():
+        return []
+    if sources is None:
+        try:
+            from config import config as _cfg
+            sources = _cfg.all_sources()
+        except (ImportError, OSError, RuntimeError):
+            _log.debug("ai_adult synthetic sources failed", exc_info=True)
+            return []
+    if health is None:
+        health = _ai_adult_health_snapshot()
+    now = time.time() if now is None else float(now)
+    ranked: list[tuple[tuple, dict]] = []
+    for src in sources or []:
+        if not isinstance(src, dict) or not src.get("enabled", True):
+            continue
+        if not _is_adult_shortdrama_source(src):
+            continue
+        sid = str(src.get("id") or "")
+        if not sid:
+            continue
+        key = str(src.get("_script_key") or "")
+        row = health.get(key) or {} if isinstance(health, dict) else {}
+        if row.get("ok") is False:
+            at = float(row.get("at") or 0)
+            if at and now - at < AI_ADULT_IDJ_HEALTH_COOLDOWN:
+                continue  # 冷却期内剔除，到期自动恢复
+            rank = (2, int(row.get("ms") or 0))
+        elif row.get("ok"):
+            rank = (0, int(row.get("ms") or 99999))
+        else:
+            rank = (1, 0)
+        ranked.append((rank, {
+            "source_id": sid,
+            "type_id": _AI_ADULT_IDJ_TYPE_ID,
+            "type_name": str(src.get("name") or sid),
+            "pagecount": AI_ADULT_IDJ_MAX_PAGES,
+            "kind": "idj",
+            "engine": str(src.get("engine") or "idj"),
+            "synthetic": True,
+            "est_total": AI_ADULT_IDJ_MAX_PAGES * PAGE_SIZE,
+        }))
+    ranked.sort(key=lambda x: (x[0], x[1]["source_id"]))
+    return [r for _rank, r in ranked]
+
+
+def _merge_ai_adult_routes(cms_routes: list[dict],
+                           synthetic: list[dict]) -> list[dict]:
+    """显式 CMS → 合成 idj/guoapp → 派生 CMS，(源,叶子) 去重。"""
+    explicit = [r for r in cms_routes
+                if not r.get("derived") and r.get("kind") != "idj"]
+    derived = [r for r in cms_routes if r.get("derived")]
+    out: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for r in explicit + list(synthetic) + derived:
+        k = (str(r.get("source_id") or ""), str(r.get("type_id")))
+        if k in seen:
+            continue
+        seen.add(k)
+        out.append(r)
+    return out
+
+
 # P2 追加：TED（现显示为“教育”）（大小写不敏感，用小写匹配，见 classify）。
 _TED_KW = ("ted", "ted演讲", "tedx", "ted-ed", "ted演讲")
 # cat-core 新增：体育 / 直播 / 少儿 / 戏曲 / 音乐（判定顺序见 classify）。
@@ -348,7 +543,9 @@ def _norm_cat(name: str) -> str:
     import re as _re
     import unicodedata as _ud
     s = _ud.normalize("NFKC", name or "")
-    s = _re.sub(r"\s+", "", s)
+    # 去空白与标点/符号：「AI·成人」「AI-成人短剧」「AI/成人」与
+    # 「AI成人」同判；词表条目同样归一化，不改变既有子串语义。
+    s = _re.sub(r"[^0-9a-zA-Z\u4e00-\u9fff]+", "", s)
     return s.lower()
 
 
@@ -372,6 +569,62 @@ def _is_banned(name: str) -> bool:
     if nn in {_norm_cat(b) for b in _BAN_NOISE}:
         return True
     return any(_norm_cat(b) in nn for b in _BAN_ADULT if _norm_cat(b))
+
+
+def _banned_block(name: str) -> bool:
+    """黑名单拦截，但显式 AI 成人分类豁免。
+
+    _BAN_ADULT 含「成人动漫」，会把词表里明列的「AI成人动漫」在
+    welfare_cat_hit 之前就杀掉（死词条）；显式命中 _AI_ADULT_KW 的
+    分类名按 ai_adult 收录。红线 is_redline 不受豁免，仍最优先。
+    """
+    return _is_banned(name) and not _norm_in(name, _AI_ADULT_KW)
+
+
+def _ai_adult_candidate_priority(name: str) -> int | None:
+    """叶子名是否为 ai_adult 派生候选；是则返回探测优先级，否则 None。"""
+    return _AI_ADULT_CANDIDATES.get(_norm_cat(name))
+
+
+def _ai_adult_item_pass(title: str, remarks: str = "",
+                        candidate_name: str = "") -> bool:
+    """派生路由条目是否带足够成人信号（标题/备注逐条判定）。
+
+    强信号（成人/情色/擦边/18禁…）单独过关；弱信号（性感/人妻/出轨…
+    普通短剧也常见）须两个不同词。擦边短剧叶子本身是成人向类目，
+    给 1 分先验——其下条目一个弱信号即可过关，但无任何信号的普通
+    标题仍被挡；AI短剧/AI漫剧叶子无先验。红线条目永不过关。
+    """
+    if is_redline(title, remarks):
+        return False
+    text = _norm_cat(f"{title or ''} {remarks or ''}")
+    if not text:
+        return False
+    if any(_norm_cat(k) in text for k in _AI_ADULT_STRONG_KW):
+        return True
+    weak = sum(1 for k in _AI_ADULT_WEAK_KW if _norm_cat(k) in text)
+    prior = 1 if _ai_adult_candidate_priority(candidate_name) == 0 else 0
+    return weak + prior >= 2
+
+
+def _ai_adult_probe_hits(vods: list, candidate_name: str) -> tuple[int, int]:
+    """候选叶子第一页的 (成人信号命中数, 可播样本数)。
+
+    样本只算带标题且带播放地址的条目——与 _briefs_from_vods 的可播
+    门槛一致，探到的命中浏览时真能出片，不拿无播放地址的条目凑数。
+    """
+    hits = sample = 0
+    for v in vods or []:
+        if not isinstance(v, dict):
+            continue
+        title = str(v.get("vod_name") or "").strip()
+        if not title or not str(v.get("vod_play_url") or "").strip():
+            continue
+        sample += 1
+        if _ai_adult_item_pass(title, str(v.get("vod_remarks") or ""),
+                               candidate_name):
+            hits += 1
+    return hits, sample
 
 
 # 福利分类使用的内部 cat id（不进入 CATS，故永不进入跨源聚合的四个海量库）
@@ -407,7 +660,8 @@ def _welfare_on() -> bool:
         return False
     try:
         from config import config as _cfg
-        return bool(_cfg.get().get("welfare_library_enabled", False))
+        # 标量 read，避免逐叶子调用时整份配置 JSON 深拷贝堵事件循环。
+        return bool(_cfg.read("welfare_library_enabled", False))
     except Exception:
         _log.debug("_welfare_on failed", exc_info=True)
         return False
@@ -426,8 +680,9 @@ def catalog_title(cat: str) -> str:
     if cat == ADULT_CAT:
         return "🔞伦理片"
     if cat == AI_ADULT_CAT:
-        # 与官方 1.2.19+ 同名，避免同 guid 在客户端出现改名后的重复卡。
-        return "AI成人短剧"
+        # 与其他成人库卡一致带 🔞 前缀方便识别（owner 2026-12-15 要求）；
+        # guid 不变，客户端仍是同一张卡、只是改名。
+        return "🔞AI成人短剧"
     if cat == JP_ADULT_CAT:
         return "🔞日韩成人"
     if cat == DOMESTIC_CAT:
@@ -462,6 +717,8 @@ def classify(name: str) -> str | None:
     # 现在是正式分类，不再当噪音丢掉。
     if _norm_in(n, _AI_COMIC_KW):
         return "ai_comic"
+    if _norm_in(n, ("ai短剧",)):
+        return "shortdrama"
     # P2 追加：TED（现显示为“教育”）（小写匹配，TED / Ted / TEDx 都认）。
     if _norm_in(n, _TED_KW):
         return "ted"
@@ -515,7 +772,7 @@ def filter_category_list(categories: list[dict]) -> list[dict]:
     """统一过滤分类列表：命中黑名单（归一化匹配）的类目不进入任何后续抓取/缓存。"""
     return [c for c in (categories or [])
             if isinstance(c, dict)
-            and not _is_banned(str(c.get("type_name") or c.get("name") or "").strip())]
+            and not _banned_block(str(c.get("type_name") or c.get("name") or "").strip())]
 
 
 def classify_source_class(name: str, adult_allowed: bool) -> str | None:
@@ -530,7 +787,7 @@ def classify_source_class(name: str, adult_allowed: bool) -> str | None:
       分类、又不属于中性噪音/红线的分类，纳入内部福利分类（只进该源独立库）。
     """
     n = (name or "").strip()
-    if not n or is_redline(n) or _is_banned(n):
+    if not n or is_redline(n) or _banned_block(n):
         return None
     # 成人向优先（第 5 批）：classify() 的“以‘片’结尾 ≤4 字 → movie”规则会
     # 把“伦理片”判进电影库、“短剧”规则会把“擦边短剧”判进短剧库，导致
@@ -563,7 +820,7 @@ def welfare_cat_hit(name: str) -> str | None:
     n = (name or "").strip()
     # 黑名单/红线优先于一切福利关键词：父类继承会绕过
     # classify_source_class() 顶部的前置判定，这里必须重复拦截。
-    if not n or not _welfare_on() or is_redline(n) or _is_banned(n):
+    if not n or not _welfare_on() or is_redline(n) or _banned_block(n):
         return None
     if _norm_in(n, _AI_ADULT_KW):
         return AI_ADULT_CAT
@@ -594,12 +851,26 @@ def resolve_leaf_cat(name: str, pid: str, parent_cat: dict,
     """
     n = (name or "").strip()
     # 红线/黑名单类目不得因父类继承复活（乱伦/SM/男同等）。
-    if not n or is_redline(n) or _is_banned(n):
+    if not n or is_redline(n) or _banned_block(n):
         return None
     parent = parent_cat.get(pid)
     hit = welfare_cat_hit(name)
     if hit:
         return hit
+    # 显式 ai_adult 父类（父类名本身命中成人词，如「AI成人短剧」）是
+    # 权威结构：其下子类名常带「短剧/漫剧/都市剧」等常规词，若让
+    # classify 先判，整棵子树被抢进短剧/ai_comic 库，ai_adult 0 叶子
+    # 建不出库（真机 2026-12-15）。父类「AI短剧」不命中显式成人词、
+    # 不在 parent_explicit_welfare 里，其下普通叶子不会继承——误分类
+    # 防线靠显式父类门控，不靠子类常规判定抢先。
+    if (parent == AI_ADULT_CAT and _welfare_on()
+            and (parent_explicit_welfare is None
+                 or pid in parent_explicit_welfare)):
+        return AI_ADULT_CAT
+    # 其余福利父类：子类自身能判出常规分类时不被染指。
+    regular = classify(name)
+    if regular:
+        return regular
     if parent in WELFARE_CATS and _welfare_on():
         if parent_explicit_welfare is None or pid in parent_explicit_welfare:
             return parent
@@ -680,7 +951,7 @@ def revalidate_route_classes(classes: dict, source_by_id) -> tuple[int, int]:
             name = str(cl.get("type_name") or "")
             saved = cl.get("cat")
             # 黑名单/红线优先：父类继承落盘后，不能因“原判是福利库”就保留。
-            if not name or is_redline(name) or _is_banned(name):
+            if not name or is_redline(name) or _banned_block(name):
                 dropped += 1
                 continue
             if saved == "shortdrama":
@@ -758,6 +1029,9 @@ class Catalog:
         # (scope, cat, 子类归一化名) -> 该子类在源站的实际页数（首次翻页后回填，
         # 供 total() 给出可滚动的真实上界；未回填前按 MAX_PAGES 兜底）。
         self._subcat_pc: dict[tuple[str, str, str], int] = {}
+        # 合成路由插件分类表缓存：source_id -> (ts, [category_id...])，
+        # home 返回 categories 后供 category 深翻复用，不必每页先 home。
+        self._idj_categories: dict[str, tuple[float, list[str]]] = {}
         # 快照回填必须在 _dense/_dense_count/_seen_guids/_scanned_page 初始化之后。
         self._load_dense()
 
@@ -780,6 +1054,7 @@ class Catalog:
             self._window_locks.clear()
             self._fallbacks.clear()
             self._subcat_pc.clear()
+            self._idj_categories.clear()
             self._standalone_cache.clear()
             for task in self._standalone_warm_tasks.values():
                 task.cancel()
@@ -812,6 +1087,37 @@ class Catalog:
     def _scope_key(scope: str, cat: str) -> str:
         return f"{scope}:{cat}"
 
+    def _routes_for(self, scope: str, cat: str) -> list[dict]:
+        """某作用域某类当前路由。ai_adult 聚合额外动态合并合成路由：
+        启停/删除/健康冷却到期立即反映，不等下轮全量重建；落盘的
+        旧合成路由只作 probe partial 保留底稿，入选以动态判定为准。"""
+        with self._lock:
+            stored = list(self._routes.get(self._scope_key(scope, cat)) or [])
+        if scope != AGG_SCOPE or cat != AI_ADULT_CAT:
+            return stored
+        cms = [r for r in stored if r.get("kind") != "idj"]
+        return _merge_ai_adult_routes(cms, ai_adult_synthetic_routes())
+
+    @staticmethod
+    def _ai_adult_est_total(routes: list[dict]) -> int:
+        """ai_adult 聚合估算总数：CMS（显式页数或派生折算）+ 合成 est。
+
+        合成每插件按深翻上限 12 页 × 20 估算，是上界估计而非实测
+        条数；已物化 dense 更大时 total() 以物化量为准。"""
+        explicit = [r for r in routes
+                    if not r.get("derived") and r.get("kind") != "idj"]
+        derived = [r for r in routes if r.get("derived")]
+        synthetic = [r for r in routes if r.get("kind") == "idj"]
+        if explicit:
+            pc = int(explicit[0].get("pagecount") or 0)
+            cms_est = (min(pc, MAX_PAGES) if pc > 0 else MAX_PAGES) * PAGE_SIZE
+        elif derived:
+            cms_est = int(derived[0].get("est_total") or 0)
+        else:
+            cms_est = 0
+        return cms_est + sum(int(r.get("est_total") or 0)
+                             for r in synthetic)
+
     def _enforce_dense_limits_locked(self, keep_sk: str | None = None) -> None:
         """dense 总量超限时整作用域淘汰最旧分类（keep_sk 除外：正在浏览的
         作用域不动）。按作用域整删，不动作用域内条目——dense 按全局偏移
@@ -826,8 +1132,18 @@ class Catalog:
             # 但保留当前窗口之后的条目不被删——窗口外的旧条目才可删）。
             for sk in list(self._dense.keys()):
                 dense = self._dense[sk]
-                if len(dense) > _DENSE_PER_SCOPE_MAX:
-                    excess = len(dense) - _DENSE_PER_SCOPE_MAX
+                # 单作用域上限随档位缩放（normal 与历史 5000 一致）；
+                # 不取 _DENSE_TOTAL_MAX 作 fallback，避免与总量淘汰语义耦合。
+                try:
+                    import memguard as _mg
+                    _per = min(_DENSE_PER_SCOPE_MAX,
+                               max(500, int(_mg.budget(
+                                   "dense_items", _DENSE_TOTAL_MAX)) // 10))
+                except (ImportError, TypeError, ValueError):
+                    _log.debug("dense per-scope cap failed", exc_info=True)
+                    _per = _DENSE_PER_SCOPE_MAX
+                if len(dense) > _per:
+                    excess = len(dense) - _per
                     dropped = dense[:excess]
                     del dense[:excess]
                     _seen = self._seen_guids.get(sk)
@@ -844,7 +1160,7 @@ class Catalog:
                                     _content.discard(_k)
                     self._dense_count[sk] = len(dense)
             total = sum(len(v) for v in self._dense.values())
-            while total > _DENSE_TOTAL_MAX:
+            while total > _mem_cap("dense_items", _DENSE_TOTAL_MAX):
                 victim = next((sk for sk in self._dense if sk != keep_sk),
                               None)
                 if victim is None:
@@ -854,6 +1170,34 @@ class Catalog:
                 self._scanned_page.pop(victim, None)
                 self._dense_count.pop(victim, None)
                 self._dense_content.pop(victim, None)
+
+    def trim_memory(self, level: int = 1) -> dict:
+        """memguard 回调：只裁可重建的页缓存/dense 作用域，不动路由。"""
+        dropped_pages = 0
+        with self._lock:
+            cap = _mem_cap("page_items", _PAGE_CACHE_MAX)
+            if level >= 2:
+                cap = max(20, cap // 2)
+            while len(self._page_cache) > cap:
+                self._page_cache.pop(next(iter(self._page_cache)), None)
+                dropped_pages += 1
+        before = sum(len(v) for v in self._dense.values())
+        self._enforce_dense_limits_locked()
+        if level >= 2:
+            # 激进档：dense 总量压到档位上限一半（整作用域淘汰最旧）。
+            with self._lock:
+                cap_total = _mem_cap("dense_items", _DENSE_TOTAL_MAX) // 2
+                total = sum(len(v) for v in self._dense.values())
+                while total > cap_total and len(self._dense) > 1:
+                    victim = next(iter(self._dense))
+                    total -= len(self._dense.pop(victim, []))
+                    self._seen_guids.pop(victim, None)
+                    self._scanned_page.pop(victim, None)
+                    self._dense_count.pop(victim, None)
+                    self._dense_content.pop(victim, None)
+        after = sum(len(v) for v in self._dense.values())
+        return {"pages": dropped_pages, "dense_dropped": before - after,
+                "dense": after}
 
     def set_task_registrar(self, registrar) -> None:
         """Set optional application task registrar: registrar(coro, *, name)."""
@@ -880,10 +1224,18 @@ class Catalog:
     def _route_signature(sources: list[dict]) -> str:
         rows = []
         for src in sources:
+            if _is_adult_shortdrama_source(src):
+                # 合成路由源进签名：启停/安装/删除成人插件后旧路由
+                # 快照失效重建，不等 6 小时（健康状态不进签名，
+                # 冷却恢复走动态入选，不触发全量重探）。
+                rows.append(("idj", str(src.get("id") or ""),
+                             str(src.get("engine") or "idj"),
+                             bool(src.get("enabled", True))))
+                continue
             if _is_non_cms_source(src):
                 continue
-            rows.append((str(src.get("id") or ""), str(src.get("api") or ""),
-                         bool(src.get("adult"))))
+            rows.append(("cms", str(src.get("id") or ""),
+                         str(src.get("api") or ""), bool(src.get("adult"))))
         # Include category/routing policy so a classification update cannot reuse
         # a snapshot created by an older taxonomy.
         policy = {
@@ -1010,7 +1362,11 @@ class Catalog:
         # 均非 CMS 协议（spider:// 等），当成 CMS 请求只会报 UnsupportedProtocol
         # 且独立库恒为空，故在入口一并排除。
         # Snapshot source fields once: callers may reload config while probing runs.
-        sources = [dict(s) for s in sources if not _is_non_cms_source(s)]
+        # sources 保留全量（含 idj 合成路由源，供签名/合成判定）；
+        # CMS 分类探测只走 cms_sources。
+        sources = [dict(s) for s in sources]
+        cms_sources = [s for s in sources if not _is_non_cms_source(s)]
+        synthetic_routes = ai_adult_synthetic_routes(sources)
         # Join active work before any asynchronous disk lookup; otherwise a
         # follower can race ahead and launch another route refresh.
         if self._refreshing and self._refresh_future is not None:
@@ -1030,8 +1386,14 @@ class Catalog:
             # 与本文件 _load_page 的两处用法一致。
             async with netutil.async_client(
                     timeout=HTTP_TIMEOUT) as client:
+                _cls_sem = asyncio.Semaphore(4)
+
+                async def _load_cls(s):
+                    async with _cls_sem:
+                        await self._load_source_classes(client, s)
+
                 await asyncio.gather(
-                    *[self._load_source_classes(client, s) for s in sources],
+                    *[_load_cls(s) for s in cms_sources],
                     return_exceptions=True)
 
             # 每个源每类先探测一个代表性叶子；首选超时/空时，回退探测该类下
@@ -1040,7 +1402,7 @@ class Catalog:
             all_by_cat: dict[tuple[str, str], list[dict]] = {}
             order: list[tuple[str, str]] = []
             # 只探当前启用源：已停用源的旧分类表不得复活其路由。
-            _cur_ids = {str(s.get("id") or "") for s in sources}
+            _cur_ids = {str(s.get("id") or "") for s in cms_sources}
             with self._lock:
                 for _sid in [k for k in self._classes if k not in _cur_ids]:
                     self._classes.pop(_sid, None)
@@ -1055,7 +1417,13 @@ class Catalog:
                     key = (sid, cat)
                     all_by_cat[key] = cls
                     order.append(key)
+            # 福利类优先探测：慢源排队时 ai_adult 等先探，避免总时限
+            # 到点时福利类还没轮到、整类无路由。
+            _welfare_set = set(WELFARE_CATS)
+            order.sort(key=lambda k: 0 if k[1] in _welfare_set else 1)
             probed: dict[tuple[str, str], dict] = {}
+            # ai_adult 派生路由（候选叶子逐条过滤后建，见下方探测段）
+            derived_routes: list[dict] = []
 
             probe_sem = asyncio.Semaphore(PROBE_CONCURRENCY)
 
@@ -1082,14 +1450,12 @@ class Catalog:
 
                 # 第一轮：每个 (源,类) 只探首选（总时限 150s，超时用已探结果建库，
                 # 不让管理页长期停在“建库中”）
-                try:
-                    first = await asyncio.wait_for(asyncio.gather(
-                        *[probe_one(sid, cat, all_by_cat[(sid, cat)][0])
-                          for sid, cat in order],
-                        return_exceptions=True), timeout=150)
-                except asyncio.TimeoutError:
+                first, _timed_out = await _gather_partial(
+                    [probe_one(sid, cat, all_by_cat[(sid, cat)][0])
+                     for sid, cat in order], timeout=150)
+                _probe_partial = bool(_timed_out)
+                if _timed_out:
                     _log.warning("catalog probe round1 timeout, partial routes")
-                    first = [None] * len(order)
                 missing: list[tuple[str, str]] = []
                 for (sid, cat), res in zip(order, first):
                     if isinstance(res, dict):
@@ -1099,24 +1465,123 @@ class Catalog:
 
                 # 第二轮：对首轮失败/空的(源,类)，并发尝试其余叶子，取页数最多者
                 async def rescue(sid, cat):
-                    cls = all_by_cat[(sid, cat)][1:9]  # 最多再试 8 个叶子
+                    cls = all_by_cat[(sid, cat)][:4]  # 含首叶：round1 超时时首叶可能根本没探过
                     if not cls:
                         return
-                    res = await asyncio.gather(
-                        *[probe_one(sid, cat, cl) for cl in cls],
-                        return_exceptions=True)
+                    res, _to = await _gather_partial(
+                        [probe_one(sid, cat, cl) for cl in cls], timeout=60)
                     ok = [r for r in res if isinstance(r, dict)]
                     if ok:
                         ok.sort(key=lambda r: -(r.get("pagecount") or 0))
                         probed[(cat, sid)] = ok[0]
                         # 记录备用叶子，供翻页超时/空页时同类并发竞速回退
                         self._fallbacks[(sid, cat)] = ok[1:7]
-                try:
-                    await asyncio.wait_for(asyncio.gather(
-                        *[rescue(s, c) for s, c in missing],
-                        return_exceptions=True), timeout=90)
-                except asyncio.TimeoutError:
+                _res, _timed_out = await _gather_partial(
+                    [rescue(s, c) for s, c in missing], timeout=90)
+                _probe_partial = _probe_partial or bool(_timed_out)
+                if _timed_out:
                     _log.warning("catalog probe rescue timeout, partial routes")
+
+                # ai_adult 派生路由：显式路由不足时，探候选叶子
+                # （擦边短剧/AI短剧/AI漫剧）第一页，按标题/备注成人
+                # 信号逐条过滤，命中足够才建派生路由。显式路由排在
+                # 派生前面（见 routes_for_scope），派生只作补充/兜底；
+                # 候选整类不进 ai_adult，叶子原归属不变。
+                _explicit_ai = [r for (c2, _s), r in probed.items()
+                                if c2 == AI_ADULT_CAT]
+                if _welfare_on() and len(_explicit_ai) < _AI_ADULT_EXPLICIT_ENOUGH:
+                    # 每优先级配额，避免擦边叶子占满名额、AI短剧/漫剧
+                    # 根本探不到；同优先级内成人叶子多的源优先。
+                    _quota = {0: 12, 1: 8, 2: 8}
+                    _cand: list[tuple[int, str, dict]] = []
+                    for _sid, _cls in _classes_items:
+                        if _sid not in _cur_ids:
+                            continue
+                        _adult_n = sum(1 for cl in _cls
+                                       if cl.get("cat") in WELFARE_CATS)
+                        for cl in _cls:
+                            _prio = _ai_adult_candidate_priority(
+                                str(cl.get("type_name") or ""))
+                            if _prio is None:
+                                continue
+                            _cand.append((_prio, _sid, cl, _adult_n))
+                    _cand.sort(key=lambda x: (x[0], -x[3], x[1]))
+                    _picked: list[tuple[int, str, dict]] = []
+                    _used: dict[int, int] = {}
+                    for _prio, _sid, _cl, _n in _cand:
+                        if _used.get(_prio, 0) >= _quota.get(_prio, 0):
+                            continue
+                        _used[_prio] = _used.get(_prio, 0) + 1
+                        _picked.append((_prio, _sid, _cl))
+
+                    async def probe_candidate(prio, sid, cl):
+                        async with probe_sem:
+                            source = self._source_by_id(sid)
+                            if not source:
+                                return None
+                            try:
+                                _lst, pc = await _fetch_category_page(
+                                    client, source, cl["type_id"], 1)
+                            except Exception:
+                                _log.debug("ai_adult candidate probe failed: "
+                                           "sid=%s", sid, exc_info=True)
+                                return None
+                            hits, sample = _ai_adult_probe_hits(
+                                _lst, str(cl.get("type_name") or ""))
+                            if (hits < _AI_ADULT_DERIVED_MIN_HITS
+                                    or not sample
+                                    or hits / sample < _AI_ADULT_DERIVED_MIN_RATIO):
+                                return None
+                            pc = int(pc or 0)
+                            # est_total 按第一页命中率折算，不拿候选类
+                            # 整类页数×20 报虚数；页数未知时只报已
+                            # 探到的命中数（保守，不虚报）。
+                            est = (int(round(min(pc, MAX_PAGES) * PAGE_SIZE
+                                             * hits / sample))
+                                   if pc > 0 else hits)
+                            return {"source_id": sid,
+                                    "type_id": cl["type_id"],
+                                    "type_name": cl["type_name"],
+                                    "pagecount": pc,
+                                    "derived": True,
+                                    "derived_from": cl["type_name"],
+                                    "derived_hits": hits,
+                                    "derived_sample": sample,
+                                    "est_total": max(est, hits),
+                                    "_prio": prio}
+
+                    _dres, _dto = await _gather_partial(
+                        [probe_candidate(p, s, cl) for p, s, cl in _picked],
+                        timeout=60)
+                    if _dto:
+                        _probe_partial = True
+                        _log.warning("ai_adult candidate probe timeout, "
+                                     "partial derived routes")
+                    _ok = [r for r in _dres if isinstance(r, dict)]
+                    # 命中多、命中率高、优先级高的排前面；每源最多
+                    # 两条派生路由，聚合回退不被单源占满。
+                    _ok.sort(key=lambda r: (-r["derived_hits"],
+                                            -(r["derived_hits"]
+                                              / max(1, r["derived_sample"])),
+                                            r["_prio"]))
+                    _per_src: dict[str, int] = {}
+                    for r in _ok:
+                        if _per_src.get(r["source_id"], 0) >= 2:
+                            continue
+                        _per_src[r["source_id"]] = \
+                            _per_src.get(r["source_id"], 0) + 1
+                        r.pop("_prio", None)
+                        derived_routes.append(r)
+                        if len(derived_routes) >= 10:
+                            break
+                    _log.info(
+                        "ai_adult derived routes: explicit=%d probed=%d "
+                        "derived=%d %s",
+                        len(_explicit_ai), len(_picked),
+                        len(derived_routes),
+                        [(r["source_id"], r["type_name"],
+                          r["derived_hits"], r["derived_sample"])
+                         for r in derived_routes])
 
             def routes_for_scope(scope: str) -> dict[str, list[dict]]:
                 out: dict[str, list[dict]] = {}
@@ -1127,6 +1592,12 @@ class Catalog:
                     if scope == AGG_SCOPE:
                         rs = [probed[(cat, sid)] for (c2, sid) in probed if c2 == cat]
                         rs.sort(key=lambda r: -(r.get("pagecount") or 0))
+                        if cat == AI_ADULT_CAT:
+                            # 显式 CMS → 合成 idj/guoapp → 派生 CMS，
+                            # 同 (源,叶子) 去重；福利关时 synthetic 为空、
+                            # 且 ai_adult 不在 cats 里，整库不建。
+                            rs = _merge_ai_adult_routes(
+                                rs + derived_routes, synthetic_routes)
                         # 聚合：首选最深的源，并附带其余可深翻源做回退
                         out[cat] = rs
                     else:
@@ -1150,6 +1621,12 @@ class Catalog:
                                     "pagecount": MAX_PAGES}
                         rs = list(by_id.values())
                         rs.sort(key=lambda r: -(r.get("pagecount") or 0))
+                        if cat == AI_ADULT_CAT and derived_routes:
+                            # 单源独立库同样带该源的派生路由（排在显式
+                            # 叶子之后），否则聚合库有内容、独立库为空。
+                            rs = rs + [r for r in derived_routes
+                                       if r.get("source_id") == scope
+                                       and r["type_id"] not in by_id]
                         out[cat] = rs
                 return out
 
@@ -1164,21 +1641,88 @@ class Catalog:
             with self._lock:
                 _old_routes = {k: list(v) for k, v in self._routes.items()}
                 _classes_snap = {k: list(v) for k, v in self._classes.items()}
+
+            def _route_alive(route: dict, cat: str) -> bool:
+                """旧路由的叶子是否还在分类表里（保留判定）。
+
+                派生路由的叶子归原库（adult/shortdrama/ai_comic），
+                分类表里没有 ai_adult 叶子——按候选叶子 type_id 还在
+                判定，否则派生路由一遇探测失败就被丢弃且无法自愈。
+                """
+                if cat == AI_ADULT_CAT and route.get("kind") == "idj":
+                    # 合成路由无 CMS 分类表：源仍启用且仍是成人短剧
+                    # 插件即保留（probe partial 不丢批）；停用/删除/
+                    # 改成非成人则不保留，正常下架。健康冷却由动态
+                    # 入选判定，落盘底稿保留不等于当前入选。
+                    src = next((s for s in sources
+                                if str(s.get("id") or "")
+                                == str(route.get("source_id") or "")), None)
+                    return bool(src and src.get("enabled", True)
+                                and _is_adult_shortdrama_source(src))
+                leaves = _classes_snap.get(
+                    str(route.get("source_id") or ""), [])
+                if any(cl.get("cat") == cat for cl in leaves):
+                    return True
+                if cat == AI_ADULT_CAT and route.get("derived"):
+                    return any(
+                        str(cl.get("type_id")) == str(route.get("type_id"))
+                        and _ai_adult_candidate_priority(
+                            str(cl.get("type_name") or "")) is not None
+                        for cl in leaves)
+                return False
+
             for cat, rs in agg.items():
+                if rs and _probe_partial:
+                    # probe 超时 partial：已探到的不丢，未探到的旧路由
+                    # （源仍启用且分类叶子仍在）合并保留，不让一次超时
+                    # 把 ai_adult 等库的路由整批缩水；下轮探通自然换新。
+                    _have_rs = {(str(r.get("source_id") or ""),
+                                 str(r.get("type_id"))) for r in rs}
+                    _kept = [r for r in _old_routes.get(
+                        self._scope_key(AGG_SCOPE, cat), [])
+                        if str(r.get("source_id") or "") in _src_ids
+                        and (str(r.get("source_id") or ""),
+                             str(r.get("type_id"))) not in _have_rs
+                        and _route_alive(r, cat)]
+                    if _kept:
+                        _log.info("catalog routes retained on probe "
+                                  "partial: cat=%s kept=%d", cat, len(_kept))
+                        rs = (_merge_ai_adult_routes(
+                            rs + _kept, synthetic_routes)
+                            if cat == AI_ADULT_CAT else rs + _kept)
                 if not rs:
                     old = [r for r in _old_routes.get(
                         self._scope_key(AGG_SCOPE, cat), [])
                         if str(r.get("source_id") or "") in _src_ids
-                        and any(cl.get("cat") == cat for cl in
-                                _classes_snap.get(
-                                    str(r.get("source_id") or ""), []))]
+                        and _route_alive(r, cat)]
                     if old:
                         _log.info("catalog route retained on probe failure: "
                                   "cat=%s routes=%d", cat, len(old))
                         rs = old
+                    else:
+                        # 自愈：旧路由此前已被清空落盘时 retained 无从保留；
+                        # 分类表里仍有该类叶子就用叶子种子路由（同单源独立
+                        # 库策略），取页时容错慢叶子，库先恢复可用，
+                        # 下轮探测成功后换真实页数路由。
+                        seed = [{"source_id": sid, "type_id": cl["type_id"],
+                                 "type_name": cl["type_name"],
+                                 "pagecount": MAX_PAGES}
+                                for sid in _src_ids
+                                for cl in _classes_snap.get(sid, [])
+                                if cl.get("cat") == cat]
+                        if seed:
+                            _log.info("catalog route seeded from classes: "
+                                      "cat=%s routes=%d", cat, len(seed))
+                            rs = seed[:20]
                 new_routes[self._scope_key(AGG_SCOPE, cat)] = rs
             for sid in self.standalone_scopes():
                 for cat, rs in routes_for_scope(sid).items():
+                    if not rs and cat == AI_ADULT_CAT:
+                        # 派生探测本轮失败时保留旧派生路由（候选叶子
+                        # 还在），与聚合保留同口径，不整库闪空。
+                        rs = [r for r in _old_routes.get(
+                            self._scope_key(sid, cat), [])
+                            if r.get("derived") and _route_alive(r, cat)]
                     if rs:
                         new_routes[self._scope_key(sid, cat)] = rs
             with self._lock:
@@ -1196,6 +1740,41 @@ class Catalog:
                             d.pop(k, None)
                 self._updated = time.time()
             await self._persist_route_state(sources, generation)
+            # 重建完成日志：每类叶子/路由数一眼定位空库（此前成功路径
+            # 无日志，刷新后无法确认重建结果）。
+            _leaf_counts: dict[str, int] = {}
+            for _cls in _classes_snap.values():
+                for _cl in _cls:
+                    _c = str(_cl.get("cat") or "")
+                    if _c:
+                        _leaf_counts[_c] = _leaf_counts.get(_c, 0) + 1
+            _log.info(
+                "catalog routes refreshed: %s",
+                {c: {"leaves": _leaf_counts.get(c, 0),
+                     "routes": len(new_routes.get(
+                         self._scope_key(AGG_SCOPE, c), []))}
+                 for c in agg})
+            if _welfare_on():
+                _log.info("ai_adult synthetic routes: %d %s",
+                          len(synthetic_routes),
+                          [(r["source_id"], r.get("engine"))
+                           for r in synthetic_routes])
+            if (_welfare_on() and not _leaf_counts.get(AI_ADULT_CAT)
+                    and not new_routes.get(
+                        self._scope_key(AGG_SCOPE, AI_ADULT_CAT))):
+                # ai_adult 0 叶子且派生也没建出路由的诊断：列出各源
+                # 分类表里带 ai/成人/擦边/伦理/情色 的近似类目名，
+                # 一眼看出是词表没覆盖、候选命中不足还是源根本没有
+                # 相关分类（不猜、不放宽判定）。派生已建库时不报警。
+                _near = sorted({
+                    str(_cl.get("type_name") or "")
+                    for _cls in _classes_snap.values() for _cl in _cls
+                    if any(k in str(_cl.get("type_name") or "").lower()
+                           for k in ("ai", "成人", "擦边", "擦邊",
+                                     "伦理", "情色"))})
+                _log.warning(
+                    "ai_adult leaves=0; near-miss category names: %s",
+                    _near[:30])
             warm_scopes = [sid for sid in self.standalone_scopes()
                            if any(self.available(c, sid) for c in
                                   (list(dict.fromkeys(CATS + (list(WELFARE_CATS) if _welfare_on() else [])))))]
@@ -1291,6 +1870,18 @@ class Catalog:
             except Exception:
                 _log.debug("_load_source_classes failed: source=%s", source, exc_info=True)
                 continue
+        _near_miss = sorted({
+            str(x.get("type_name") or "") for x in cls
+            if any(k in str(x.get("type_name") or "").lower()
+                   for k in ("ai", "成人", "擦边", "擦邊", "伦理", "情色"))
+            and resolve_leaf_cat(
+                str(x.get("type_name") or ""),
+                str(x.get("type_pid") or "0"),
+                parent_cat, adult_allowed,
+                parent_explicit_welfare) != AI_ADULT_CAT})
+        if _near_miss and _welfare_on():
+            _log.info("ai_adult near-miss categories: source=%s names=%s",
+                      source.get("id"), _near_miss[:20])
         with self._lock:
             self._classes[source["id"]] = norm
 
@@ -1324,20 +1915,26 @@ class Catalog:
             if _welfare_on():
                 cats.extend((cat, catalog_title(cat), catalog_mdb(cat))
                             for cat in WELFARE_CATS)
+
+            def _cat_status(cat: str) -> dict[str, Any]:
+                routes = self._routes_for(AGG_SCOPE, cat)
+                first = routes[0] if routes else {}
+                if cat == AI_ADULT_CAT:
+                    # 状态页数按 total 同口径折算（显式/派生/合成
+                    # est 求和），不拿派生候选整类页数充数。
+                    est = self._ai_adult_est_total(routes)
+                    pc = -(-est // PAGE_SIZE) if est > 0 else 0
+                else:
+                    pc = min(int(first.get("pagecount") or 0), MAX_PAGES)
+                return {"routes": len(routes),
+                        "source": first.get("source_id", ""),
+                        "type_name": first.get("type_name", ""),
+                        "pagecount": pc}
+
             return {
                 "updated_at": int(self._updated),
-                "categories": {
-                    cat: {
-                        "routes": len(self._routes.get(
-                            self._scope_key(AGG_SCOPE, cat), [])),
-                        "source": (self._routes.get(
-                            self._scope_key(AGG_SCOPE, cat)) or [{}])[0].get("source_id", ""),
-                        "type_name": (self._routes.get(
-                            self._scope_key(AGG_SCOPE, cat)) or [{}])[0].get("type_name", ""),
-                        "pagecount": min(int((self._routes.get(
-                            self._scope_key(AGG_SCOPE, cat)) or [{}])[0]
-                            .get("pagecount") or 0), MAX_PAGES),
-                    } for cat, _, _ in dict.fromkeys(cats)},
+                "categories": {cat: _cat_status(cat)
+                               for cat, _, _ in dict.fromkeys(cats)},
             }
 
     def state_matches(self, sources: list[dict]) -> bool:
@@ -1440,14 +2037,19 @@ class Catalog:
         base, genre = _split_subcat(cat)
         if genre:
             return bool(self._subcat_routes(scope, base, genre))
+        if self._routes_for(scope, cat):
+            return True
         with self._lock:
-            if self._routes.get(self._scope_key(scope, cat)):
-                return True
             # 4K：没有 4K 分类名、但有电影路由时也可派生；或已从浏览中抄到 4K 片。
             if cat == "uhd":
                 if self._routes.get(self._scope_key(scope, "movie")):
                     return True
                 return bool(self._dense.get(self._scope_key(scope, "uhd")))
+            # ai_adult 降级：probe 超时把路由暂时清空时，
+            # 已物化 dense 仍可打开出缓存首屏（福利开关仍由 app 层门控）。
+            if cat == AI_ADULT_CAT:
+                return bool(self._dense.get(
+                    self._scope_key(scope, AI_ADULT_CAT)))
             return False
 
     def find_brief_by_guid(self, guid: str) -> dict | None:
@@ -1482,12 +2084,23 @@ class Catalog:
             # 还没翻过该子类：先按 MAX_PAGES 让 _extend_dense 有上界可翻，
             # 首次抓取成功后 _load_page 回填真实页数，total() 随之收紧。
             return MAX_PAGES
+        routes = self._routes_for(scope, cat)
+        if not routes and cat == "uhd":
+            routes = self._routes_for(scope, "movie")
+        if not routes:
+            return 0
+        if cat == AI_ADULT_CAT and scope == AGG_SCOPE:
+            # 合并翻页上界取各路最大页数：合成至多 12 页，CMS
+            # 显式/派生更深时继续翻 CMS；显式页数未知按 MAX 兜底。
+            pcs = []
+            for r in routes:
+                pc_r = int(r.get("pagecount") or 0)
+                if pc_r <= 0 and not r.get("derived") \
+                        and r.get("kind") != "idj":
+                    return MAX_PAGES
+                pcs.append(pc_r)
+            return min(max(pcs), MAX_PAGES) if pcs else 0
         with self._lock:
-            routes = self._routes.get(self._scope_key(scope, cat)) or []
-            if not routes and cat == "uhd":
-                routes = self._routes.get(self._scope_key(scope, "movie")) or []
-            if not routes:
-                return 0
             pc = int(routes[0].get("pagecount") or 0)
             # 部分源 ac=detail 返回了 list 但缺 pagecount（0）：探测已证明
             # 该分类有内容，按未知页数给 MAX_PAGES 上界（与子类/单源未探测
@@ -1534,6 +2147,21 @@ class Catalog:
             return self.pagecount(cat, scope) * PAGE_SIZE
         if cat == "uhd" and not self._routes.get(self._scope_key(scope, cat)):
             return self.dense_count(cat, scope)
+        if cat == AI_ADULT_CAT:
+            routes = self._routes_for(scope, cat)
+            if scope == AGG_SCOPE:
+                # CMS 显式/派生 + 合成 idj/guoapp est 求和（见
+                # _ai_adult_est_total）；已物化量更大时以物化量为准，
+                # 路由被暂时清空时只报已物化数、不报虚数。
+                return max(self._ai_adult_est_total(routes),
+                           self.dense_count(cat, scope))
+            if routes and routes[0].get("derived"):
+                # 单源独立库合并翻全部派生路由，est 求和。
+                est = sum(int(r.get("est_total") or 0) for r in routes
+                          if r.get("derived"))
+                return max(est, self.dense_count(cat, scope))
+            return max(self.pagecount(cat, scope) * PAGE_SIZE,
+                       self.dense_count(cat, scope))
         return self.pagecount(cat, scope) * PAGE_SIZE
 
     def routes_stale(self, sources=None) -> bool:
@@ -1546,10 +2174,48 @@ class Catalog:
                 sid = str(src.get("id") or "")
                 if sid and sid not in known and not _is_non_cms_source(src):
                     return True
+        # 自愈：分类表有叶子但无路由（如 ai_adult 被清空落盘）且距
+        # 上次刷新 >10 分钟，判 stale 触发重建，不等 6 小时。
+        if self._updated and (time.time() - self._updated) > 600:
+            cats = list(CATS) + (list(WELFARE_CATS) if _welfare_on() else [])
+            with self._lock:
+                have = {cl.get("cat") for cls in self._classes.values()
+                        for cl in cls}
+                routed = {c for c in cats
+                          if self._routes.get(self._scope_key(AGG_SCOPE, c))}
+                # ai_adult 派生自愈：无显式叶子时 have 里没有
+                # ai_adult，上面的判定看不见它；有候选叶子却无路由
+                # （派生探测超时/失败）同样判 stale，10 分钟后重探，
+                # 不等 6 小时。候选命中真不足时也会周期重探，属
+                # 已知代价（每轮至多 28 个第一页请求）。
+                ai_candidate = _welfare_on() and any(
+                    _ai_adult_candidate_priority(
+                        str(cl.get("type_name") or "")) is not None
+                    for cls in self._classes.values() for cl in cls)
+            if (have & set(cats)) - routed:
+                return True
+            if ai_candidate and AI_ADULT_CAT not in routed:
+                return True
+            # 合成入选变化（新装/启停/健康冷却到期恢复）与落盘路由
+            # 不一致时判 stale 重建落盘；动态入选已先行生效，这里
+            # 只负责把底稿追平，不让健康抖动触发高频全量重探
+            # （已由 >600s 门控）。
+            if _welfare_on():
+                want = {r["source_id"]
+                        for r in ai_adult_synthetic_routes(sources)}
+                with self._lock:
+                    have_syn = {str(r.get("source_id") or "")
+                                for r in self._routes.get(
+                                    self._scope_key(AGG_SCOPE,
+                                                    AI_ADULT_CAT)) or []
+                                if r.get("kind") == "idj"}
+                if want != have_syn:
+                    return True
         return False
 
     async def _fetch_pages(self, scope: str, cat: str,
-                         pages: list[int]) -> list[tuple[int, list[dict]]]:
+                         pages: list[int],
+                         need: int = 0) -> list[tuple[int, list[dict]]]:
         """P1-17：有界并发取一批 CMS 页，返回 [(页号, rows)]，按页号升序。
 
         并发只发生在取页层：信号量把同时在途的 get_page 控制在
@@ -1564,7 +2230,12 @@ class Catalog:
         async def bound(pg: int) -> tuple[int, list[dict]]:
             async with sem:
                 try:
-                    rows = await self.get_page(cat, pg, scope)
+                    # need 只对 ai_adult 合并页有意义，其余分类保持
+                    # 原调用形状（测试桩/旧调用方签名不变）。
+                    if cat == AI_ADULT_CAT:
+                        rows = await self.get_page(cat, pg, scope, need=need)
+                    else:
+                        rows = await self.get_page(cat, pg, scope)
                 except (httpx.HTTPError, TimeoutError, OSError, ValueError, TypeError):
                     _log.debug("bound failed: scope=%s cat=%s page=%s",
                                scope, cat, pg, exc_info=True)
@@ -1647,7 +2318,7 @@ class Catalog:
             path.parent.mkdir(parents=True, exist_ok=True)
             fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
             with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump({"dense": snap, "scanned": cur}, f, ensure_ascii=False)
+                json.dump({"schema": CATALOG_SCHEMA_VERSION, "dense": snap, "scanned": cur}, f, ensure_ascii=False)
             os.replace(tmp, path)
         except Exception:
             _log.debug("catalog dense save failed", exc_info=True)
@@ -1656,6 +2327,8 @@ class Catalog:
         try:
             with open(self._dense_path(), encoding="utf-8") as f:
                 data = json.load(f)
+            if data.get("schema") != CATALOG_SCHEMA_VERSION:
+                return
             dense = data.get("dense") or {}
             scanned = data.get("scanned") or {}
             for k, v in dense.items():
@@ -1691,13 +2364,38 @@ class Catalog:
         seen = self._seen_guids.setdefault(sk, set())
         dense = self._dense.setdefault(sk, [])
         pg = self._scanned_page.get(sk, 0) + 1
+        if not dense and pg > 1:
+            # 游标中毒自愈：dense 仍空却已翻过第 1 页（首翻全超时/
+            # 路由换代保留旧游标），从第 1 页重翻，否则永远翻空页、
+            # 打开无数据。页缓存空结果只有 EMPTY_TTL，不会 hammer。
+            pg = 1
+            self._scanned_page[sk] = 0
         empty_streak = 0
         # 4K 回退是借电影页过滤，4K 片稀疏时连续多页都可能 0 新增，
-        # 空页容忍放宽到 10 页，别翻两页就断。
-        streak_limit = 10 if cat == "uhd" else 3
+        # 空页容忍放宽到 10 页，别翻两页就断。ai_adult 派生路由同理
+        # 是借候选页逐条过滤，命中稀疏时放宽到 6 页；显式路由不变。
+        ai_routes = self._routes_for(scope, cat) \
+            if cat == AI_ADULT_CAT else []
+        has_synthetic = any(r.get("kind") == "idj" for r in ai_routes)
+        if cat == "uhd":
+            streak_limit = 10
+        elif cat == AI_ADULT_CAT and any(
+                r.get("derived") for r in ai_routes):
+            streak_limit = 6
+        else:
+            streak_limit = 3
         while len(dense) < need_count and pg <= pc:
-            batch = list(range(pg, min(pg + DEEP_FETCH_CONCURRENCY, pc + 1)))
-            pages = await self._fetch_pages(scope, cat, batch)
+            # ai_adult 合成页逐页串行：sidecar 本就串行，并发 4 页
+            # 只会排队堵锁、首屏等满 4 页才返回；逐页取、攒够即停，
+            # 首屏有界等待内部分返回。
+            batch_n = 1 if has_synthetic else DEEP_FETCH_CONCURRENCY
+            batch = list(range(pg, min(pg + batch_n, pc + 1)))
+            if cat == AI_ADULT_CAT:
+                pages = await self._fetch_pages(
+                    scope, cat, batch,
+                    need=max(0, need_count - len(dense)))
+            else:
+                pages = await self._fetch_pages(scope, cat, batch)
             if generation != self._cache_generation:
                 return 0
             stopped = False
@@ -1713,7 +2411,13 @@ class Catalog:
                     # 连续多页空（超时/末页）才停止，容忍慢源的偶发抖动
                     empty_streak += 1
                     if empty_streak >= streak_limit:
-                        self._scanned_page[sk] = pg_i
+                        # 空页不越界前移游标：dense 仍空时首翻全超时
+                        # 后下次打开必须能重翻第 1 页（真机打开无数据
+                        # 根因）；ai_adult 合成/派生页空多为插件/源
+                        # 抖动，同样不越过空页，冷却/恢复后重翻该页。
+                        # 其余分类已有物化时保持旧语义防末页反复翻。
+                        if dense and cat != AI_ADULT_CAT:
+                            self._scanned_page[sk] = pg_i
                         stopped = True
                         break
                 pg = pg_i + 1
@@ -1776,7 +2480,8 @@ class Catalog:
             lock = self._window_locks[sk] = asyncio.Lock()
         return lock
 
-    async def get_page(self, cat: str, page: int, scope: str = AGG_SCOPE) -> list[dict]:
+    async def get_page(self, cat: str, page: int, scope: str = AGG_SCOPE,
+                       need: int = 0) -> list[dict]:
         """取某作用域某大类第 page 页（1 起）的可播放 brief 列表（已入库）。"""
         # P2-17：同 get_window，二级键入口直接拒绝。
         if isinstance(cat, str) and SUBCAT_SEP in cat:
@@ -1806,7 +2511,12 @@ class Catalog:
 
             async def work():
                 try:
-                    briefs = await self._load_page(scope, cat, page)
+                    # need 只对 ai_adult 合并页有意义，其余保持原形状。
+                    if cat == AI_ADULT_CAT:
+                        briefs = await self._load_page(scope, cat, page,
+                                                       need=need)
+                    else:
+                        briefs = await self._load_page(scope, cat, page)
                     with self._lock:
                         if generation != self._cache_generation:
                             if not fut.done():
@@ -1816,7 +2526,8 @@ class Catalog:
                         ttl = EMPTY_TTL if not briefs else PAGE_TTL
                         self._page_cache[key] = (_monotonic(), briefs, ttl)
                         # 页缓存总页数上限：按插入序删最旧页（可重新拉取）
-                        while len(self._page_cache) > _PAGE_CACHE_MAX:
+                        while len(self._page_cache) > _mem_cap(
+                                "page_items", _PAGE_CACHE_MAX):
                             self._page_cache.pop(
                                 next(iter(self._page_cache)), None)
                     if not fut.done():
@@ -1889,6 +2600,16 @@ class Catalog:
             # 4K 库只收带画质信号的片（见 _load_page 的 uhd 回退路由）。
             if cat == "uhd" and not is_uhd_title(t.title, t.remarks):
                 continue
+            # ai_adult 派生路由逐条过滤：候选叶子（擦边短剧/AI短剧/
+            # AI漫剧）整类不进库，只有标题/备注带足够成人信号的
+            # 条目进；显式 ai_adult 路由整类可信，不做此过滤。
+            # loose_filter 只免噪音过滤，不免派生信号门槛。
+            if (cat == AI_ADULT_CAT and route.get("derived")
+                    and not _ai_adult_item_pass(
+                        t.title, t.remarks,
+                        str(route.get("derived_from")
+                            or route.get("type_name") or ""))):
+                continue
             briefs.append({
                 "guid": make_guid(t),
                 "online_id": t.online_id, "title": t.title,
@@ -1923,7 +2644,196 @@ class Catalog:
             self._dense_count[uhd_sk] = len(uhd_dense)
         return briefs
 
-    async def _load_page(self, scope: str, cat: str, page: int) -> list[dict]:
+    def _briefs_from_idj_rows(self, rows: list, source: dict,
+                              route: dict, scope: str) -> list[dict]:
+        """插件 items → ai_adult brief（locator 保留，详情/播放走 idj 链）。
+
+        type_name 统一「成人短剧」：libfilter 靠显式福利类型守住
+        ai_adult 归属门，不让插件条目串进普通短剧库。红线/噪音
+        过滤与 CMS 同口径。"""
+        from config import config as _cfg
+        briefs = []
+        for row in rows or []:
+            try:
+                t = providers._idj_map_item(source, row)
+            except (ValueError, TypeError, KeyError, AttributeError):
+                _log.debug("_briefs_from_idj_rows failed: source=%s",
+                           source.get("id"), exc_info=True)
+                continue
+            if not t or not t.title:
+                continue
+            if is_redline(t.title, t.remarks):
+                continue
+            if _cfg.is_junk(t.title, t.remarks):
+                continue
+            briefs.append({
+                "guid": make_guid(t),
+                "online_id": t.online_id, "title": t.title,
+                "type_name": "成人短剧", "year": t.year,
+                "poster": t.poster, "overview": t.overview,
+                "remarks": t.remarks, "score": t.score,
+                "actor": t.actor, "director": t.director, "area": t.area,
+                "duration": int(t.duration or 0),
+                "lines": {name: [e.__dict__ for e in eps]
+                          for name, eps in t.sources.items()},
+                "locator": dict(t.locator or {}),
+                "catalog_cat": AI_ADULT_CAT, "catalog_scope": scope,
+                "catalog_source": route["source_id"],
+                "catalog_route": {"source": source["id"],
+                                  "type_id": _AI_ADULT_IDJ_TYPE_ID,
+                                  "cat": AI_ADULT_CAT},
+            })
+        return briefs
+
+    async def _fetch_idj_route_page(self, route: dict, page: int,
+                                    timeout: float,
+                                    scope: str = AGG_SCOPE) -> list[dict]:
+        """单个合成路由一页：home=第 1 页，category 深翻至多 12 页。
+
+        guoapp 模块同走 kind=idj 运行时桥（engine=guoapp，sidecar
+        分流 guoapp_host，信封已在 idj._call 解包）。单插件失败抛
+        给调用方跳过，不拖垮整批。"""
+        if page > AI_ADULT_IDJ_MAX_PAGES:
+            return []
+        source = self._source_by_id(route["source_id"])
+        if not source or not source.get("enabled", True) \
+                or not _is_adult_shortdrama_source(source):
+            return []
+        import idj as _idjmod
+        timeout = max(0.4, float(timeout))
+
+        async def _call(fn, *args):
+            fut = netutil.spawn_blocking_source(fn, *args, name="idj-catalog")
+            return await asyncio.wait_for(asyncio.shield(fut),
+                                          timeout=timeout + 2.0)
+
+        if page <= 1:
+            res = await _call(_idjmod.home, source, timeout)
+            cats = []
+            if isinstance(res, dict):
+                for c in res.get("categories") or []:
+                    if isinstance(c, dict) and str(c.get("id") or ""):
+                        cats.append(str(c["id"]))
+            if cats:
+                self._idj_categories[source["id"]] = (_monotonic(), cats)
+        else:
+            cached = self._idj_categories.get(source["id"])
+            cat_id = cached[1][0] if cached and cached[1] else ""
+            if not cat_id and str(source.get("engine") or "idj") != "guoapp":
+                # 没翻过第 1 页就深翻：先 home 拿分类表（失败则用
+                # 空分类试 category，不因拿不到分类表整插件放弃）。
+                try:
+                    home_res = await _call(_idjmod.home, source,
+                                           max(0.4, timeout / 2))
+                    if isinstance(home_res, dict):
+                        cats = [str(c["id"]) for c in
+                                home_res.get("categories") or []
+                                if isinstance(c, dict)
+                                and str(c.get("id") or "")]
+                        if cats:
+                            self._idj_categories[source["id"]] = (
+                                _monotonic(), cats)
+                            cat_id = cats[0]
+                except (RuntimeError, ValueError, OSError, TimeoutError):
+                    _log.debug("idj catalog home for categories failed: %s",
+                               source.get("id"), exc_info=True)
+            res = await _call(_idjmod.category, source, cat_id, page,
+                              None, timeout)
+        rows = (res.get("items") or []) if isinstance(res, dict) \
+            else (res or [])
+        return self._briefs_from_idj_rows(
+            rows if isinstance(rows, list) else [], source, route, scope)
+
+    async def _load_ai_adult_page(self, scope: str, page: int, need: int,
+                                  routes: list[dict],
+                                  generation: int) -> list[dict]:
+        """ai_adult 合并页：CMS 显式/派生 + 合成插件同页合并去重。
+
+        取页预算内部分返回：CMS 先行（快），插件按健康序轮转逐个
+        取（sidecar 串行不并发竞速），攒够 need 提前收手，单插件
+        失败/超时跳过。预算外插件由后续页轮转覆盖。"""
+        from store import store
+        deadline = _monotonic() + AI_ADULT_PAGE_BUDGET
+        briefs: list[dict] = []
+        seen: set[str] = set()
+
+        def _extend(rows: list[dict]) -> int:
+            added = 0
+            for b in rows:
+                g = b.get("guid")
+                if g and g in seen:
+                    continue
+                if g:
+                    seen.add(g)
+                briefs.append(b)
+                added += 1
+            return added
+
+        cms_routes = [r for r in routes if r.get("kind") != "idj"][:4]
+        if cms_routes:
+            async with netutil.async_client(
+                    timeout=HTTP_TIMEOUT) as client:
+                for route in cms_routes:
+                    remaining = deadline - _monotonic()
+                    if remaining < 0.4:
+                        break
+                    source = self._source_by_id(route["source_id"])
+                    if not source:
+                        continue
+                    try:
+                        vods, _pc = await _fetch_category_page(
+                            client, source, route["type_id"], page,
+                            timeout=min(HTTP_TIMEOUT, remaining))
+                    except (httpx.HTTPError, TimeoutError, OSError,
+                            ValueError, TypeError):
+                        _log.debug("ai_adult cms page failed: %s",
+                                   route.get("source_id"), exc_info=True)
+                        continue
+                    if generation != self._cache_generation:
+                        return []
+                    if _extend(self._briefs_from_vods(
+                            vods, source, route, scope, AI_ADULT_CAT)):
+                        break
+        synthetic = [r for r in routes if r.get("kind") == "idj"]
+        if synthetic and page <= AI_ADULT_IDJ_MAX_PAGES:
+            # 轮转起点随页推进：预算内只取前几个插件时，后续页
+            # 覆盖其余插件，聚合量靠多页累积而非首屏全等。
+            start = ((page - 1) * 2) % len(synthetic)
+            ordered = synthetic[start:] + synthetic[:start]
+            target = max(int(need or 0), PAGE_SIZE)
+            syn_added = 0
+            for route in ordered:
+                if syn_added and len(briefs) >= target:
+                    break
+                remaining = deadline - _monotonic()
+                if remaining < 0.4:
+                    _log.info("ai_adult page budget exhausted: page=%d "
+                              "briefs=%d", page, len(briefs))
+                    break
+                try:
+                    rows = await self._fetch_idj_route_page(
+                        route, page,
+                        timeout=min(AI_ADULT_IDJ_CALL_TIMEOUT, remaining),
+                        scope=scope)
+                except (RuntimeError, ValueError, OSError, TimeoutError,
+                        TypeError, KeyError):
+                    # 单插件失败跳过（健康已由 idj._call 记录，冷却
+                    # 期内动态剔除、到期恢复），不拖垮整批。
+                    _log.debug("ai_adult idj page failed: %s page=%d",
+                               route.get("source_id"), page, exc_info=True)
+                    continue
+                if generation != self._cache_generation:
+                    return []
+                syn_added += _extend(rows)
+        if briefs:
+            _log.info("ai_adult page merged: page=%d briefs=%d "
+                      "cms_routes=%d synthetic=%d",
+                      page, len(briefs), len(cms_routes), len(synthetic))
+            return store.remember_merged(briefs)
+        return []
+
+    async def _load_page(self, scope: str, cat: str, page: int,
+                         need: int = 0) -> list[dict]:
         from store import store
         generation = self._cache_generation
         # 虚拟分类键（大类 + 子类）只影响路由选择与缓存键；下面的分类语义
@@ -1931,9 +2841,15 @@ class Catalog:
         base_cat, genre = _split_subcat(cat)
         if genre:
             routes = self._subcat_routes(scope, base_cat, genre)
+        elif scope == AGG_SCOPE and base_cat == AI_ADULT_CAT:
+            # 聚合 ai_adult 合并页（CMS+合成插件），不走首选回退。
+            routes = self._routes_for(scope, cat)
+            if not routes:
+                return []
+            return await self._load_ai_adult_page(
+                scope, page, need, routes, generation)
         else:
-            with self._lock:
-                routes = list(self._routes.get(self._scope_key(scope, cat)) or [])
+            routes = self._routes_for(scope, cat)
             if not routes and base_cat == "uhd":
                 # 源没有“4K”分类名：借电影分类翻页，片名画质信号过滤在
                 # _briefs_from_vods 里做（cat 仍是 uhd，只留真 4K）。

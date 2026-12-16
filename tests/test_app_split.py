@@ -74,6 +74,7 @@ BASELINE_ROUTES = [
     (('GET',), '/v/api/ext/admin/token'),
     (('POST',), '/v/api/ext/admin/login'),
     (('POST',), '/v/api/ext/admin/token/rotate'),
+    (('POST',), '/v/api/ext/admin/token/custom'),
     (('POST',), '/v/api/ext/admin/token/reveal'),
     (('POST',), '/v/api/ext/admin/token/setup'),
     (('GET',), '/v/api/ext/config/export'),
@@ -154,6 +155,13 @@ BASELINE_ROUTES = [
     (('POST',), '/v/api/ext/idj/standalone-clear'),
     (('POST',), '/v/api/ext/idj/remote-toggle'),
     (('POST',), '/v/api/ext/idj/remote-remove'),
+    (('GET',), '/v/api/ext/guoapp/status'),
+    (('POST',), '/v/api/ext/guoapp/subscription'),
+    (('POST',), '/v/api/ext/guoapp/install'),
+    (('POST',), '/v/api/ext/guoapp/toggle'),
+    (('POST',), '/v/api/ext/guoapp/remove'),
+    (('POST',), '/v/api/ext/guoapp/check-updates'),
+    (('POST',), '/v/api/ext/guoapp/health-probe'),
     (('POST',), '/v/api/ext/source/import-file'),
     (('POST',), '/v/api/ext/source/update'),
     (('POST',), '/v/api/ext/source/import-tvbox'),
@@ -242,7 +250,7 @@ def test_split_modules_import_standalone():
     import lib_inject
     assert admin_api.admin_router is not None
     assert len(hls_race.hls_router.routes) == 6
-    assert len(admin_api.admin_router.routes) == 146  # 上游139 +7 zhibo 直播
+    assert len(admin_api.admin_router.routes) == 154  # 上游139 +7 zhibo 直播 +1 自定义令牌 +7 guoapp
     assert panmatch._pan_match is appmod._pan_match
     assert lib_inject._all_virtual_lib_guids is appmod._all_virtual_lib_guids
     assert hls_race._ensure_playable is appmod._ensure_playable

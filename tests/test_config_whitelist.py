@@ -70,7 +70,8 @@ DEDICATED = {
     # + /v/api/ext/zhibo/subscription/*（自定义订阅增删启停）
     "zhibo_enabled", "zhibo_sections", "zhibo_refresh_hours",
     "zhibo_hide_dead", "zhibo_subscriptions", "zhibo_direct",
-    "zhibo_categories",
+    "zhibo_categories", "zhibo_ua", "zhibo_ua_auto_proxy",
+    "zhibo_auto_refresh",
     # POST /v/api/ext/linepredict/config
     "linepredict_enabled", "linepredict_max_lines", "linepredict_ttl_min",
     # POST /v/api/ext/source/priority
@@ -118,6 +119,8 @@ NOT_WRITABLE = {
     # 标题缓存性能调参：无管理端写入口，改动需改代码/默认值
     "titles_cache_max_entries", "titles_cache_max_mb",
     "titles_flush_debounce",
+    # 直播类别老配置迁移标记：enabled_categories/管理端保存内部维护
+    "zhibo_categories_v2",
 }
 
 
@@ -187,7 +190,8 @@ def test_defaults_fully_classified():
     # 106 → 107：P1-B2 新增 acl_v2_auto（v1→v2 自动翻转标记）。
     # 107 → 108：P1-A10 新增 updater_include_prerelease（自更新是否提示预发布版）。
     # 108 → 109：红果剧场内嵌引擎新增 hgdj_cache_max_mb（解密缓存上限）。
-    assert len(keys) == 117  # 116 → 117：zhibo 频道类别勾选 1 键
+    # 117 → 121：直播全局 UA/自动代理/自动刷新/类别迁移标记 4 键
+    assert len(keys) == 121
     assert WHITELIST & DEDICATED == set()
     assert WHITELIST & NOT_WRITABLE == set()
     assert DEDICATED & NOT_WRITABLE == set()

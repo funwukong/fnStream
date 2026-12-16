@@ -508,6 +508,33 @@ async def ext_admin_token_rotate(request: Request, response: Response):
             "data": {"new_token": new_token, "token": info}}
 
 
+@admin_router.post("/v/api/ext/admin/token/custom")
+async def ext_admin_token_custom(request: Request, response: Response):
+    """自定义管理令牌（owner 2026-12-16）：须已登录（路由级写门校验
+    令牌或会话）；新令牌落盘持久、旧令牌立即失效（无宽限期），
+    本设备会话随即按新令牌重签，其余设备须用新令牌重新登录。
+    改回 "fnstream" 即恢复默认令牌。"""
+    from app import config  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
+    try:
+        body = await request.json()
+    except Exception:
+        _log.debug("ext_admin_token_custom failed", exc_info=True)
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    new_token = str(body.get("new_token") or "").strip()
+    if not 4 <= len(new_token) <= 128 or any(c.isspace() for c in new_token):
+        return JSONResponse(
+            {"code": 400, "msg": "新令牌须为 4–128 个非空白字符"},
+            status_code=400)
+    info = config.set_admin_token(new_token)
+    if request.headers.get('x-fnmedia-ui') == '1':
+        _set_session(request, response, new_token,
+                     body.get('remember') is True)
+    return {"code": 0, "msg": "已修改管理令牌，旧令牌立即失效",
+            "data": {"token": info}}
+
+
 @admin_router.post("/v/api/ext/admin/token/reveal")
 async def ext_admin_token_reveal(request: Request):
     """显示当前令牌原文（仅已登录者可用）：调用方须已带有效令牌
@@ -664,8 +691,8 @@ def _features_snapshot() -> dict:
         },
         "poster_mirror": {"pairs": mirror_pairs, "hits": mirror_hits},
         "poster_disk": {
-            "enabled": bool(config.read("poster_disk_cache_mb", 256)),
-            "max_mb": int(config.read("poster_disk_cache_mb", 256) or 0),
+            "enabled": bool(config.read("poster_disk_cache_mb", 512)),
+            "max_mb": int(config.read("poster_disk_cache_mb", 512) or 0),
         },
     }
 
@@ -832,6 +859,8 @@ async def ext_status(request: Request, catalog_only: bool = False):
                      "language": config.read("tmdb_language", "zh-CN"),
                      "timeout": config.read("tmdb_timeout", 5)},
             "sidecar": __import__("drpy").sidecar_stats(),
+            "memguard": __import__("memguard").describe(),
+            "seg_prefetch": __import__("segprefetch").info(),
             "hgdj": {"enabled": hgdjmod.enabled(),
                      "embedded": hgdjmod.embedded_mode(),
                      "library_total": hgdjmod.total(),
@@ -1284,10 +1313,21 @@ async def ext_hgdj_refresh(request: Request):
     return {"code": 0, "msg": "", "data": hgdjmod.refresh_status()}
 
 
+def _sync_guoapp_live_source() -> None:
+    """存量已装 guoapp zhibo 补登记直播托管订阅；公开构建无此模块时跳过。"""
+    try:
+        import guoapp as _guo
+        _guo.sync_live_source()
+    except (ImportError, AttributeError, TypeError, ValueError,
+            OSError, RuntimeError):
+        _log.debug("guoapp zhibo live sync failed", exc_info=True)
+
+
 @admin_router.get("/v/api/ext/zhibo/status")
 async def ext_zhibo_status():
     """直播频道状态：开关/频道数/订阅状态（只读）。"""
     import zhibo as _zb
+    _sync_guoapp_live_source()
     return {"code": 0, "msg": "", "data": _zb.status()}
 
 
@@ -1307,10 +1347,20 @@ async def ext_zhibo_config(request: Request):
         patch["zhibo_hide_dead"] = bool(body["hide_dead"])
     if isinstance(body, dict) and "direct" in body:
         patch["zhibo_direct"] = bool(body["direct"])
+    if isinstance(body, dict) and "ua" in body:
+        # 全局 UA：去首尾空白与换行（防 header 注入），清空=不用。
+        patch["zhibo_ua"] = str(body["ua"] or "").strip() \
+            .replace("\r", "").replace("\n", "")[:512]
+    if isinstance(body, dict) and "ua_auto_proxy" in body:
+        patch["zhibo_ua_auto_proxy"] = bool(body["ua_auto_proxy"])
+    if isinstance(body, dict) and "auto_refresh" in body:
+        patch["zhibo_auto_refresh"] = bool(body["auto_refresh"])
     if isinstance(body, dict) and isinstance(body.get("categories"), list):
         picked = {str(x) for x in body["categories"]}
         patch["zhibo_categories"] = [c for c in _zb.CATEGORIES
                                      if c in picked]
+        # 用户显式保存类别即完成迁移，取消勾选 4K/国外不再补回。
+        patch["zhibo_categories_v2"] = True
     if patch:
         cfgmod.config.save(patch)
     return {"code": 0, "msg": "", "data": _zb.status()}
@@ -1943,6 +1993,23 @@ async def ext_source_standalone(request: Request):
     ok, info = config.set_standalone(sid, on)
     if not ok:
         return JSONResponse({"code": 404, "msg": info}, status_code=404)
+    if on:
+        # 管理台设独立库即启用：独立库卡只认 enabled 源，idj 新导入
+        # 默认不启用时只勾独立库会出现「设了却没库/打开无数据」。
+        # 只在用户勾选动作联动，不改 config.set_standalone 本身
+        # （升版/去重等内部标志转移不能被自动启用污染）。取消独立
+        # 库不联动停用。
+        config.set_source_enabled(sid, True)
+    if on and target and str(target.get("kind") or "") == "idj":
+        # registry 启用位同步，避免统一列表与独立库状态分叉
+        # （guoapp zhibo 直播源同理）。
+        try:
+            import idj as _idjmod
+            _idjmod.set_remote_enabled(str(sid)[4:], True)
+            _sync_guoapp_live_source()
+        except (ImportError, OSError, RuntimeError):
+            _log.debug("standalone enable sync failed: %s", sid,
+                       exc_info=True)
     _schedule_routes_refresh()
     return {"code": 0, "msg": "ok"}
 
@@ -1999,6 +2066,7 @@ async def ext_source_delete(request: Request):
     ok, info = config.remove_source(body.get("id", ""))
     if not ok:
         return JSONResponse({"code": 404, "msg": info}, status_code=404)
+    _sync_guoapp_live_source()
     _agg_cache_clear()
     _schedule_routes_refresh()
     return {"code": 0, "msg": "deleted"}
@@ -2526,7 +2594,7 @@ async def ext_idj_bulk_toggle(request: Request):
     return {"code": 0, "msg": "", "data": data}
 
 
-async def _run_idj_probe(keys, status):
+async def _run_idj_probe(keys, status, delete_failed: bool = False):
     import idj as idjmod
     loop = asyncio.get_running_loop()
     stop = threading.Event()
@@ -2540,13 +2608,41 @@ async def _run_idj_probe(keys, status):
             loop.call_soon_threadsafe(update, done, total)
 
     try:
-        result = await asyncio.to_thread(idjmod.health_probe, keys,
-                                         progress=progress, stop=stop)
+        # 一键测试（delete_failed）给足预算探完全部已装源；普通
+        # 探测保持 90s。跳过（预算/取消）的源不删除。
+        result = await asyncio.to_thread(
+            idjmod.health_probe, keys, progress=progress, stop=stop,
+            budget=600.0 if delete_failed else 90.0)
         done = result["ok_count"] + result["fail_count"]
         skipped = len(result["skipped"])
         status.update(state="completed", done=done, total=done + skipped,
                       ok_count=result["ok_count"], fail_count=result["fail_count"],
                       skipped_count=skipped)
+        if delete_failed:
+            # 一键测试后失败源自动删除：只删本次实测失败的已装源；
+            # sidecar 拥堵/超时（transient）是调度问题不删、跳过
+            # 的不删、未装的 guoapp 目录项不在 registry 不受影响。
+            # remove_remote 同步清 registry/脚本/config 源行，
+            # zhibo 托管直播源随后同步移除。
+            deleted = []
+            for r in result.get("results") or []:
+                if r.get("ok") or r.get("transient"):
+                    continue
+                if await asyncio.to_thread(idjmod.remove_remote,
+                                           str(r.get("key") or "")):
+                    deleted.append(str(r.get("name") or r.get("key") or ""))
+            if deleted:
+                _sync_guoapp_live_source()
+                try:
+                    from app import _agg_cache_clear, _schedule_routes_refresh
+                    _agg_cache_clear(); _schedule_routes_refresh()
+                except (ImportError, RuntimeError):
+                    _log.debug("probe delete refresh failed", exc_info=True)
+            _log.info("一键健康测试自动删除失败源 %d 个: %s",
+                      len(deleted), "、".join(deleted))
+            result = dict(result, deleted=deleted,
+                          deleted_count=len(deleted))
+            status.update(deleted_count=len(deleted), deleted=deleted)
         return result
     except asyncio.CancelledError:
         status["state"] = "cancelled"
@@ -2563,14 +2659,18 @@ async def ext_idj_health_probe(request: Request):
     from app import app, _managed_task
     body = await request.json() or {}
     keys = [str(k) for k in (body.get("keys") or []) if str(k or "")] or None
+    delete_failed = bool(body.get("delete_failed"))
     task = getattr(app.state, "idj_probe_task", None)
     if task is None or task.done():
         status = {"state": "running", "done": 0, "total": 0}
         app.state.idj_probe_status = status
         app.state.idj_probe_keys = keys
-        task = _managed_task(_run_idj_probe(keys, status), name="idj-health-probe")
+        app.state.idj_probe_delete = delete_failed
+        task = _managed_task(_run_idj_probe(keys, status, delete_failed),
+                             name="idj-health-probe")
         app.state.idj_probe_task = task
-    elif app.state.idj_probe_keys != keys:
+    elif app.state.idj_probe_keys != keys or \
+            bool(getattr(app.state, "idj_probe_delete", False)) != delete_failed:
         return JSONResponse({"code": 409, "msg": "另一批插件正在探测"}, status_code=409)
     data = _probe_snapshot() if body.get("background") is True else await asyncio.shield(task)
     return {"code": 0, "msg": "", "data": data}
@@ -2602,6 +2702,7 @@ async def ext_idj_remote_toggle(request: Request):
     import idj as _idjmod
     if not _idjmod.set_remote_enabled(str(body.get("key") or ""), bool(body.get("enabled"))):
         return JSONResponse({"code": 400, "msg": "未知插件或脚本未就绪"}, status_code=400)
+    _sync_guoapp_live_source()
     from app import _schedule_routes_refresh  # noqa: E402
     _schedule_routes_refresh()
     return {"code": 0, "msg": "", "data": {"ok": True}}
@@ -2613,9 +2714,115 @@ async def ext_idj_remote_remove(request: Request):
     import idj as _idjmod
     if not _idjmod.remove_remote(str(body.get("key") or "")):
         return JSONResponse({"code": 400, "msg": "未知插件"}, status_code=400)
+    _sync_guoapp_live_source()
     from app import _schedule_routes_refresh  # noqa: E402
     _schedule_routes_refresh()
     return {"code": 0, "msg": "", "data": {"ok": True}}
+
+
+@admin_router.get("/v/api/ext/guoapp/status")
+async def ext_guoapp_status():
+    """guoapp 模块目录 + 已装状态（订阅只拉目录，不自动全装）。"""
+    import guoapp as _guo
+    return {"code": 0, "msg": "", "data": _guo.status()}
+
+
+@admin_router.post("/v/api/ext/guoapp/subscription")
+async def ext_guoapp_subscription(request: Request):
+    """添加/刷新 guoapp 订阅目录（body.url 空则用默认索引）。"""
+    body = await request.json() or {}
+    import guoapp as _guo
+    try:
+        data = await asyncio.to_thread(
+            _guo.fetch_subscription, str(body.get("url") or ""))
+    except (ValueError, OSError, RuntimeError) as exc:
+        _log.debug("ext_guoapp_subscription failed", exc_info=True)
+        return JSONResponse(
+            {"code": 502, "msg": f"guoapp 订阅拉取失败：{exc}"},
+            status_code=502)
+    return {"code": 0, "msg": "", "data": data}
+
+
+@admin_router.post("/v/api/ext/guoapp/install")
+async def ext_guoapp_install(request: Request):
+    """勾选安装：{ids:[...]}，只装勾选的模块。"""
+    body = await request.json() or {}
+    ids = [str(x) for x in (body.get("ids") or []) if str(x or "")]
+    if not ids:
+        return JSONResponse({"code": 400, "msg": "先勾选要安装的模块"},
+                            status_code=400)
+    import guoapp as _guo
+    try:
+        data = await asyncio.to_thread(_guo.install, ids)
+    except Exception as exc:  # noqa: BLE001 安装失败必须明确回给前端，不能 500 静默
+        _log.debug("ext_guoapp_install failed", exc_info=True)
+        return JSONResponse(
+            {"code": 502, "msg": f"guoapp 模块安装失败：{exc}"},
+            status_code=502)
+    from app import _agg_cache_clear, _schedule_routes_refresh  # noqa: E402
+    _agg_cache_clear(); _schedule_routes_refresh()
+    return {"code": 0, "msg": "", "data": data}
+
+
+@admin_router.post("/v/api/ext/guoapp/toggle")
+async def ext_guoapp_toggle(request: Request):
+    body = await request.json() or {}
+    import guoapp as _guo
+    if not _guo.set_enabled(str(body.get("id") or ""),
+                            bool(body.get("enabled"))):
+        return JSONResponse({"code": 400, "msg": "模块未安装"},
+                            status_code=400)
+    from app import _schedule_routes_refresh  # noqa: E402
+    _schedule_routes_refresh()
+    return {"code": 0, "msg": "", "data": {"ok": True}}
+
+
+@admin_router.post("/v/api/ext/guoapp/remove")
+async def ext_guoapp_remove(request: Request):
+    body = await request.json() or {}
+    import guoapp as _guo
+    if not _guo.uninstall(str(body.get("id") or "")):
+        return JSONResponse({"code": 400, "msg": "模块未安装"},
+                            status_code=400)
+    from app import _schedule_routes_refresh  # noqa: E402
+    _schedule_routes_refresh()
+    return {"code": 0, "msg": "", "data": {"ok": True}}
+
+
+@admin_router.post("/v/api/ext/guoapp/check-updates")
+async def ext_guoapp_check_updates():
+    """手动检测更新（自动检测每 24 小时一轮，已装有新版自动更新）。"""
+    import guoapp as _guo
+    try:
+        data = await asyncio.to_thread(_guo.check_updates)
+    except Exception as exc:  # noqa: BLE001 失败明确回给前端
+        _log.debug("ext_guoapp_check_updates failed", exc_info=True)
+        return JSONResponse(
+            {"code": 502, "msg": f"guoapp 检测更新失败：{exc}"},
+            status_code=502)
+    from app import _agg_cache_clear, _schedule_routes_refresh  # noqa: E402
+    _agg_cache_clear(); _schedule_routes_refresh()
+    return {"code": 0, "msg": "", "data": data}
+
+
+@admin_router.post("/v/api/ext/guoapp/health-probe")
+async def ext_guoapp_health_probe(request: Request):
+    """已装 guoapp 模块健康检测（逐个跑 home；结果与 idj 健康探测同存）。
+
+    body.ids 可指定模块，空则检测全部已装。同步等待返回逐个结果
+    （ok/耗时/home 条数/失败原因），模块多时较慢，前端有进度文案。
+    """
+    body = await request.json() or {}
+    ids = [str(x) for x in (body.get("ids") or []) if str(x or "")] or None
+    import guoapp as _guo
+    try:
+        data = await asyncio.to_thread(_guo.health_probe, ids)
+    except Exception as exc:  # noqa: BLE001 失败明确回给前端
+        _log.debug("ext_guoapp_health_probe failed", exc_info=True)
+        return JSONResponse(
+            {"code": 502, "msg": f"guoapp 健康检测失败：{exc}"},
+            status_code=502)
+    return {"code": 0, "msg": "", "data": data}
 
 
 # <<< PRIVATE:IDJ

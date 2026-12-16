@@ -20,6 +20,7 @@ import importlib
 import inject as inj
 import linepredict
 import providers
+import segprefetch
 import re
 import sourcehealth
 import time
@@ -73,6 +74,9 @@ def _line_bad_key(picked: dict) -> str:
 
 def _mark_line_bad(picked: dict) -> None:
     if not picked or not picked.get("line"):
+        return
+    # 红果单线本地转码：冷启动失败不是坏线，标记只会放大重试。
+    if "hongguo_web" in str(picked.get("url") or ""):
         return
     _LINE_BAD[_line_bad_key(picked)] = _now()
     if len(_LINE_BAD) > 1000:
@@ -1124,6 +1128,9 @@ async def _resolve_if_needed(picked: dict, request: Request) -> dict:
                 _next = _hg_url[:_m.start(2)] + str(int(_m.group(2)) + 1) + _hg_url[_m.end(2):]
                 _next += ("&" if "?" in _next else "?") + "mode=hls"
                 async def _prewarm(u=_next):
+                    # 延迟预热：转码单并发，立即预热下一集会淘汰当前集
+                    # worker，首播反复失败；等当前集大概率产完再预热。
+                    await _aio.sleep(50)
                     try:
                         import httpx as _hx
                         async with _hx.AsyncClient(timeout=20, trust_env=False) as _c:
@@ -1628,6 +1635,13 @@ async def _build_playlist_body(mg: str, picked: dict, request: Request):
                     extra = sel_qs
                 out_lines.append(_seg_url(mg, urllib.parse.urljoin(cur, line), extra))
             seg_index += 1
+    # 登记分片顺序表供单步预取（紧凑注册表形态无 seg?u= 行，自然跳过；
+    # 网盘线不登记）。失败不影响清单本身。
+    if not picked.get("pan"):
+        try:
+            segprefetch.register_chain(mg, _seg_chain_entries(out_lines))
+        except (ValueError, UnicodeDecodeError, RuntimeError):
+            _log.debug("seg chain register failed", exc_info=True)
     return _inject_hls_start("\n".join(out_lines) + "\n", picked), cur
 
 
@@ -1651,6 +1665,15 @@ async def _get_playlist_cached(mg: str, picked: dict, request: Request):
             from app import _build_playlist_body  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
             try:
                 body, _base = await _build_playlist_body(mg, picked, request)
+                # 红果首播服务端自动重试：resolver 冷启动/转码未就绪时
+                # 首次清单抓取常失败，用户要点 4-5 次；这里退避重试，
+                # 配合慢源占位，播放器重拉即命中，不用手动重试。
+                if body is None and "hongguo_web" in str(picked.get("url") or ""):
+                    for _delay in (1.0, 2.0, 3.0, 5.0):
+                        await asyncio.sleep(_delay)
+                        body, _base = await _build_playlist_body(mg, picked, request)
+                        if body is not None:
+                            break
                 if body is not None and body is not _NOT_HLS:
                     _playlist_cache_put(key, body)
                 if not fut.done():
@@ -2619,6 +2642,136 @@ async def hls_cors_preflight(rest: str):
     return _cors_preflight()
 
 
+
+# ===== 分片单步预取（上游 1.4.30/1.4.31 适配）=====
+# 当前片回源成功后后台拉下一片（含 AES 线后台解密入缓存），命中接力。
+# 起播路径零改动：预取只在当前片已成功（流式首块/整段取回）后启动，
+# 有界并发（默认 2，FNM_SEG_PREFETCH_CONCURRENCY 夹 1..4）防打爆源站，
+# 失败只记日志。Range/网盘线不预取不命中；竞速选线路径不触碰。
+_SEG_PREFETCH_SEM = None
+
+
+def _seg_prefetch_slots():
+    global _SEG_PREFETCH_SEM
+    if _SEG_PREFETCH_SEM is None:
+        import os as _os
+        try:
+            _n = int(_os.environ.get("FNM_SEG_PREFETCH_CONCURRENCY", "2"))
+        except ValueError:
+            _log.debug("seg prefetch concurrency parse failed", exc_info=True)
+            _n = 2
+        _SEG_PREFETCH_SEM = asyncio.Semaphore(max(1, min(4, _n)))
+    return _SEG_PREFETCH_SEM
+
+
+def _seg_chain_entries(lines):
+    """从改写后清单行抽 (上游url, dec参数) 顺序表；紧凑 hls? 行跳过。"""
+    from app import b64d
+    out = []
+    for line in lines or ():
+        t = line.strip()
+        if not t or t.startswith("#") or "/seg?" not in t:
+            continue
+        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(t).query)
+        if not qs.get("u"):
+            continue
+        try:
+            url = b64d(qs["u"][0])
+        except (ValueError, UnicodeDecodeError):
+            _log.debug("seg chain decode failed", exc_info=True)
+            continue
+        dec = None
+        if qs.get("dec") == ["1"]:
+            dec = {"k": (qs.get("k") or [""])[0],
+                   "iv": (qs.get("iv") or [""])[0]}
+        out.append((url, dec))
+    return out
+
+
+async def _seg_prefetch_task(request, mg, url, dec, headers):
+    from app import _safe_response_headers, b64d, ext_get_retry
+    try:
+        async with _seg_prefetch_slots():
+            r = await ext_get_retry(request, url, dict(headers or {}),
+                                    tries=2, timeout=15.0)
+            try:
+                if r.status_code != 200:
+                    return
+                enc = (r.headers.get("content-encoding")
+                       or "identity").lower()
+                if enc not in ("", "identity"):
+                    return
+                body = r.content
+                src_headers = r.headers
+            finally:
+                await r.aclose()
+            if dec:
+                # AES 线：用下一片自身的 k/iv 后台解密，只缓存明文 TS。
+                try:
+                    key = bytes.fromhex(b64d(dec.get("k", "")))
+                    iv = bytes.fromhex(b64d(dec.get("iv", "")))
+                    if len(key) != 16 or len(iv) != 16:
+                        return
+                    import quality as _quality
+                    plain = await _quality._aes_cbc_decrypt(body, key, iv)
+                except (ValueError, UnicodeDecodeError, ImportError,
+                        AttributeError):
+                    _log.debug("seg prefetch decrypt failed", exc_info=True)
+                    return
+                if not plain or len(plain) < 188 or plain[0] != 0x47:
+                    return
+                body = plain
+                hdrs = {"content-type": "video/mp2t",
+                        "cache-control": "public, max-age=3600"}
+            else:
+                hdrs = _safe_response_headers(
+                    src_headers, {"content-security-policy"})
+                if body[:8] == b"\x89PNG\r\n\x1a\n":
+                    try:
+                        import quality as _quality
+                        body, _suffix = _quality._unwrap_segment(body)
+                    except (ImportError, AttributeError, ValueError):
+                        _log.debug("seg prefetch unwrap failed",
+                                   exc_info=True)
+                        return
+                    hdrs["content-type"] = "video/mp2t"
+            if body and segprefetch.put(mg, url, 200, hdrs, body):
+                segprefetch.mark_prefetched()
+    except (httpx.HTTPError, asyncio.TimeoutError, OSError, RuntimeError) \
+            as exc:
+        _log.debug("seg prefetch skip %s %s", type(exc).__name__, url[:80])
+    finally:
+        segprefetch.end(mg, url)
+
+
+def _seg_kick_prefetch(request, mg, cur_url, headers):
+    """登记并以 _managed_task 启动下一片预取；同片只允许一次在飞。"""
+    if not segprefetch.enabled():
+        return
+    nxt = segprefetch.next_of(mg, cur_url)
+    if not nxt:
+        return
+    url, dec = nxt
+    if not segprefetch.try_begin(mg, url):
+        return
+    fwd = {k: v for k, v in (headers or {}).items()
+           if str(k).lower() != "range"}
+    try:
+        from app import _managed_task
+        _managed_task(_seg_prefetch_task(request, mg, url, dec, fwd),
+                      name="seg-prefetch")
+    except (ImportError, RuntimeError):
+        _log.debug("seg prefetch kick failed", exc_info=True)
+        segprefetch.end(mg, url)
+
+
+def _seg_prefetch_want(request, picked) -> bool:
+    return bool(segprefetch.enabled() and request is not None
+                and request.method == "GET"
+                and "range" not in request.headers
+                and not (picked or {}).get("pan"))
+
+
 async def _try_stream_segment(request: Request, src_url: str, fwd: dict,
                               picked: dict | None = None):
     """把分片以「边下边传」方式直通；不适用时返回 None，交回整段缓冲老路径。
@@ -2664,6 +2817,12 @@ async def _try_stream_segment(request: Request, src_url: str, fwd: dict,
         # PNG 外壳分片必须整段还原，交回老路径处理
         await rs.aclose()
         return None
+    # 当前片回源已成功（首块到手）才踢下一片预取：起播首字节路径零改动。
+    if _seg_prefetch_want(request, picked):
+        _parts = [x for x in request.url.path.split("/") if x]
+        _mg = _parts[-2] if len(_parts) >= 2 and _parts[-1] == "seg" else ""
+        if _mg:
+            _seg_kick_prefetch(request, _mg, src_url, fwd)
     h = _safe_response_headers(rs.headers, {"content-security-policy"})
     h["Access-Control-Allow-Origin"] = "*"
     cl = rs.headers.get("content-length")
@@ -3021,6 +3180,20 @@ async def hls_seg(mg: str, request: Request):
             headers={"Cache-Control": "no-store",
                      "Access-Control-Allow-Origin": "*",
                      "X-fnmedia-Seg-Direct": "1"})
+    # 预取命中：直接应答不回源，并接力预取再下一片（否则命中/回源交替）。
+    if _seg_prefetch_want(request, picked):
+        _hit = segprefetch.take(mg, src_url)
+        if _hit is not None:
+            _seg_kick_prefetch(request, mg, src_url, fwd)
+            _status, _hdrs, _body = _hit
+            _h = {k: v for k, v in (_hdrs or {}).items()
+                  if str(k).lower() not in ("content-length",)}
+            _h["Access-Control-Allow-Origin"] = "*"
+            _h["Content-Length"] = str(len(_body))
+            if "content-type" not in {k.lower() for k in _h}:
+                _h["Content-Type"] = "video/mp2t"
+            return Response(content=_body, status_code=int(_status or 200),
+                            headers=_h)
     # 起播速度优先：普通分片走流式直通（见 _try_stream_segment）。
     # 加密分片 dec=1 由本服务解密、Range 请求要按字节回传，两者仍走整段缓冲老路径。
     if request.query_params.get("dec") != "1":
@@ -3039,6 +3212,9 @@ async def hls_seg(mg: str, request: Request):
         return _err_response(f"seg fail {type(exc).__name__}", 502,
                              "seg_fail")
     body = r.content
+    # 当前片回源成功后预取下一片（AES 线在后台用下一片自身 iv 解密）。
+    if r.status_code in (200, 206) and _seg_prefetch_want(request, picked):
+        _seg_kick_prefetch(request, mg, src_url, fwd)
     # 播放中分片耗时（供静默换线决策）：整段缓冲回退路径同样记录完整下载耗时。
     # （抄上游 v1.1.0 app.py:7404：PanSou 手动线不计入线路测速统计。）
     try:

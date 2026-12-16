@@ -24,8 +24,7 @@ def test_defaults_load_without_file(monkeypatch, tmp_path):
     # （存量配置已保存的值不受影响，v2→v3 迁移语义见下方用例）
     assert cfg["acl_default_visible"] is False
     assert cfg["acl_default_online"] is False
-    assert cfg["admin_token"]  # 首次加载自动生成
-    assert len(cfg["admin_token"]) == 64  # token_hex(32) = 256 bit
+    assert cfg["admin_token"] == "fnstream"  # 首次/未设置默认令牌
     assert cfg["admin_token_created_at"] > 0
     assert any(s["id"] == "baofeng" for s in cfg["sources"])
 

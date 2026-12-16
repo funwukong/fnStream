@@ -75,7 +75,9 @@ async function httpRequest(opts, _site) {
     body = isJson ? JSON.stringify(o.data) : new URLSearchParams(o.data).toString();
     if (!isJson) headers["Content-Type"] = "application/x-www-form-urlencoded; charset=UTF-8";
   }
-  const timeoutMs = Number(o.timeout || 15000);
+  let timeoutMs = Number(o.timeout || 15000);
+  const _dl = Number(globalThis.__fnDeadlineMs || 0);
+  if (_dl) timeoutMs = Math.max(1000, Math.min(timeoutMs, _dl - Date.now()));
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   let res;

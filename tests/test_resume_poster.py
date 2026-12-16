@@ -194,7 +194,7 @@ class PosterRetryCacheTests(unittest.IsolatedAsyncioTestCase):
     async def test_429_retried_once_then_success(self):
         calls = []
 
-        async def fake_get(req, url, headers=None, tries=1):
+        async def fake_get(req, url, headers=None, tries=1, **kwargs):
             calls.append(url)
             return (self._resp(429) if len(calls) == 1
                     else self._resp(200))
@@ -208,7 +208,7 @@ class PosterRetryCacheTests(unittest.IsolatedAsyncioTestCase):
     async def test_429_twice_returns_429_after_one_retry(self):
         calls = []
 
-        async def fake_get(req, url, headers=None, tries=1):
+        async def fake_get(req, url, headers=None, tries=1, **kwargs):
             calls.append(url)
             return self._resp(429)
 
@@ -221,7 +221,7 @@ class PosterRetryCacheTests(unittest.IsolatedAsyncioTestCase):
     async def test_500_retried_once_then_success(self):
         calls = []
 
-        async def fake_get(req, url, headers=None, tries=1):
+        async def fake_get(req, url, headers=None, tries=1, **kwargs):
             calls.append(url)
             return (self._resp(500) if len(calls) == 1
                     else self._resp(200))
@@ -240,7 +240,7 @@ class PosterRetryCacheTests(unittest.IsolatedAsyncioTestCase):
         tok = injmod._poster("https://img.test/p.jpg")
         calls = []
 
-        async def fake_get(req, url, headers=None, tries=1):
+        async def fake_get(req, url, headers=None, tries=1, **kwargs):
             calls.append(url)
             return self._resp(200)
 
@@ -259,7 +259,7 @@ class PosterRetryCacheTests(unittest.IsolatedAsyncioTestCase):
         tok = injmod._poster("https://img.test/q.jpg")
         calls = []
 
-        async def fake_get(req, url, headers=None, tries=1):
+        async def fake_get(req, url, headers=None, tries=1, **kwargs):
             calls.append(url)
             return (self._resp(500) if len(calls) <= 2
                     else self._resp(200))
@@ -295,7 +295,7 @@ class PosterRetryCacheTests(unittest.IsolatedAsyncioTestCase):
 
 
 # =====================================================================
-# 修复 3：mediadb/list 榜单卡冷缓存时有界等一次热榜刷新
+# 修复 3：mediadb/list 榜单卡冷缓存时后台刷新、请求不等待
 # =====================================================================
 class _FakeChartCache:
     """items() 先空；refresh() 成功时填满各分类（cover 为真图 URL），
@@ -359,30 +359,52 @@ class ChartPosterColdCacheTests(unittest.IsolatedAsyncioTestCase):
         return {cat: rows[appmod.CHART_LIB_GUIDS[cat]]
                 for cat, _, _ in chartmod.CHART_CATEGORIES}
 
+    async def _settle_background(self):
+        for _ in range(50):
+            await asyncio.sleep(0.01)
+            if self.charts.refresh_calls:
+                break
+        await asyncio.sleep(0.05)
+
     async def test_cold_cache_refreshes_once_and_poster_filled(self):
+        # 冷缓存：请求不等待刷新，先出空海报卡，后台刷新一次；
+        # 刷新完成后失效短缓存，下一次请求海报补齐。
+        appmod._chart_kick_last = float("-inf")
+        appmod._invalidate_mediadb_list_cache()
         rows = await self._chart_rows()
+        for cat, row in rows.items():
+            self.assertEqual(row["poster"], "", cat)
+        await self._settle_background()
         self.assertEqual(self.charts.refresh_calls, 1)
+        appmod._invalidate_mediadb_list_cache()
+        rows = await self._chart_rows()
         for cat, row in rows.items():
             self.assertTrue(row["poster"], cat)
             self.assertTrue(row["poster"].startswith("/online/"), cat)
 
     async def test_refresh_failure_keeps_empty_poster_and_returns(self):
+        appmod._chart_kick_last = float("-inf")
+        appmod._invalidate_mediadb_list_cache()
         self.charts.fail = True
         rows = await self._chart_rows()
+        await self._settle_background()
         self.assertEqual(self.charts.refresh_calls, 1)
         for cat, row in rows.items():
             self.assertEqual(row["poster"], "", cat)
 
     async def test_slow_refresh_bounded_to_five_seconds(self):
+        appmod._chart_kick_last = float("-inf")
+        appmod._invalidate_mediadb_list_cache()
         self.charts.slow = True
         t0 = time.monotonic()
         rows = await self._chart_rows()
         dt = time.monotonic() - t0
+        await self._settle_background()
         self.assertEqual(self.charts.refresh_calls, 1)
         for cat, row in rows.items():
             self.assertEqual(row["poster"], "", cat)
-        # 有界等待 5 秒：即使刷新要 30 秒，调用也应在 10 秒内返回。
-        self.assertLess(dt, 10.0)
+        # 刷新移出请求路径：即使刷新要 30 秒，请求也应快速返回。
+        self.assertLess(dt, 2.0)
 
 
 if __name__ == "__main__":
