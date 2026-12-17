@@ -39,12 +39,14 @@ import inject
 def _clear_poster_ok_cache(tmp_path, monkeypatch):
     import poster_proxy
     poster_proxy.reset_ok_cache()
+    poster_proxy._POSTER_NEG_CACHE.clear()
     # 每个用例独立磁盘缓存目录，避免用例间互相命中（也避免污染真实 state/）
     monkeypatch.setattr(poster_proxy, "_POSTER_DISK_DIR",
                         tmp_path / "poster_disk")
     monkeypatch.setattr(poster_proxy, "_poster_disk_gc_last", 0.0)
     yield
     poster_proxy.reset_ok_cache()
+    poster_proxy._POSTER_NEG_CACHE.clear()
 
 JPEG = b"\xff\xd8\xff\xe0" + b"\x00" * 200
 IMG_URL = "https://p.lztutu.com/upload/vod/20261109-1/c84dc96dbe69397adc85f677d2cb6e51.jpg"
@@ -150,7 +152,7 @@ def test_poster_single_fetch_survives_cancel_and_separates_headers(monkeypatch):
 def test_poster_mirror_and_global_limits(monkeypatch):
     active, peaks = {}, {}
 
-    async def fetch(request, url, host, extra):
+    async def fetch(request, url, host, extra, **kwargs):
         active[host] = active.get(host, 0) + 1
         peaks[host] = max(peaks.get(host, 0), active[host])
         peaks["all"] = max(peaks.get("all", 0), sum(active.values()))
@@ -165,9 +167,10 @@ def test_poster_mirror_and_global_limits(monkeypatch):
 
     monkeypatch.setattr(appmod, "_poster_get_retry", fetch)
     asyncio.run(run())
-    # 单层信号量：全局 12 + 单 host 4（旧双重全局门 8/2 已去掉）
-    assert peaks.pop("all") == 12
-    assert len(peaks) == 6 and max(peaks.values()) == 4
+    # 单层信号量：全局 24 + 单 host 8（2026-12-16 日志优化：一页同 host
+    # 40~57 张时旧 4/12 排队 2s 占位是 2s 簇主因）
+    assert peaks.pop("all") == 24
+    assert len(peaks) == 6 and max(peaks.values()) == 8
 
 
 def test_poster_cooldown_is_short_and_host_local(monkeypatch):
@@ -202,8 +205,9 @@ def test_poster_fallback_is_jpeg_not_svg():
 
 
 def test_serve_online_poster_retries_then_succeeds():
-    # P1-9 收敛：主路只取 1 次（tries=1），连不上即走 netutil 再取一次成功。
-    fake = _FakeExt([httpx.ConnectError("boom", request=None)])
+    # P1-9 收敛 + 2026-12-16 门控：池/协议错误才走 netutil 再取一次成功
+    # （无代理普通 ConnectError 不再翻倍直连，见日志优化）。
+    fake = _FakeExt([httpx.RemoteProtocolError("boom", request=None)])
     calls, timeouts = [], []
     with mock.patch.object(
             appmod.netutil, "async_client",
@@ -216,7 +220,7 @@ def test_serve_online_poster_retries_then_succeeds():
     assert len(fake.calls) == 1  # 主路 1 次
     assert len(calls) == 1  # netutil 1 次
     assert calls[0][0] == IMG_URL
-    assert timeouts == [3.0]
+    assert len(timeouts) == 1 and 0 < timeouts[0] <= 3.0  # 统一 deadline 剩余
 
 
 def test_serve_online_poster_403_retries_with_own_origin_referer():
@@ -240,7 +244,7 @@ def test_serve_online_poster_403_retries_with_own_origin_referer():
 def test_serve_online_poster_failure_returns_jpeg_fallback():
     # P1-9 收敛：主路 1 次连不上；netutil 重试也失败 → JPEG 占位。
     # netutil.async_client 必须打桩，否则会真的去联网抓图。
-    fake = _FakeExt([httpx.ConnectError("down", request=None)])
+    fake = _FakeExt([httpx.RemoteProtocolError("down", request=None)])
     calls, timeouts = [], []
     with mock.patch.object(
             appmod.netutil, "async_client",
@@ -255,12 +259,12 @@ def test_serve_online_poster_failure_returns_jpeg_fallback():
     assert len(fake.calls) == 1  # 主路只取 1 次
     assert len(calls) == 1  # netutil 按上游做法只再试一次
     assert calls[0][0] == IMG_URL
-    assert timeouts == [3.0]
+    assert len(timeouts) == 1 and 0 < timeouts[0] <= 3.0  # 统一 deadline 剩余
 
 
 def test_serve_online_poster_netutil_retry_succeeds():
     """上游 _poster_fetch 做法：主客户端网络异常后，经 netutil 再取一次成功。"""
-    fake = _FakeExt([httpx.ConnectError("boom", request=None)])
+    fake = _FakeExt([httpx.RemoteProtocolError("boom", request=None)])
     calls, timeouts = [], []
     with mock.patch.object(
             appmod.netutil, "async_client",
@@ -273,7 +277,7 @@ def test_serve_online_poster_netutil_retry_succeeds():
     assert len(fake.calls) == 1  # P1-9：主路只取 1 次，不再内部重试 3 次
     assert len(calls) == 1
     assert calls[0][0] == IMG_URL
-    assert timeouts == [3.0]
+    assert len(timeouts) == 1 and 0 < timeouts[0] <= 3.0  # 统一 deadline 剩余
 
 
 def test_serve_online_poster_netutil_retry_not_used_on_http_error():
@@ -392,7 +396,7 @@ def test_serve_online_poster_worst_case_at_most_four_gets():
     旧路径是 3 + 1 + 3 = 7 次；P1-9 收敛后是 3 次；429/5xx 重试加入后
     最坏 4 次。
     """
-    fake = _FakeExt([httpx.ConnectError("boom", request=None),
+    fake = _FakeExt([httpx.RemoteProtocolError("boom", request=None),
                      _Resp(status=429, content=b"slow", ctype="text/html"),
                      _Resp(status=500, content=b"err", ctype="text/html")])
     calls, timeouts = [], []
@@ -431,9 +435,9 @@ def test_poster_budget_and_cache_constants():
     import poster_proxy
     assert appmod._POSTER_DEADLINE_S == 4.0
     assert appmod._POSTER_PER_TRY_TIMEOUT_S == 3.0
-    assert poster_proxy._POSTER_QUEUE_WAIT_S == 2.0
-    assert poster_proxy._POSTER_GLOBAL_LIMIT == 12
-    assert poster_proxy._POSTER_HOST_LIMIT == 4
+    assert poster_proxy._POSTER_QUEUE_WAIT_S == 1.2
+    assert poster_proxy._POSTER_GLOBAL_LIMIT == 24
+    assert poster_proxy._POSTER_HOST_LIMIT == 8
     assert poster_proxy._POSTER_SLOW_S == 3.0
     assert poster_proxy._POSTER_OK_MAX_ITEMS == 2048
     assert poster_proxy._POSTER_DISK_MAX_BYTES_DEFAULT == 512 * 1024 * 1024
@@ -458,7 +462,7 @@ def test_poster_get_retry_deadline_and_per_try_timeout(monkeypatch):
     calls = []
 
     async def fake_ext(req, url, headers=None, tries=1, timeout=None,
-                       deadline=None):
+                       deadline=None, **kwargs):
         calls.append((timeout, deadline))
         return _Resp(status=403, content=b"no", ctype="text/html") \
             if len(calls) == 1 else _Resp()
@@ -479,7 +483,7 @@ def test_poster_get_retry_budget_exhausted_skips_retry(monkeypatch):
     calls = []
 
     async def fake_ext(req, url, headers=None, tries=1, timeout=None,
-                       deadline=None):
+                       deadline=None, **kwargs):
         calls.append(url)
         await asyncio.sleep(0.06)
         return _Resp(status=429, content=b"slow", ctype="text/html")
@@ -508,9 +512,9 @@ def test_poster_queue_wait_over_limit_returns_placeholder(monkeypatch):
             return _Resp()
 
         tasks = [asyncio.create_task(queue.upstream("img.test", blocking))
-                 for _ in range(4)]  # 占满单 host 4
+                 for _ in range(8)]  # 占满单 host 8（2026-12-16 日志优化）
         await asyncio.sleep(0.05)
-        assert len(started) == 4
+        assert len(started) == 8
         called = []
 
         async def fetch():

@@ -23,6 +23,7 @@ from pathlib import Path
 
 import httpx
 
+import features
 import netutil
 import providers
 from store import make_guid
@@ -98,6 +99,21 @@ CATALOG_SCHEMA_VERSION = 7  # v7: ai_adult 合成 idj/guoapp 路由，旧路由/
 # 空页（多为慢源抖动超时）只短缓存，避免该页被长时间冻结
 EMPTY_TTL = 15
 HTTP_TIMEOUT = 12.0
+# 建库（refresh_routes）预算统一定义（单处）：各阶段串行执行，
+# 最坏总时长 = 分类表 + 首轮探测 + rescue + ai_adult 派生探测。
+# 调用方只等状态（REFRESH_WAIT_TIMEOUT / REFRESH_FULL_WAIT_TIMEOUT），
+# 等待超时不取消 owner 任务，建库在后台跑完（见 refresh_routes）。
+REFRESH_CLASS_LIST_TIMEOUT = 60.0   # 全部源分类表请求总时限（此前无上限）
+REFRESH_PROBE_TIMEOUT = 150.0       # 首轮 (源,类) 代表叶子探测总时限
+REFRESH_RESCUE_TIMEOUT = 90.0       # rescue 轮总时限
+REFRESH_RESCUE_LEAF_TIMEOUT = 60.0  # 单个 (源,类) rescue 叶子探测时限
+REFRESH_DERIVED_TIMEOUT = 60.0      # ai_adult 派生候选探测总时限
+REFRESH_TOTAL_BUDGET = (REFRESH_CLASS_LIST_TIMEOUT + REFRESH_PROBE_TIMEOUT
+                        + REFRESH_RESCUE_TIMEOUT + REFRESH_DERIVED_TIMEOUT)
+# 调用方等待预算：只等状态、不取消 owner。短等 90s（启动/热刷新/管理页），
+# 全等给总预算 + 落盘/调度余量（定时清理重建）。
+REFRESH_WAIT_TIMEOUT = 90.0
+REFRESH_FULL_WAIT_TIMEOUT = REFRESH_TOTAL_BUDGET + 120.0
 # 缓存上限（memory-caches 批）：淘汰的都是可再生的分页/去重派生内容，
 # 删后下次浏览重新翻页，不动用户数据。
 _DENSE_TOTAL_MAX = 50000  # dense 去重列表全作用域总条数（10 作用域 × 5000；
@@ -897,6 +913,8 @@ _NON_CMS_KINDS = {"t4", "spider", "drpy", "catvod", "xsrc", "idj", "zhibo"}
 
 def _is_non_cms_source(source: dict) -> bool:
     """该源是否不是苹果 CMS 源（无 kind 时按 spider/drpy/catvod/xsrc 标记判）。"""
+    if features.hongguo_source_blocked(source):
+        return True  # 红果已移除：不探分类表、不建路由、不进签名
     if str(source.get("kind") or "") in _NON_CMS_KINDS:
         return True
     return bool(source.get("spider_src")
@@ -998,7 +1016,8 @@ class Catalog:
         self._routes: dict[str, list[dict]] = {}
         self._updated = 0.0
         self._refreshing = False
-        self._refresh_future: asyncio.Future | None = None
+        # 建库 owner 任务：调用方 shield 等它，等待超时/取消不取消 owner。
+        self._refresh_task: asyncio.Task | None = None
         # key = (scope, cat, page)
         self._page_cache: dict[tuple, tuple[float, list[dict]]] = {}
         self._inflight: dict[tuple, asyncio.Future] = {}
@@ -1020,10 +1039,16 @@ class Catalog:
         self._standalone_cache: dict[str, dict] = {}
         self._standalone_inflight: dict[str, asyncio.Future] = {}
         self._standalone_warm_tasks: dict[str, asyncio.Task] = {}
+        # 修 bug「打开影视卡死崩溃-建库后独立库预热无界并发」：
+        # warm_standalone 原先每作用域 gather 全部类、多作用域并行，
+        # 建库一完成就几十路 get_page 叠加抢事件循环/sidecar。
+        self._standalone_warm_sem = None
+        self._standalone_warm_sem_loop = None
         self._task_registrar = None
         self._cache_generation = 0
         self._route_state_loaded = False
         self._route_state_signature: str | None = None
+        self._cms_signature: str | None = None
         self._route_state_sequence = 0
         self._route_state_lock = threading.Lock()
         # (scope, cat, 子类归一化名) -> 该子类在源站的实际页数（首次翻页后回填，
@@ -1032,6 +1057,9 @@ class Catalog:
         # 合成路由插件分类表缓存：source_id -> (ts, [category_id...])，
         # home 返回 categories 后供 category 深翻复用，不必每页先 home。
         self._idj_categories: dict[str, tuple[float, list[str]]] = {}
+        # 已删除源墓碑：forget_source 后在飞独立库/分类构建不回写
+        # 缓存防复活；源重新出现在 refresh_routes 入参时解除。
+        self._forgotten_sources: set[str] = set()
         # 快照回填必须在 _dense/_dense_count/_seen_guids/_scanned_page 初始化之后。
         self._load_dense()
 
@@ -1056,6 +1084,7 @@ class Catalog:
             self._subcat_pc.clear()
             self._idj_categories.clear()
             self._standalone_cache.clear()
+            self._forgotten_sources.clear()
             for task in self._standalone_warm_tasks.values():
                 task.cancel()
             self._standalone_warm_tasks.clear()
@@ -1065,6 +1094,7 @@ class Catalog:
             self._standalone_inflight.clear()
             self._route_state_loaded = False
             self._route_state_signature = None
+            self._cms_signature = None
             self._route_state_sequence += 1
             self._cache_generation += 1
         # Serialize deletion with an in-progress atomic snapshot write. Acquiring
@@ -1082,6 +1112,30 @@ class Catalog:
             pass
         except OSError:
             _log.debug("catalog dense state remove failed", exc_info=True)
+
+    def forget_source(self, source_id: str) -> int:
+        """删除源后同步清独立库合并缓存/插件分类表/预热任务。
+
+        修 bug「idj健康检查失败插件残留难管理」：config 行删掉后
+        standalone merged 缓存与分类表仍残留，计数/翻页可能读到
+        旧数据。墓碑防在飞构建回写；路由刷新由调用方调度，
+        refresh_routes 见到源重新出现时解除墓碑。
+        """
+        sid = str(source_id or "")
+        if not sid:
+            return 0
+        n = 0
+        with self._lock:
+            self._forgotten_sources.add(sid)
+            if self._idj_categories.pop(sid, None) is not None:
+                n += 1
+            if self._standalone_cache.pop(sid, None) is not None:
+                n += 1
+            task = self._standalone_warm_tasks.pop(sid, None)
+            if task is not None and not task.done():
+                task.cancel()
+                n += 1
+        return n
 
     @staticmethod
     def _scope_key(scope: str, cat: str) -> str:
@@ -1214,7 +1268,11 @@ class Catalog:
         """当前需要独立成库的源 id（来源配置中的 standalone 标记）。"""
         try:
             from config import config
-            return [s["id"] for s in config.all_sources() if s.get("standalone")]
+            # 红果已移除：存量红果源不进独立作用域（不建路由/不预热）；
+            # idj/guoapp 红果插件（idj-hongguo）不受影响。
+            return [s["id"] for s in config.all_sources()
+                    if s.get("standalone")
+                    and not features.hongguo_source_blocked(s)]
         except Exception:
             _log.debug("standalone_scopes failed", exc_info=True)
             return []
@@ -1238,6 +1296,29 @@ class Catalog:
                          str(src.get("api") or ""), bool(src.get("adult"))))
         # Include category/routing policy so a classification update cannot reuse
         # a snapshot created by an older taxonomy.
+        policy = {
+            "schema": CATALOG_SCHEMA_VERSION,
+            "welfare": _welfare_on(),
+            "categories": list(CATALOG_DEFS.items()),
+            "welfare_categories": list(WELFARE_CATS),
+        }
+        return json.dumps({"sources": sorted(rows), "policy": policy},
+                          ensure_ascii=False, separators=(",", ":"))
+
+    @staticmethod
+    def _cms_route_signature(sources: list[dict]) -> str:
+        """仅 CMS 拓扑+分类策略的签名（不含 idj/guoapp 合成源）。
+
+        合成路由浏览时动态合并（_routes_for），成人插件安装/启停/
+        删除不改变任何 CMS 分类表与探测结果；把它们混进全量签名会
+        让每次插件变化都触发全部 CMS 源重拉分类+重探（真机日志
+        10 分钟 8 轮建库、5 轮纯因 synthetic 变化）。拆开后合成-only
+        变化走快路径零网络。"""
+        rows = [("cms", str(src.get("id") or ""),
+                 str(src.get("api") or ""), bool(src.get("adult")))
+                for src in sources
+                if not _is_adult_shortdrama_source(src)
+                and not _is_non_cms_source(src)]
         policy = {
             "schema": CATALOG_SCHEMA_VERSION,
             "welfare": _welfare_on(),
@@ -1276,9 +1357,13 @@ class Catalog:
             self._route_state_signature = signature
             generation = self._cache_generation
         raw = await asyncio.to_thread(self._read_route_state_file)
-        if (raw is None or raw.get("schema") != CATALOG_SCHEMA_VERSION
-                or raw.get("signature") != signature):
+        if raw is None or raw.get("schema") != CATALOG_SCHEMA_VERSION:
             return False
+        if raw.get("signature") != signature:
+            # 仅合成源变化（cms 签名一致）：盘上 CMS 路由仍有效，
+            # 载入作基底后由 owner 快路径只更新合成底稿，不全量重探。
+            if raw.get("cms_signature") != self._cms_route_signature(sources):
+                return False
         classes = raw.get("classes") or {}
         routes = raw.get("routes") or {}
         if not isinstance(classes, dict) or not isinstance(routes, dict):
@@ -1308,6 +1393,7 @@ class Catalog:
             self._routes = routes
             self._updated = float(raw.get("updated") or time.time())
             self._route_state_signature = signature
+            self._cms_signature = self._cms_route_signature(sources)
         _log.info("catalog routes restored from disk: %d routes", len(routes))
         if repaired:
             # 修好的盘态写回去，下次启动不用再复算一遍。
@@ -1337,6 +1423,7 @@ class Catalog:
             data = {"schema": CATALOG_SCHEMA_VERSION,
                     "sequence": sequence,
                     "signature": signature,
+                    "cms_signature": self._cms_route_signature(sources),
                     "updated": self._updated,
                     "classes": {k: [dict(item) for item in items]
                                 for k, items in self._classes.items()},
@@ -1358,6 +1445,36 @@ class Catalog:
 
     async def refresh_routes(self, sources: list[dict],
                              force: bool = False) -> dict[str, Any]:
+        """建库入口：owner 在独立任务里跑，调用方只 shield 等状态。
+
+        建库各阶段串行最坏 REFRESH_TOTAL_BUDGET（360s），远超调用方
+        90s 等待预算。旧实现 owner 就是第一个调用方本身，wait_for 到点
+        把 owner 一并取消，建库永远跑不完（follower 的 shield 只护
+        follower）。现在首个调用方只负责点火 owner 任务，所有调用方
+        （含首个）都 shield 等它：等待超时/调用方取消只放弃等待，
+        owner 在后台跑完并落盘；并发调用搭同一轮（单飞不变）。
+        """
+        task = self._refresh_task
+        if task is None or task.done():
+            self._refreshing = True
+            task = self._create_background_task(
+                self._refresh_routes_guarded(sources, force),
+                name="catalog-refresh-routes")
+            self._refresh_task = task
+        return await asyncio.shield(task)
+
+    async def _refresh_routes_guarded(self, sources: list[dict],
+                                      force: bool) -> dict[str, Any]:
+        # owner 失败不把异常抛给每个等待者（旧 follower 语义：拿到
+        # 当前状态）；旧路由保留继续服务，下一轮刷新重试。
+        try:
+            return await self._refresh_routes_owner(sources, force)
+        except Exception:
+            _log.warning("catalog refresh_routes failed", exc_info=True)
+            return self.status()
+
+    async def _refresh_routes_owner(self, sources: list[dict],
+                                    force: bool = False) -> dict[str, Any]:
         # 只有苹果 CMS 源能走分类表深翻；T4 与 spider/drpy/catvod/xsrc
         # 均非 CMS 协议（spider:// 等），当成 CMS 请求只会报 UnsupportedProtocol
         # 且独立库恒为空，故在入口一并排除。
@@ -1365,23 +1482,51 @@ class Catalog:
         # sources 保留全量（含 idj 合成路由源，供签名/合成判定）；
         # CMS 分类探测只走 cms_sources。
         sources = [dict(s) for s in sources]
+        with self._lock:
+            # 源重新出现（重装）解除删除墓碑，缓存可正常回写。
+            self._forgotten_sources.difference_update(
+                str(s.get("id") or "") for s in sources)
         cms_sources = [s for s in sources if not _is_non_cms_source(s)]
         synthetic_routes = ai_adult_synthetic_routes(sources)
-        # Join active work before any asynchronous disk lookup; otherwise a
-        # follower can race ahead and launch another route refresh.
-        if self._refreshing and self._refresh_future is not None:
-            return await asyncio.shield(self._refresh_future)
-        # force=True：不走盘上路由的快速恢复（定时清理/手动重建时用），
-        # 直接全量重探；失败时旧路由仍留在内存里继续服务，绝不先清空。
-        if not force and await self._load_route_state(sources):
-            return self.status()
-        if self._refreshing and self._refresh_future is not None:
-            return await asyncio.shield(self._refresh_future)
-        loop = asyncio.get_running_loop()
-        self._refreshing = True
-        generation = self._cache_generation
-        self._refresh_future = loop.create_future()
+        _class_timed_out = False
         try:
+            # force=True：不走盘上路由的快速恢复（定时清理/手动重建时用），
+            # 直接全量重探；失败时旧路由仍留在内存里继续服务，绝不先清空。
+            if not force and await self._load_route_state(sources):
+                return self.status()
+            generation = self._cache_generation
+            _t_refresh0 = time.monotonic()
+            # 合成-only 快路径：CMS 拓扑未变且已有路由时，成人插件
+            # 安装/启停/删除只更新 ai_adult 合成底稿并落盘，零网络
+            # （浏览侧本就动态合并，行为不变）；不刷新 _updated，
+            # CMS 新鲜度口径不变。福利开关在 cms 签名 policy 内，
+            # 开关变化不会误走快路径。
+            if (not force and self._routes
+                    and self._cms_signature is not None
+                    and self._cms_signature
+                    == self._cms_route_signature(sources)
+                    and time.time() - self._updated <= ROUTE_STATE_TTL):
+                _src_ids = {str(x.get("id") or "") for x in sources}
+                with self._lock:
+                    _key = self._scope_key(AGG_SCOPE, AI_ADULT_CAT)
+                    _cms_routes = [r for r in self._routes.get(_key, [])
+                                   if r.get("kind") != "idj"]
+                    if _welfare_on():
+                        self._routes[_key] = _merge_ai_adult_routes(
+                            _cms_routes, synthetic_routes)
+                    # 修剪已删除源的 standalone 作用域键，防复活。
+                    for _k in [k for k in self._routes
+                               if ":" in k
+                               and k.split(":", 1)[0] != AGG_SCOPE
+                               and k.split(":", 1)[0] not in _src_ids]:
+                        self._routes.pop(_k, None)
+                    self._route_state_signature = \
+                        self._route_signature(sources)
+                await self._persist_route_state(sources, generation)
+                _log.info("catalog routes synthetic-only update: "
+                          "synthetic=%d (no CMS reprobe)",
+                          len(synthetic_routes))
+                return self.status()
             # 上游同位置走 netutil.async_client（按代理模式直连/走代理/自动切代理），
             # 与本文件 _load_page 的两处用法一致。
             async with netutil.async_client(
@@ -1392,9 +1537,19 @@ class Catalog:
                     async with _cls_sem:
                         await self._load_source_classes(client, s)
 
-                await asyncio.gather(
-                    *[_load_cls(s) for s in cms_sources],
-                    return_exceptions=True)
+                # 分类表总时限：此前 gather 无上限，154 源 × 信号量 4 ×
+                # 单请求 12s 最坏数分钟且无界（慢源 DNS/连接阶段更久）。
+                # 超时只取消未完成的，已拉到的分类表保留；未拉到的源
+                # 沿用旧分类表（_load_source_classes 失败保留口径），
+                # 并按 partial 合并保留旧路由，不整批缩水。
+                _cls_res, _class_timed_out = await _gather_partial(
+                    [_load_cls(s) for s in cms_sources],
+                    timeout=REFRESH_CLASS_LIST_TIMEOUT)
+                if _class_timed_out:
+                    _log.warning(
+                        "catalog class list timeout after %.0fs, "
+                        "partial classes (%d sources)",
+                        REFRESH_CLASS_LIST_TIMEOUT, len(cms_sources))
 
             # 每个源每类先探测一个代表性叶子；首选超时/空时，回退探测该类下
             # 其它叶子，选能连通且页数最多的（部分私有源个别分类响应很慢）。
@@ -1422,6 +1577,9 @@ class Catalog:
             _welfare_set = set(WELFARE_CATS)
             order.sort(key=lambda k: 0 if k[1] in _welfare_set else 1)
             probed: dict[tuple[str, str], dict] = {}
+            # 轮内首屏缓存：derived 候选叶子常刚被 round1/rescue 探过，
+            # 复用同一页判定，零陈旧、省一次回源。
+            _first_page: dict[tuple[str, str], tuple[list, int]] = {}
             # ai_adult 派生路由（候选叶子逐条过滤后建，见下方探测段）
             derived_routes: list[dict] = []
 
@@ -1441,9 +1599,10 @@ class Catalog:
                                 client, source, cl["type_id"], 1)
                         except Exception:
                             _log.debug("probe_one failed: sid=%s", sid, exc_info=True)
-                            return None
+                            return {"_probe_failed": True}
+                        _first_page[(sid, str(cl["type_id"]))] = (_lst, pc)
                         if not _lst:
-                            return None
+                            return {"_probe_failed": True}
                         return {"source_id": sid, "type_id": cl["type_id"],
                                 "type_name": cl["type_name"],
                                 "pagecount": int(pc or 0)}
@@ -1452,32 +1611,44 @@ class Catalog:
                 # 不让管理页长期停在“建库中”）
                 first, _timed_out = await _gather_partial(
                     [probe_one(sid, cat, all_by_cat[(sid, cat)][0])
-                     for sid, cat in order], timeout=150)
-                _probe_partial = bool(_timed_out)
+                     for sid, cat in order],
+                     timeout=REFRESH_PROBE_TIMEOUT)
+                _probe_partial = bool(_timed_out) or _class_timed_out
                 if _timed_out:
                     _log.warning("catalog probe round1 timeout, partial routes")
                 missing: list[tuple[str, str]] = []
+                _tried_failed: set[tuple[str, str]] = set()
                 for (sid, cat), res in zip(order, first):
-                    if isinstance(res, dict):
+                    if isinstance(res, dict) and not res.get("_probe_failed"):
                         probed[(cat, sid)] = res
                     else:
                         missing.append((sid, cat))
+                        if isinstance(res, dict):
+                            _tried_failed.add((sid, cat))
 
                 # 第二轮：对首轮失败/空的(源,类)，并发尝试其余叶子，取页数最多者
                 async def rescue(sid, cat):
-                    cls = all_by_cat[(sid, cat)][:4]  # 含首叶：round1 超时时首叶可能根本没探过
+                    # 首叶已探且失败/空：不再重试同一叶（旧实现再吃
+                    # 一次 12s 超时，是探测阶段恒定 ~25s 的主因）；
+                    # 首叶没轮到（round1 总时限取消）才含首叶。
+                    _all = all_by_cat[(sid, cat)]
+                    cls = (_all[1:4] if (sid, cat) in _tried_failed
+                           else _all[:4])
                     if not cls:
                         return
                     res, _to = await _gather_partial(
-                        [probe_one(sid, cat, cl) for cl in cls], timeout=60)
-                    ok = [r for r in res if isinstance(r, dict)]
+                        [probe_one(sid, cat, cl) for cl in cls],
+                        timeout=REFRESH_RESCUE_LEAF_TIMEOUT)
+                    ok = [r for r in res if isinstance(r, dict)
+                          and not r.get("_probe_failed")]
                     if ok:
                         ok.sort(key=lambda r: -(r.get("pagecount") or 0))
                         probed[(cat, sid)] = ok[0]
                         # 记录备用叶子，供翻页超时/空页时同类并发竞速回退
                         self._fallbacks[(sid, cat)] = ok[1:7]
                 _res, _timed_out = await _gather_partial(
-                    [rescue(s, c) for s, c in missing], timeout=90)
+                    [rescue(s, c) for s, c in missing],
+                    timeout=REFRESH_RESCUE_TIMEOUT)
                 _probe_partial = _probe_partial or bool(_timed_out)
                 if _timed_out:
                     _log.warning("catalog probe rescue timeout, partial routes")
@@ -1519,13 +1690,17 @@ class Catalog:
                             source = self._source_by_id(sid)
                             if not source:
                                 return None
-                            try:
-                                _lst, pc = await _fetch_category_page(
-                                    client, source, cl["type_id"], 1)
-                            except Exception:
-                                _log.debug("ai_adult candidate probe failed: "
-                                           "sid=%s", sid, exc_info=True)
-                                return None
+                            _cached = _first_page.get((sid, str(cl["type_id"])))
+                            if _cached is not None:
+                                _lst, pc = _cached
+                            else:
+                                try:
+                                    _lst, pc = await _fetch_category_page(
+                                        client, source, cl["type_id"], 1)
+                                except Exception:
+                                    _log.debug("ai_adult candidate probe failed: "
+                                               "sid=%s", sid, exc_info=True)
+                                    return None
                             hits, sample = _ai_adult_probe_hits(
                                 _lst, str(cl.get("type_name") or ""))
                             if (hits < _AI_ADULT_DERIVED_MIN_HITS
@@ -1552,7 +1727,7 @@ class Catalog:
 
                     _dres, _dto = await _gather_partial(
                         [probe_candidate(p, s, cl) for p, s, cl in _picked],
-                        timeout=60)
+                        timeout=REFRESH_DERIVED_TIMEOUT)
                     if _dto:
                         _probe_partial = True
                         _log.warning("ai_adult candidate probe timeout, "
@@ -1732,6 +1907,7 @@ class Catalog:
                 valid_keys = set(new_routes.keys())
                 self._routes = new_routes
                 self._route_state_signature = self._route_signature(sources)
+                self._cms_signature = self._cms_route_signature(sources)
                 # 路由换代：子类页数是按旧路由探出来的，一并作废，下次翻页重填。
                 self._subcat_pc.clear()
                 for d in (self._seen_guids, self._dense, self._scanned_page):
@@ -1748,6 +1924,10 @@ class Catalog:
                     _c = str(_cl.get("cat") or "")
                     if _c:
                         _leaf_counts[_c] = _leaf_counts.get(_c, 0) + 1
+            _log.info("catalog refresh stages: total_ms=%d "
+                      "cms_sources=%d probed=%d missing=%d",
+                      int((time.monotonic() - _t_refresh0) * 1000),
+                      len(cms_sources), len(probed), len(missing))
             _log.info(
                 "catalog routes refreshed: %s",
                 {c: {"leaves": _leaf_counts.get(c, 0),
@@ -1798,10 +1978,10 @@ class Catalog:
                 task.add_done_callback(_log_background_task)
         finally:
             result = self.status()
-            self._refreshing = False
-            if self._refresh_future is not None and not self._refresh_future.done():
-                self._refresh_future.set_result(result)
-            self._refresh_future = None
+            # 只清自己这一轮：reset/新一轮已接管时不误清新 owner 状态。
+            if self._refresh_task is asyncio.current_task():
+                self._refresh_task = None
+                self._refreshing = False
         return result
 
     async def _load_source_classes(self, client: httpx.AsyncClient, source: dict):
@@ -2704,8 +2884,10 @@ class Catalog:
 
         async def _call(fn, *args):
             fut = netutil.spawn_blocking_source(fn, *args, name="idj-catalog")
+            # 宽限只给 0.3s：旧 +2s 让单插件 overshoot 页预算，
+            # app 层 6s 窗口先超时回陈旧 dense（日志撞顶集群）。
             return await asyncio.wait_for(asyncio.shield(fut),
-                                          timeout=timeout + 2.0)
+                                          timeout=timeout + 0.3)
 
         if page <= 1:
             res = await _call(_idjmod.home, source, timeout)
@@ -2714,7 +2896,7 @@ class Catalog:
                 for c in res.get("categories") or []:
                     if isinstance(c, dict) and str(c.get("id") or ""):
                         cats.append(str(c["id"]))
-            if cats:
+            if cats and source["id"] not in self._forgotten_sources:
                 self._idj_categories[source["id"]] = (_monotonic(), cats)
         else:
             cached = self._idj_categories.get(source["id"])
@@ -2730,7 +2912,8 @@ class Catalog:
                                 home_res.get("categories") or []
                                 if isinstance(c, dict)
                                 and str(c.get("id") or "")]
-                        if cats:
+                        if cats and source["id"] not in \
+                                self._forgotten_sources:
                             self._idj_categories[source["id"]] = (
                                 _monotonic(), cats)
                             cat_id = cats[0]
@@ -2935,14 +3118,34 @@ class Catalog:
         return []
 
     async def warm_standalone(self, scope: str):
-        """建库后后台预热独立库各分类首页，缓解慢源首屏空白。"""
+        """建库后后台预热独立库各分类首页，缓解慢源首屏空白。
+
+        修 bug「打开影视卡死崩溃-建库后独立库预热无界并发」：
+        全局同时最多2个作用域预热、每作用域内最多4类并行，
+        其余排队等待（预热可迟到，不与前台打开影视抢资源）。
+        """
         try:
-            src = self._source_by_id(scope)
-            pool = list(dict.fromkeys(CATS + list(WELFARE_CATS))) if (_welfare_on() and src and src.get("adult")) else CATS
-            await asyncio.gather(
-                *[self.get_page(c, 1, scope) for c in pool
-                  if self.available(c, scope)],
-                return_exceptions=True)
+            if scope == "hongguo" or features.hongguo_source_blocked(
+                    self._source_by_id(scope) or {}):
+                return  # 红果已移除：预热跳过（作用域被 mock 注入也拦）
+            loop = asyncio.get_running_loop()
+            if (self._standalone_warm_sem is None
+                    or self._standalone_warm_sem_loop is not loop):
+                self._standalone_warm_sem = asyncio.Semaphore(2)
+                self._standalone_warm_sem_loop = loop
+            async with self._standalone_warm_sem:
+                src = self._source_by_id(scope)
+                pool = list(dict.fromkeys(CATS + list(WELFARE_CATS))) if (_welfare_on() and src and src.get("adult")) else CATS
+                page_sem = asyncio.Semaphore(4)
+
+                async def _warm_page(cat):
+                    async with page_sem:
+                        return await self.get_page(cat, 1, scope)
+
+                await asyncio.gather(
+                    *[_warm_page(c) for c in pool
+                      if self.available(c, scope)],
+                    return_exceptions=True)
         except Exception:
             _log.debug("warm_standalone failed", exc_info=True)
             pass
@@ -3044,7 +3247,8 @@ class Catalog:
             interleaved = [arr[i] for i in range(maxlen) for arr in per if i < len(arr)]
             self._append_unique(interleaved, merged, seen)
             with self._lock:
-                if generation != self._cache_generation:
+                if generation != self._cache_generation or \
+                        scope in self._forgotten_sources:
                     if not inflight.done():
                         inflight.set_result(([], 0))
                     return [], 0
@@ -3074,7 +3278,8 @@ class Catalog:
         单源分支同语义：不依赖探测成功，页数 MAX_PAGES 兜底）。
         """
         sid = str(source.get("id") or "")
-        if not sid or _is_non_cms_source(source):
+        if not sid or features.hongguo_source_blocked(source) \
+                or _is_non_cms_source(source):
             return False
         if self.standalone_available(sid):
             return True

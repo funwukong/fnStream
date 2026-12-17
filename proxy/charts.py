@@ -115,11 +115,6 @@ CHART_GUID_CAT: dict[str, str] = {}  # 运行期由缓存数据反填；也提�
 _CHART_NS = "fnmedia-chart:"
 
 
-def is_chart_namespace_guid(guid: str) -> bool:
-    """guid 本身是 md5 无法反解，需查缓存索引（见 ChartCache.get_guid）。"""
-    return False
-
-
 def _year_from_subtitle(sub: str) -> str:
     m = re.search(r"(19|20)\d{2}", sub or "")
     return m.group(0) if m else ""
@@ -373,10 +368,6 @@ class ChartCache:
     def is_chart_guid(self, guid: str) -> bool:
         with self._lock:
             return guid in self._index
-
-    def cat_of(self, guid: str) -> str | None:
-        it = self.get_guid(guid)
-        return it.get("cat") if it else None
 
     def status(self) -> dict[str, Any]:
         with self._lock:

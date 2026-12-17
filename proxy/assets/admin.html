@@ -588,7 +588,7 @@ html[data-hide-score] .qbadge{font-size:10px}
 
       <div class="card">
         <div class="card-title">③ 其他注入库</div>
-        <p class="card-sub">独立源库 / 小雅 / 红果短剧。每张卡可单独置顶或隐藏（隐藏后所有账号都看不到）。</p>
+        <p class="card-sub">独立源库 / 小雅。每张卡可单独置顶或隐藏（隐藏后所有账号都看不到）。</p>
         <div class="lib-grid" id="otherLibs"></div>
       </div>
 
@@ -651,27 +651,6 @@ html[data-hide-score] .qbadge{font-size:10px}
         </label>
       </div>
 
-      <div class="card">
-        <div class="card-title">🍅 红果短剧</div>
-        <p class="card-sub">内嵌引擎，免 Docker；需 Node.js v24。</p>
-        <label class="switch-row">
-          <input type="checkbox" id="hgdjEnabled" onchange="saveHgdjCfg()"/>
-          <span>启用红果短剧
-            <span class="sub">首次建库约 1 分钟</span></span>
-        </label>
-        <label class="field" style="max-width:280px">
-          <span>解密缓存上限（MB，0=不限）</span>
-          <input type="number" id="hgdjCacheMb" min="0" max="102400" step="128"/>
-        </label>
-        <div class="btn-row">
-          <button class="primary small" onclick="saveHgdjCache()">保存缓存上限</button>
-          <button class="small" onclick="diagnoseHgdj()">环境检测</button>
-          <button class="small" id="hgdjInstallNode" style="display:none" onclick="installHgdjNode()">一键补装 Node</button>
-          <button class="small" onclick="refreshHgdjLib()">重新建库</button>
-        </div>
-        <div class="hint" id="hgdjStatus"></div>
-        <div id="hgdjDiag" style="margin-top:8px"></div>
-      </div>
       <div class="card">
         <div class="card-title">📡 直播频道</div>
         <p class="card-sub">不内置频道。两类来源分开管理、互不影响：<strong>guoapp 安装的直播</strong>（在「导入订阅」勾选安装「直播频道 zhibo」，自动登记带节目单，随模块启停/删除）与<strong>自定义订阅直播</strong>（下方添加你自己的订阅地址，单独启停/删除）。独立库，与影视库隔离，不进分类、榜单和全局搜索。未添加任何来源时不显示直播库。</p>
@@ -915,7 +894,7 @@ html[data-hide-score] .qbadge{font-size:10px}
       <!-- >>> PRIVATE:IDJ -->
       <div class="card" style="margin-top:14px">
         <div class="card-title">📦 订阅安装（idj + guoapp）</div>
-        <p class="card-sub">idj 插件与 guoapp 模块都是<strong>订阅安装</strong>，统一在下方列表管理：来源标记区分 <span class="tag" style="color:#0a7">idj</span> / <span class="tag">guoapp</span>，可启停、删除、<strong>单独测健康度</strong>、设<strong>独立库</strong>（设独立库自动启用）。列表<strong>智能排序</strong>：已启用且健康的按速度快慢排最上面，其次已启用/已安装，失败的在下面，未安装的最后。「一键测试」测全部已装源，<strong>失败源自动删除</strong>（拥堵/超时与跳过的不删），完成后刷新显示全部。idj 新导入<strong>默认不启用</strong>，手动勾选启用；guoapp 订阅只拉<strong>模块目录</strong>，<strong>勾选即安装</strong>（失败明示原因），未装不运行。更新自检：guoapp 已装模块<strong>每 24 小时自动检测更新</strong>（有新版自动更新、失败保留旧版，未装不自动装），idj 订阅可一键更新；有更新时列表与上方提示会标出。「直播频道 zhibo」勾选安装后登记进飞流直播库带节目单（15 分钟刷新），停用/删除同步移除。小说/音乐插件自动过滤；模块兼容性如实标注，未实测可能跑不起来。</p>
+        <p class="card-sub">idj 插件与 guoapp 模块都是<strong>订阅安装</strong>，统一在下方列表管理：来源标记区分 <span class="tag" style="color:#0a7">idj</span> / <span class="tag">guoapp</span>，可启停、删除、<strong>单独测健康度</strong>、设<strong>独立库</strong>（设独立库自动启用）。每行标<strong>来源订阅/线路与更新状态</strong>（来源名、版本、已更新/有更新/已是最新；无记录如实标未记录/未知，不编造；guoapp 更新按每 24 小时检测口径，idj 按来源订阅上次导入口径）。列表<strong>智能排序</strong>：已启用且健康的按速度快慢排最上面，其次已启用/已安装，失败的在下面，未安装的最后。单独测健康与「一键测试」同口径：已启用源<strong>真失败自动删除</strong>（拥堵/超时、未启用、未安装、跳过的不删，删了哪些/保留原因在下方明示），一键测全部已装源，完成后刷新显示全部。idj 新导入<strong>默认不启用</strong>，手动勾选启用；guoapp 订阅只拉<strong>模块目录</strong>，<strong>勾选即安装</strong>（失败明示原因），未装不运行。更新自检：guoapp 已装模块<strong>每 24 小时自动检测更新</strong>（有新版自动更新、失败保留旧版，未装不自动装），idj 订阅可一键更新；有更新时列表与上方提示会标出。「直播频道 zhibo」勾选安装后登记进飞流直播库带节目单（15 分钟刷新），停用/删除同步移除。小说/音乐插件自动过滤；模块兼容性如实标注，未实测可能跑不起来。</p>
         <div id="subUpdateBanner" class="hint" role="status"></div>
         <div class="card-title" style="margin-top:12px">idj 订阅</div>
         <div class="row">
@@ -963,8 +942,6 @@ html[data-hide-score] .qbadge{font-size:10px}
         </div>
         <div class="btn-row" style="margin-top:6px;flex-wrap:wrap">
           <button class="small" onclick="loadSubInstall()">刷新列表</button>
-          <button class="small" onclick="idjBulkToggle(true)">筛选内全部启用</button>
-          <button class="small" onclick="idjBulkToggle(false)">筛选内全部停用</button>
           <button class="small" id="idjProbeBtn" onclick="idjHealthProbe()">一键测试（失败自动删除）</button>
           <button class="small" onclick="idjDisableUnhealthy()">停用不健康</button>
           <button class="small" onclick="idjDedupe()">清理重复</button>
@@ -1466,8 +1443,38 @@ document.addEventListener("DOMContentLoaded",async()=>{
   }catch(e){console.debug('管理会话检查失败',e);}
   showAdminLogin("请先登录：默认令牌是 fnstream（改过自定义令牌的用自定义的）。");
 });
-async function jpost(p,b){const r=await fetch(p,{method:"POST",headers:{"Content-Type":"application/json","x-fnmedia-ui":"1"},
-  body:JSON.stringify(b||{})});const j=await r.json();if(j&&j.code===401)showAdminLogin(j.msg||"需要管理令牌登录");return j;}
+/* 保存模型统一：勾选类（checkbox 带 onchange）改动即时 jpost 保存，
+   不标 dirty；带「保存」按钮的卡片里文本/数字等改动标 dirty（按钮
+   加圆点）作未保存提醒，切页不弹窗、不自动保存——代理地址、令牌
+   等半成品值不能替用户落盘，口径与此前一致，仅去掉切页确认。
+   圆点保留到该卡保存成功才清：点「保存」时记下卡片，其紧随的
+   jpost 成功（code===0）即清；保存失败/校验未过不清。 */
+const _dirtyCards=new Set();
+let _savePendingCard=null,_savePendingAt=0;
+function _cardOf(el){return el&&el.closest?el.closest(".card"):null;}
+function markClean(el){const c=_cardOf(el);if(c){_dirtyCards.delete(c);c.classList.remove("dirty");}}
+document.addEventListener("input",e=>{
+  const c=_cardOf(e.target);if(!c)return;
+  const btn=[...c.querySelectorAll("button")].find(b=>/保存/.test(b.textContent));
+  if(!btn)return;
+  if(e.target.type==="checkbox"&&e.target.hasAttribute("onchange"))return;
+  _dirtyCards.add(c);c.classList.add("dirty");
+});
+document.addEventListener("click",e=>{
+  const btn=e.target.closest?e.target.closest("button"):null;
+  const c=btn&&/保存/.test(btn.textContent)?_cardOf(btn):null;
+  _savePendingCard=c&&_dirtyCards.has(c)?c:null;
+  _savePendingAt=Date.now();
+},true);
+async function jpost(p,b){
+  const pending=_savePendingCard&&Date.now()-_savePendingAt<2000?_savePendingCard:null;
+  _savePendingCard=null;
+  const r=await fetch(p,{method:"POST",headers:{"Content-Type":"application/json","x-fnmedia-ui":"1"},
+    body:JSON.stringify(b||{})});const j=await r.json();
+  if(j&&j.code===401)showAdminLogin(j.msg||"需要管理令牌登录");
+  if(pending&&j&&j.code===0){_dirtyCards.delete(pending);pending.classList.remove("dirty");}
+  return j;
+}
 
 /* ---------- 外观与导航 ---------- */
 const themeDialog = $("themeDialog");
@@ -1560,8 +1567,7 @@ async function switchPage(page){
   window.scrollTo(0,0);
   if(page==="overview"){renderOverview();startLivePoll();}
   else{stopLivePoll();clearTimeout(catalogTimer);}
-  if(typeof hgdjTimer!=="undefined")clearTimeout(hgdjTimer);
-  if(page==="library"){loadLibs().then(renderLibrary);if(typeof pollHgdj==="function")pollHgdj();}
+  if(page==="library"){loadLibs().then(renderLibrary);}
   if(page==="search"){try{loadAdfilter();}catch(e){}try{renderAdvanced();}catch(e){}try{loadCacheMemory();
   loadAutoCacheClear();}catch(e){}try{loadPosterDisk();}catch(e){}}
   if(page==="sources"){try{renderQuality();}catch(e){}try{loadHealth();}catch(e){}try{initSrcProxy();}catch(e){}}
@@ -1571,11 +1577,10 @@ async function switchPage(page){
   if(page==="scanlogin"){try{await refreshPanScan();}catch(e){}try{await loadPansouCfg();}catch(e){}}
   // <<< PRIVATE:SCANLOGIN
 }
+/* 切页不弹窗：勾选类改动已即时保存；带「保存」按钮卡片的文本改动
+   不自动保存（半成品值不能替用户落盘），圆点保留到保存成功才清。 */
 $$("[data-page]").forEach(button=>button.addEventListener("click",()=>{
   const page=button.dataset.page;
-  const dirtyHere=[..._dirtyCards].filter(c=>c.offsetParent!==null);
-  if(dirtyHere.length&&!confirm("本页有未保存的修改（带圆点的卡片），切走将不保存。继续？"))return;
-  dirtyHere.forEach(c=>{_dirtyCards.delete(c);c.classList.remove("dirty");});
   setMenuOpen(false);
   switchPage(page);
   $("title-"+page).focus({preventScroll:true});
@@ -2143,7 +2148,7 @@ function catKeyOf(title){
   if(/动漫|番/.test(title))return "anime"; if(/综艺/.test(title))return "variety"; return "";
 }
 function libCardHtml(L,ic){
-  const grp={standalone:"独立源库",xlib:"小雅",hgdj:"红果短剧"}[L.group]||"";
+  const grp={standalone:"独立源库",xlib:"小雅"}[L.group]||"";
   let sub;
   if(L.group==="t4")sub=L.count+" 个源";
   else if(L.group==="hot")sub=L.count+" 条";
@@ -2182,9 +2187,6 @@ function renderLibrary(){
   if($("catEnabled"))$("catEnabled").checked=CFG.catalog_library_enabled!==false;
   if($("welfareEnabled"))$("welfareEnabled").checked=CFG.welfare_library_enabled===true;
   if($("t4Enabled"))$("t4Enabled").checked=CFG.t4_library_enabled!==false;
-  if($("hgdjEnabled"))$("hgdjEnabled").checked=CFG.hgdj_enabled===true;
-  if($("hgdjCacheMb"))$("hgdjCacheMb").value=CFG.hgdj_cache_max_mb??2048;
-  renderHgdjStatus();
   loadZhibo();
   if($("t4Libs"))$("t4Libs").innerHTML=LIBS.filter(x=>x.group==="t4").map(L=>libCardHtml(L,"📡")).join("");
   $("hotInterval").value=Math.round((CFG.hot_refresh_interval||21600)/3600);
@@ -2195,7 +2197,7 @@ function renderLibrary(){
     $("hotLibs").innerHTML=LIBS.filter(x=>x.group==="hot").map(L=>libCardHtml(L,hotIc[catKeyOf(L.title)]||"🔥")).join("");
     $("catLibs").innerHTML=LIBS.filter(x=>x.group==="catalog").map(L=>libCardHtml(L,"🌐")).join("");
     const other=LIBS.filter(x=>x.group!=="hot"&&x.group!=="catalog");
-    const og=$("otherLibs");if(og)og.innerHTML=other.length?other.map(L=>libCardHtml(L,{standalone:"📺",xlib:"💾",hgdj:"🍅"}[L.group]||"📚")).join(""):"<div class=\"muted sm\">暂无独立源库 / 小雅 / 红果短剧。</div>";
+    const og=$("otherLibs");if(og)og.innerHTML=other.length?other.map(L=>libCardHtml(L,{standalone:"📺",xlib:"💾"}[L.group]||"📚")).join(""):"<div class=\"muted sm\">暂无独立源库 / 小雅。</div>";
   }else{
     $("hotLibs").innerHTML=[["movie","🎬","热门电影",c.movie||0],["tv","📺","热门剧集",c.tv||0],["anime","🌸","动漫新番",c.anime||0],["variety","🎤","热门综艺",c.variety||0]]
         .map(([k,ic,t,n])=>`<div class="lib"><div class="ic">${ic}</div><div><div class="t">${t}</div><div class="c">${n} 条</div></div></div>`).join("");
@@ -2238,43 +2240,6 @@ async function saveWelfareCfg(){
     if(r.code===0){Object.assign(CFG,body);toast(body.welfare_library_enabled?"已启用福利库":"已关闭福利库");}
     else{el.checked=!el.checked;toast(r.msg||"保存失败","fail");}
   }catch(e){el.checked=!el.checked;toast("保存失败","fail");}
-}
-let hgdjTimer;
-async function pollHgdj(){
-  if(!$('page-library').classList.contains('active')||!STATUS?.hgdj?.enabled)return;
-  try{
-    const data=await jget('/v/api/ext/status?catalog_only=true',5000);
-    STATUS.hgdj_refresh=data.hgdj_refresh;
-  }catch(err){console.debug('红果进度读取失败',err);}
-  renderHgdjStatus();
-}
-function renderHgdjStatus(){
-  clearTimeout(hgdjTimer);
-  const el=$("hgdjStatus");if(!el)return;
-  const h=(STATUS&&STATUS.hgdj)||null;
-  if(!h){el.textContent="";return;}
-  const e=h.engine||{};
-  const mb=(e.cache_bytes||0)/1048576;
-  const parts=[];
-  parts.push(h.enabled?(e.running?"引擎运行中":"引擎未运行（打开媒体库列表或稍候刷新）"):"已关闭");
-  const progress=STATUS.hgdj_refresh||{};
-  const count=progress.library_total??h.library_total;
-  if(count)parts.push("已缓存 "+count+" 部");
-  const stage={starting:'启动中',cached:'已复用缓存',latest:'获取最新片单',backfill:'后台补充分类',completed:'建库完成',partial:'部分分类未完成，已保留缓存',failed:'建库失败，请检查引擎'}[progress.stage];
-  if(h.enabled&&stage){
-    const fraction=progress.refreshing&&progress.total?` ${progress.done}/${progress.total}`:'';
-    parts.push(`${stage}${fraction} · ${progress.elapsed_seconds} 秒`);
-    if(progress.refreshing&&$('page-library').classList.contains('active'))hgdjTimer=setTimeout(pollHgdj,4000);
-  }
-  parts.push("解密缓存 "+mb.toFixed(0)+" MB / "+(e.cache_files||0)+" 集");
-  if(e.cache_max_mb)parts.push("上限 "+e.cache_max_mb+" MB");
-  if(h.enabled&&!e.node)parts.push("⚠️ 未找到 Node 运行时，可点「一键补装 Node」或在应用中心装 Node.js v24");
-  const ib=$("hgdjInstallNode");if(ib)ib.style.display=e.node?"none":"";
-  const ni=e.node_install||{};
-  if(ni.state==="running")parts.push("Node 补装中："+(ni.detail||""));
-  if(ni.state==="failed")parts.push("⚠️ Node 补装失败："+(ni.detail||""));
-  if(e.last_error)parts.push("⚠️ "+e.last_error);
-  el.textContent=parts.join(" · ");
 }
 async function loadZhibo(){
   const el=$("zhiboStatus");if(!el)return;
@@ -2385,51 +2350,6 @@ async function refreshZhibo(){
   if(r.code===0){toast("直播订阅已刷新");loadZhibo();}
   else toast(r.msg||"刷新失败","fail");
 }
-async function saveHgdjCfg(){
-  const body={hgdj_enabled:$("hgdjEnabled").checked};
-  const r=await jpost("/v/api/ext/config",body);
-  if(r.code===0){Object.assign(CFG,body);toast(body.hgdj_enabled?"已启用红果短剧，正在建库…":"已关闭红果短剧");await loadStatus();renderLibrary();}
-  else{toast(r.msg||"保存失败","fail");$("hgdjEnabled").checked=!body.hgdj_enabled;}
-}
-async function saveHgdjCache(){
-  const v=parseInt($("hgdjCacheMb").value,10);
-  if(Number.isNaN(v)||v<0){toast("缓存上限需为不小于 0 的整数（MB）","fail");return;}
-  const body={hgdj_cache_max_mb:v};
-  const r=await jpost("/v/api/ext/config",body);
-  if(r.code===0){Object.assign(CFG,body);toast("解密缓存上限已保存");await loadStatus();renderLibrary();}
-  else toast(r.msg||"保存失败","fail");
-}
-async function diagnoseHgdj(){
-  const box=$("hgdjDiag");if(box)box.innerHTML='<div class="muted sm">检测中…（含上游列表/剧集/取流实测，约需十几秒）</div>';
-  try{
-    const r=await jpost("/v/api/ext/hgdj/diagnose",{});
-    if(r.code!==0)throw new Error(r.msg||"检测失败");
-    const checks=(r.data||{}).checks||[];
-    const allOk=checks.every(c=>c.ok);
-    if(box)box.innerHTML='<div class="sm" style="font-weight:600;margin-bottom:4px">'
-      +(allOk?"✅ 环境全通":"⚠️ 有未通过项（见下）")+'</div>'
-      +checks.map(c=>'<div class="sm" style="padding:2px 0">'+(c.ok?"✅":"❌")+" <b>"+esc(c.name)+"</b>："+esc(c.detail||"")+"</div>").join("");
-    await loadStatus();renderLibrary();
-  }catch(e){if(box)box.innerHTML='<div class="sm">检测失败：'+esc(e.message)+"</div>";}
-}
-async function installHgdjNode(){
-  if(!confirm("将下载官方 Node.js LTS（约 30MB）到本应用状态目录，不影响系统。继续？"))return;
-  const r=await jpost("/v/api/ext/hgdj/install-node",{});
-  if(r.code!==0){toast(r.msg||"补装启动失败","fail");return;}
-  toast("Node 补装已开始，状态见下方");
-  const timer=setInterval(async()=>{
-    await loadStatus();renderLibrary();
-    const ni=((STATUS&&STATUS.hgdj||{}).engine||{}).node_install||{};
-    if(ni.state!=="running"){clearInterval(timer);
-      toast(ni.state==="done"?("✅ "+(ni.detail||"Node 已就绪")):("⚠️ "+(ni.detail||"补装失败")),ni.state==="done"?"ok":"fail");
-      if(ni.state==="done")diagnoseHgdj();}
-  },3000);
-}
-async function refreshHgdjLib(){
-  const r=await jpost("/v/api/ext/hgdj/refresh",{});
-  if(r.code===0){STATUS.hgdj_refresh=r.data;renderHgdjStatus();}
-  toast(r.code===0?"后台建库中，进度将自动更新":(r.msg||"启动失败"),r.code===0?"ok":"fail");
-}
 function renderAdvanced(){
   if(!CFG)return;
   const set=(id,v)=>{const el=$(id);if(el)el.checked=v!==false;};
@@ -2453,18 +2373,6 @@ async function saveAdvTmdb(){
   if(r.code===0){Object.assign(CFG,body);toast("已保存");markClean($("advTmdbLang"));}
   else toast(r.msg||"保存失败","fail");
 }
-// 保存模型统一：带「保存」按钮的卡片改动后标 dirty（按钮加圆点），
-// 切页时提醒未保存；保存成功（jpost config）自动清除。
-const _dirtyCards=new Set();
-function _cardOf(el){return el&&el.closest?el.closest(".card"):null;}
-function markClean(el){const c=_cardOf(el);if(c){_dirtyCards.delete(c);c.classList.remove("dirty");}}
-document.addEventListener("input",e=>{
-  const c=_cardOf(e.target);if(!c)return;
-  const btn=[...c.querySelectorAll("button")].find(b=>/保存/.test(b.textContent));
-  if(!btn)return;
-  if(e.target.type==="checkbox"&&e.target.hasAttribute("onchange"))return;
-  _dirtyCards.add(c);c.classList.add("dirty");
-});
 async function refreshHot(){
   toast("开始刷新榜单…");
   const r=await jpost("/v/api/ext/hot/refresh",{});
@@ -3195,6 +3103,25 @@ function idjHealthTag(s){
 /* 统一订阅安装列表：idj 插件 + guoapp 模块（已装/可选）合一。
    guoapp 已装模块同在 idj registry，按 key 去重只出一行（guoapp 行）；
    目录里没有的已装 guoapp（订阅已删）以 idj 行兜底显示，不丢管理入口。 */
+function subSourceLabel(r){
+  if(r.sourceName)return "来源："+r.sourceName;
+  if(r.sourceUrl){try{return "来源："+new URL(r.sourceUrl).host;}catch(e){return "来源："+r.sourceUrl;}}
+  if(r.sourceKind==="bundle")return "来源：本地整包导入";
+  if(r.sourceKind==="text")return "来源：粘贴/上传文本导入";
+  if(r.sourceKind==="restore")return "来源：配置导入恢复";
+  return r.installed?"来源未记录":"来源：guoapp 目录";
+}
+function subUpdateLabel(r){
+  const when=r.updateCheckedAt?(" · "+new Date(r.updateCheckedAt*1000).toLocaleString()):"";
+  if(!r.installed)return "目录版本 v"+(r.updateVer||r.version||"?");
+  if(r.updateState==="available")return "有更新 v"+(r.version||"?")+"→v"+(r.updateVer||"?");
+  if(r.updateState==="current")return "已是最新 v"+(r.version||"?")+"（24小时检测"+when+"）";
+  if(r.updateState==="imported")return "已按来源订阅更新至 v"+(r.version||"?")+"（上次导入"+when+"）";
+  if(r.updateState==="check_failed")return "更新检测失败，状态未知"+when;
+  if(r.updateState==="unchecked")return "更新未检测";
+  if(r.updateState==="manual")return "手动导入，无自动更新检测";
+  return "更新状态未知";
+}
 function subRows(){
   const rows=[],guoKeys=new Set();
   GUO_MODS.forEach(m=>{
@@ -3203,14 +3130,22 @@ function subRows(){
       installed:!!m.installed,enabled:!!m.enabled,standalone:!!m.standalone,
       health:m.health||null,version:m.installed?(m.installed_version||""):(m.version||""),
       type:m.id,desc:m.description||"",update:!!m.update_available,
-      updateVer:m.version||"",compat:m.compat||"未实测",live:!!m.live_library,ready:true});
+      updateVer:m.catalog_version||m.version||"",compat:m.compat||"未实测",live:!!m.live_library,ready:true,
+      sourceKind:m.source_kind||"guoapp",sourceName:m.source_name||"",
+      sourceUrl:m.source_url||m.sub_url||"",manifestUrl:m.manifest_url||"",
+      updateState:m.update_state||(m.installed?"unknown":"not_installed"),
+      updateCheckedAt:m.update_checked_at||0});
   });
   IDJ_PLUGS.forEach(x=>{
     if(x.engine==="guoapp"&&guoKeys.has(x.key))return;
-    rows.push({kind:x.engine==="guoapp"?"guoapp":"idj",guoId:null,key:x.key,name:x.name,
+    rows.push({kind:x.engine==="guoapp"?"guoapp":"idj",guoId:x.module_id||null,key:x.key,name:x.name,
       adult:!!x.adult,installed:true,enabled:!!x.enabled,standalone:!!x.standalone,
       health:x.health||null,version:x.version||"",type:x.type||"video",desc:"",
-      update:false,updateVer:"",compat:"",live:false,ready:x.script_ready!==false});
+      update:false,updateVer:"",compat:"",live:false,ready:x.script_ready!==false,
+      sourceKind:x.source_kind||"",sourceName:x.source_name||"",
+      sourceUrl:x.source_url||"",manifestUrl:x.manifest_url||"",
+      updateState:x.update_state||"unknown",
+      updateCheckedAt:x.update_checked_at||0});
   });
   /* 智能排序：已启用且健康（速度升序）最上 → 已启用未探测 →
      已安装未启用 → 已安装失败 → 未安装。刷新/筛选后口径不变，
@@ -3247,11 +3182,10 @@ function subFiltered(){
     if(f==="unhealthy"&&!(r.health&&r.health.ok===false))return false;
     if(f==="standalone"&&!r.standalone)return false;
     if(f==="update"&&!r.update)return false;
-    if(q&&!(r.name+" "+r.type+" "+r.desc).toLowerCase().includes(q))return false;
+    if(q&&!(r.name+" "+r.type+" "+r.desc+" "+subSourceLabel(r)+" "+subUpdateLabel(r)).toLowerCase().includes(q))return false;
     return true;
   });
 }
-function idjFiltered(){return subFiltered().filter(r=>r.installed&&r.key);}
 function renderSubBanner(){
   const el=$("subUpdateBanner");if(!el)return;
   const upd=GUO_MODS.filter(m=>m.update_available);
@@ -3298,7 +3232,7 @@ function renderSubInstall(){
     if(r.installed){
       const tag=r.enabled?'<span class="tag">已启用</span>'
         :'<span class="tag warn">'+(r.ready?'已停用':'脚本未就绪')+'</span>';
-      const healthBtn='<button class="small" style="padding:2px 8px" onclick="subHealthOne(this,\''+r.kind+'\',\''+encodeURIComponent(r.guoId||r.key)+'\')">测健康</button>';
+      const healthBtn='<button class="small" style="padding:2px 8px" onclick="subHealthOne(this,\''+r.kind+'\',\''+encodeURIComponent(r.guoId||r.key)+'\',\''+encodeURIComponent(r.name)+'\')">测健康</button>';
       const soloCb='<label style="display:flex;align-items:center;gap:4px;font-size:12px;cursor:pointer">'
         +'<input type="checkbox" '+(r.standalone?"checked":"")+' onchange="subStandalone(this,\''+encodeURIComponent("idj-"+r.key)+'\')" '
         +'style="width:14px;height:14px;accent-color:var(--accent)"/>独立库</label>';
@@ -3322,6 +3256,7 @@ function renderSubInstall(){
     h+='<div class="subrow"><span>'+esc(r.name)
       +' <span class="tag" style="opacity:.7">'+esc(r.type)+(r.adult?'·A':'')+'</span> '
       +src+' '+ver+' '+upd+' '+solo+' '+compat
+      +'<div class="muted sm" title="'+esc(r.manifestUrl||r.sourceUrl||"")+'">'+esc(subSourceLabel(r))+' · '+esc(subUpdateLabel(r))+'</div>'
       +(r.desc?'<div class="muted sm">'+esc(r.desc)+'</div>':'')
       +'</span><span style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end">'+ctl+'</span></div>';
   });
@@ -3339,20 +3274,28 @@ async function subStandalone(el,encId){
     else{toast(r.msg||"设置失败","fail");el.checked=!el.checked;}
   }catch(e){toast(String(e),"fail");el.checked=!el.checked;}
 }
-async function subHealthOne(btn,kind,encIdent){
+async function subHealthOne(btn,kind,encIdent,encName){
   const ident=decodeURIComponent(encIdent);
+  const name=encName?decodeURIComponent(encName):ident;
+  if(!confirm("单独测健康「"+name+"」？\n已启用且真失败将自动删除（拥堵/超时、未启用不删，保留原因会明示）。"))return;
   btn.disabled=true;const old=btn.textContent;btn.textContent="检测中…";
   try{
     const r=kind==="guoapp"
-      ?await jpost("/v/api/ext/guoapp/health-probe",{ids:[ident]})
-      :await jpost("/v/api/ext/idj/health-probe",{keys:[ident]});
+      ?await jpost("/v/api/ext/guoapp/health-probe",{ids:[ident],delete_failed:true})
+      :await jpost("/v/api/ext/idj/health-probe",{keys:[ident],delete_failed:true});
     if(r.code!==0){toast("健康检测失败："+(r.msg||""),"fail");return;}
     const d=r.data||{};
     const x=(d.results||[])[0];
-    if(x)toast(x.ok?("健康 "+x.ms+"ms"+(x.count!=null?" · "+x.count+" 条":""))
-                   :("不健康 "+x.ms+"ms："+(x.error||"")),x.ok?"ok":"fail");
-    else toast("健康检测无结果（可能被跳过）","fail");
-    await loadSubInstall();
+    const msg=$("idjProbeMsg");
+    let text;
+    if(x&&x.ok)text="健康「"+name+"」"+x.ms+"ms"+(x.count!=null?" · "+x.count+" 条":"");
+    else if(x&&x.deleted)text="已自动删除失败源「"+name+"」："+(x.error||"");
+    else if(x)text="不健康「"+name+"」"+x.ms+"ms："+(x.error||"")+"（"+(x.retain_reason||"未删除")+"）";
+    else text="健康检测无结果「"+name+"」"+(((d.retained||[])[0]||{}).reason?"（"+d.retained[0].reason+"）":"（可能被跳过）");
+    if(msg)msg.textContent=text;
+    toast(text,x&&x.ok?"ok":"fail");
+    await Promise.all([loadStatus(),loadSubInstall()]);
+    if(msg)msg.textContent=text;
   }catch(e){toast("健康检测失败："+String(e),"fail");}
   finally{btn.disabled=false;btn.textContent=old;}
 }
@@ -3393,14 +3336,6 @@ async function idjRemoveSubIdx(i){
   const r=await jpost("/v/api/ext/idj/subscription-remove",{url:s.url});
   if(r.code===0){toast("已删除记录");await loadIdjPlugins();}else toast(r.msg||"删除失败","fail");
 }
-async function idjBulkToggle(on){
-  const keys=idjFiltered().map(s=>s.key);
-  if(!keys.length){toast("当前筛选下没有插件","fail");return;}
-  if(!confirm("确定"+(on?"启用":"停用")+"当前筛选的 "+keys.length+" 个插件？"))return;
-  const r=await jpost("/v/api/ext/idj/bulk-toggle",{keys,enabled:on});
-  if(r.code===0){toast("已"+(on?"启用":"停用")+" "+((r.data||{}).done??keys.length)+" 个");await Promise.all([loadStatus(),loadIdjPlugins()]);}
-  else toast(r.msg||"操作失败","fail");
-}
 let idjProbeTimer;
 function renderIdjProbe(probe={}){
   clearTimeout(idjProbeTimer);
@@ -3411,7 +3346,8 @@ function renderIdjProbe(probe={}){
     idjProbeTimer=setTimeout(pollIdjProbe,2000);
   }else if(probe.state==="completed"){
     msg.textContent=`一键测试完成，正常 ${probe.ok_count} 个，失败 ${probe.fail_count} 个，跳过 ${probe.skipped_count} 个`
-      +(probe.deleted_count!=null?`，已自动删除失败源 ${probe.deleted_count} 个`+(probe.deleted&&probe.deleted.length?"（"+probe.deleted.join("、")+"）":""):"");
+      +(probe.deleted_count!=null?`，已自动删除失败源 ${probe.deleted_count} 个`+(probe.deleted&&probe.deleted.length?"（"+probe.deleted.join("、")+"）":""):"")
+      +(probe.retained&&probe.retained.length?`，保留 ${probe.retained.length} 个（`+probe.retained.slice(0,20).map(x=>x.name+"："+x.reason).join("；")+(probe.retained.length>20?"；等":"")+"）":"");
   }else msg.textContent=probe.state==="failed"?"探测失败，请重试":probe.state==="cancelled"?"探测已取消":"";
 }
 async function pollIdjProbe(){
@@ -3431,7 +3367,7 @@ async function pollIdjProbe(){
   }catch(error){$("idjProbeMsg").textContent="暂时无法读取进度，请刷新列表";$("idjProbeBtn").disabled=false;}
 }
 async function idjHealthProbe(){
-  if(!confirm("一键测试全部已装 idj/guoapp 源？\n测试失败的源将自动删除（sidecar 拥堵/超时、跳过的不删，未安装的不受影响）。"))return;
+  if(!confirm("一键测试全部已装 idj/guoapp 源？\n已启用且真失败的源将自动删除（sidecar 拥堵/超时、未启用、跳过的不删，未安装的不受影响；删了哪些/保留原因完成后明示）。"))return;
   $("idjProbeBtn").disabled=true;
   try{
     const result=await jpost("/v/api/ext/idj/health-probe",{background:true,delete_failed:true});
@@ -3559,17 +3495,19 @@ async function guoHealthProbe(){
   if(btn)btn.disabled=true;
   msg.innerHTML='<span class="muted sm">正在健康检测 '+n+' 个已装模块（逐个跑 home，慢的每个约 15 秒）…</span>';
   try{
-    const r=await jpost("/v/api/ext/guoapp/health-probe",{});
+    const r=await jpost("/v/api/ext/guoapp/health-probe",{delete_failed:true});
     if(r.code!==0){msg.innerHTML='<span class="hint" style="color:var(--danger)">健康检测失败：'+esc(r.msg||"")+"</span>";toast("健康检测失败","fail");return;}
     const d=r.data||{};
     let h="健康检测完成：正常 "+(d.ok_count||0)+" 个，失败 "+(d.fail_count||0)+" 个"
       +((d.skipped||[]).length?"，跳过 "+d.skipped.length+" 个":"");
+    if(d.deleted_count)h+="<br/>已自动删除失败源 "+d.deleted_count+" 个（"+(d.deleted||[]).map(esc).join("、")+"）";
+    if(d.retained&&d.retained.length)h+="<br/>保留 "+d.retained.length+" 个（"+d.retained.map(x=>esc(x.name)+"："+esc(x.reason)).join("；")+"）";
     h+="<br/>"+(d.results||[]).map(x=>x.ok
       ?esc(x.name)+' <span style="color:#0a7">健康 '+x.ms+'ms · home '+x.count+' 条</span>'
-      :esc(x.name)+' <span style="color:var(--danger)">失败 '+x.ms+'ms：'+esc(x.error||"")+"</span>").join("<br/>");
+      :esc(x.name)+' <span style="color:var(--danger)">失败 '+x.ms+'ms：'+esc(x.error||"")+(x.deleted?"（已自动删除）":"（"+esc(x.retain_reason||"未删除")+"）")+"</span>").join("<br/>");
     msg.innerHTML=h;
     toast(d.fail_count?("健康检测："+d.fail_count+" 个不健康"):("健康检测：全部正常"),d.fail_count?"fail":"ok");
-    await Promise.all([loadGuoapp(),loadIdjPlugins()]);
+    await Promise.all([loadStatus(),loadGuoapp(),loadIdjPlugins()]);
   }catch(e){
     msg.innerHTML='<span class="hint" style="color:var(--danger)">健康检测请求失败：'+esc(String(e))+"</span>";
     toast("健康检测请求失败","fail");

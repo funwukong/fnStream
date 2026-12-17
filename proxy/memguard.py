@@ -100,16 +100,28 @@ def _cgroup_usage_mb() -> int:
     return 0
 
 
+_LIMIT_CACHE: tuple[float, int] = (0.0, 0)
+
+
 def limit_mb() -> int:
+    # 修 bug「内存口径热路径同步读proc」：海报/聚合/playlist每次
+    # 写缓存都调 limit_mb，原先每次同步读3-4个/proc文件占事件
+    # 循环；物理/cgroup上限运行期基本不变，缓存60秒。
+    global _LIMIT_CACHE
     env = os.environ.get("FNM_MEM_LIMIT_MB", "").strip()
     if env.isdigit() and int(env) > 0:
         return int(env)
+    now = time.monotonic()
+    if _LIMIT_CACHE[1] and now - _LIMIT_CACHE[0] < 60.0:
+        return _LIMIT_CACHE[1]
     total = _meminfo_mb()
     cg = _cgroup_mb()
     if cg and (not total or cg < total):
         total = cg
     # 读不到（Windows/容器无 /proc）按大内存处理，不误收紧。
-    return total or 4096
+    total = total or 4096
+    _LIMIT_CACHE = (now, total)
+    return total
 
 
 def rss_mb(pid: int | None = None) -> int:
@@ -247,7 +259,9 @@ def stop_watchdog() -> None:
 
 
 def describe() -> dict:
+    # physical/cgroup 双读数并列展示，方便真机核对统一口径取了更紧者
     return {"tier": tier(), "limit_mb": limit_mb(),
+            "physical_mb": _meminfo_mb(), "cgroup_mb": _cgroup_mb(),
             "target_mb": target_mb(), "usage_mb": usage_mb(),
             "rss_mb": rss_mb(), "budgets": dict(_BUDGETS[tier()]),
             "trims": _WATCH["trims"], "registered": sorted(_TRIMS)}

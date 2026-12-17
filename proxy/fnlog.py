@@ -132,5 +132,5 @@ def setup_logging(level: str | None = None) -> None:
         )
         fh.setFormatter(fmt)
         root.addHandler(fh)
-    except Exception:
+    except (OSError, ValueError):  # 文件日志尽力而为，失败不影响启动
         pass

@@ -7,7 +7,8 @@ build.sh 依赖 bash + rsync + sed，Windows 上跑不了；本脚本用纯 Pyth
   1. rsync 拷贝仓库 → stage/app/repo（同样的 exclude 列表）
   2. 移除 spider-runner 的 Android 侧（android/ Dockerfile docker-compose
      android_bridge.py android_pool.py pool.py server.py）
-  3. 移除 proxy/assets/{catvod,guard}
+  3. 移除 proxy/assets/{catvod,guard} 与已移除的红果资产
+     proxy/assets/{hongguo,hongguo-resolver}
   4. 删掉维护者本地配置 proxy/*local.json
   5. 清洗【分发包内】CHANGELOG（tools/sanitize_changelog.py）
   6. 生成 proxy/build_info.py 构建戳
@@ -122,7 +123,9 @@ def main() -> int:
             if p.exists():
                 p.unlink()
 
-    for d in ("proxy/assets/catvod", "proxy/assets/guard"):
+    # 红果模块已移除：引擎/resolver 资产不进 staging（与 build.sh 对齐）。
+    for d in ("proxy/assets/catvod", "proxy/assets/guard",
+              "proxy/assets/hongguo", "proxy/assets/hongguo-resolver"):
         p = stage / "app" / "repo" / d
         if p.exists():
             shutil.rmtree(p)

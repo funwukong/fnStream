@@ -338,7 +338,7 @@ class EarlyReturnTests(unittest.IsolatedAsyncioTestCase):
     async def test_fast_sources_cancel_slow_source(self):
         cancelled = asyncio.Event()
 
-        async def fake_dispatch(client, source, keyword):
+        async def fake_dispatch(client, source, keyword, **kwargs):
             sid = source["id"]
             if sid == "slow":
                 try:
@@ -363,7 +363,7 @@ class EarlyReturnTests(unittest.IsolatedAsyncioTestCase):
     async def test_few_results_wait_for_budget(self):
         cancelled = asyncio.Event()
 
-        async def fake_dispatch(client, source, keyword):
+        async def fake_dispatch(client, source, keyword, **kwargs):
             if source["id"] == "slow":
                 try:
                     await asyncio.sleep(3)

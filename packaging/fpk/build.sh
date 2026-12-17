@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 # 飞流 fnStream FPK 打包：组装骨架 + 项目主体 → fnpack build → dist/*.fpk
-# 用法：packaging/fpk/build.sh [--public] [--stage-only DIR] [--fnpack /path] [--out dist]
+# 用法：packaging/fpk/build.sh [--public] [--stage-only DIR] [--fnpack /path] [--out dist] [--allow-dirty]
 #   --public  公开包：只含通用公开能力（在全功能源码树上会先执行构建期裁剪）
+#   --allow-dirty / FNSTREAM_ALLOW_DIRTY=1  工作树 dirty 时仍打包（测试包专用；
+#     正式打包默认拦截 dirty，避免未提交改动混进正式包且无从追溯。
+#     放行时构建戳 BUILD_DIRTY=True 如实写入包内 build_info.py。
+#     --stage-only 暂存/冒烟不受拦截，本机 stage 后临时 sed 再 fpkpack 的
+#     流程不变；fpkpack.py 直打 dirty 暂存同样需显式放行，见其 --help。）
 set -euo pipefail
 
 FPK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -10,6 +15,7 @@ VERSION="$(head -n1 "${REPO_ROOT}/VERSION" | tr -d '[:space:]')"
 [ -n "${VERSION}" ] || { echo "ERROR: 无法读取 VERSION" >&2; exit 1; }
 
 FNPACK_BIN="${FNPACK:-}"; STAGE=""; STAGE_ONLY=0; OUT_DIR="${REPO_ROOT}/dist"; PUBLIC=0
+ALLOW_DIRTY=0; [ "${FNSTREAM_ALLOW_DIRTY:-}" = "1" ] && ALLOW_DIRTY=1
 PY_FPKPACK="${PY_FPKPACK:-${REPO_ROOT}/packaging/fpk/fpkpack.py}"
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -17,11 +23,32 @@ while [ $# -gt 0 ]; do
     --fnpack) FNPACK_BIN="$2"; shift 2 ;;
     --out) OUT_DIR="$2"; shift 2 ;;
     --public) PUBLIC=1; shift ;;
+    --allow-dirty) ALLOW_DIRTY=1; shift ;;
     *) echo "未知参数: $1" >&2; exit 1 ;;
   esac
 done
 [ -n "${STAGE}" ] || STAGE="${FPK_DIR}/.build/fpk"
 command -v rsync >/dev/null 2>&1 || { echo "ERROR: 需要 rsync" >&2; exit 1; }
+
+# dirty 门禁（2026-12-16）：正式打包前工作树必须干净。未跟踪文件也算
+# dirty（git status --porcelain 含 ??）。非 git 树无法判定，放行并由
+# BUILD_SHA=nogit 自报。拦截发生在 rm -rf 暂存之前，不破坏已有暂存。
+DIRTY_LIST="$(cd "${REPO_ROOT}" && git status --porcelain 2>/dev/null || true)"
+if [ -n "${DIRTY_LIST}" ]; then
+  if [ "${STAGE_ONLY}" -eq 1 ]; then
+    echo "[fpk] WARN: 工作树 dirty，--stage-only 暂存放行（BUILD_DIRTY=True）" >&2
+  elif [ "${ALLOW_DIRTY}" -eq 1 ]; then
+    echo "[fpk] WARN: 工作树 dirty，已显式放行打包（测试包，BUILD_DIRTY=True）" >&2
+    echo "${DIRTY_LIST}" | head -20 >&2
+  else
+    echo "ERROR: 工作树 dirty，拒绝正式打包。未提交/未跟踪改动：" >&2
+    echo "${DIRTY_LIST}" | head -20 >&2
+    echo "正式包请先提交或清理；测试包请显式放行：" >&2
+    echo "  bash packaging/fpk/build.sh --allow-dirty" >&2
+    echo "  FNSTREAM_ALLOW_DIRTY=1 bash packaging/fpk/build.sh" >&2
+    exit 1
+  fi
+fi
 
 rm -rf "${STAGE}"
 mkdir -p "${STAGE}/app/repo" "${STAGE}/app/ui"
@@ -78,6 +105,10 @@ if [ -d "${RUNNER}" ]; then
 fi
 rm -rf "${STAGE}/app/repo/proxy/assets/catvod" \
        "${STAGE}/app/repo/proxy/assets/guard"
+# 红果模块已移除（修 bug「红果模块很卡」）：引擎与 resolver 资产不进包，
+# 源码树保留仅供回退对照，staging 一律删除。
+rm -rf "${STAGE}/app/repo/proxy/assets/hongguo" \
+       "${STAGE}/app/repo/proxy/assets/hongguo-resolver"
 
 # 维护者个人本地配置（含网盘账号）不进任何分发包。
 LOCAL_CFG="local.json"
@@ -113,7 +144,7 @@ BUILD_DIRTY="$(cd "${REPO_ROOT}" && git status --porcelain 2>/dev/null | head -1
 printf '"""构建期生成：管理页自报构建身份用（勿手改）。"""\nBUILD_TIME = %s\nBUILD_SHA = %s\nBUILD_DIRTY = %s\nBUILD_LABEL = f"v%s {BUILD_TIME} {BUILD_SHA}"\n' \
   "'${BUILD_TIME}'" "'${BUILD_SHA}'" "${BUILD_DIRTY}" "${VERSION}" \
   > "${STAGE}/app/repo/proxy/build_info.py"
-echo "[fpk] 构建戳: ${VERSION} ${BUILD_TIME} ${BUILD_SHA}"
+echo "[fpk] 构建戳: ${VERSION} ${BUILD_TIME} ${BUILD_SHA} dirty=${BUILD_DIRTY}"
 
 MANIFEST_VER="$(echo "${VERSION}" | sed -E 's/([0-9]+\.[0-9]+\.[0-9]+).*/\1/')"
 sed "s/@VERSION@/${MANIFEST_VER}/" "${FPK_DIR}/manifest.in" > "${STAGE}/manifest"
@@ -134,7 +165,7 @@ echo "[fpk] 组装完成: ${STAGE} (version=${VERSION})"
 if [ "${USE_PY_FPK}" -eq 1 ]; then
   mkdir -p "${OUT_DIR}"
   FINAL="${OUT_DIR}/fnstream-${VERSION}$([ "${PUBLIC}" -eq 1 ] && echo '-public' || true).fpk"
-  "${PYTHON:-python3}" "${PY_FPKPACK}" --stage "${STAGE}" --out "${FINAL}" --verify
+  FNSTREAM_ALLOW_DIRTY="${ALLOW_DIRTY}" "${PYTHON:-python3}" "${PY_FPKPACK}" --stage "${STAGE}" --out "${FINAL}" --verify
   ( cd "$(dirname "${FINAL}")" && sha256sum "$(basename "${FINAL}")" > "$(basename "${FINAL}").sha256" )
   echo "[fpk] Python fallback 打包完成: ${FINAL}"
   exit 0

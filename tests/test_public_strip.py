@@ -68,3 +68,35 @@ def test_residual_scan_still_catches_real_leak(tmp_path):
 
 
 
+
+
+def test_strip_blocks_marker_with_chinese_suffix():
+    # 2026-12-16：AUTOHEAL/RISK 开标记带中文说明后缀，旧 BLOCK_RE
+    # 要求标签后只能是注释符号，整块漏剥进公开包。现须整段删除，
+    # 且块外初始化（auto_disabled=False 模式）保留。
+    open_a = "# >>> PRIV" + "ATE:AUTOHEAL 探活失败自动禁用（2026-11-13）"
+    close_a = "# <<< PRIV" + "ATE:AUTOHEAL"
+    open_r = "# >>> PRIV" + "ATE:RISK 风险源判定（2026-11-13）"
+    close_r = "# <<< PRIV" + "ATE:RISK"
+    text = (
+        "auto_disabled = False\n"
+        f"{open_a}\nauto_disabled = True\n{close_a}\n"
+        f"{open_r}\ndef source_is_risky(s):\n    return True\n{close_r}\n"
+        "result = auto_disabled\n")
+    new, hit = public_strip.strip_blocks(text)
+    assert hit == {"AUTOHEAL", "RISK"}
+    assert "auto_disabled = True" not in new
+    assert "source_is_risky" not in new
+    assert "auto_disabled = False" in new
+    assert "result = auto_disabled" in new
+
+
+def test_strip_blocks_html_and_js_markers_still_work():
+    # 放宽开标记后缀后，HTML/JS 注释形态仍须命中。
+    text = ("<!-- >>> PRIV" + "ATE:ADULT -->\nsecret\n"
+            "<!-- <<< PRIV" + "ATE:ADULT -->\nkeep = 1\n"
+            "/* >>> PRIV" + "ATE:DDUO */\nsecret2\n"
+            "/* <<< PRIV" + "ATE:DDUO */\nkeep2 = 2\n")
+    new, hit = public_strip.strip_blocks(text)
+    assert hit == {"ADULT", "DDUO"}
+    assert "secret" not in new and "keep = 1" in new and "keep2 = 2" in new

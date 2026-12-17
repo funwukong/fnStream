@@ -57,8 +57,6 @@ WHITELIST = {
     "hls_reg_cache_mb", "poster_cache_mb", "poster_disk_cache_mb",
     "seg_direct_enabled", "seg_direct_hosts",
     "playlist_ttl_vod", "playlist_ttl_live",
-    # 红果剧场：开关/引擎地址（空=内嵌）/解密缓存上限，管理页可写
-    "hgdj_enabled", "hgdj_url", "hgdj_cache_max_mb",
 }
 
 DEDICATED = {
@@ -68,7 +66,7 @@ DEDICATED = {
     "removed_ids",
     # POST /v/api/ext/zhibo/config（直播频道开关/分区/刷新间隔/隐藏失效）
     # + /v/api/ext/zhibo/subscription/*（自定义订阅增删启停）
-    "zhibo_enabled", "zhibo_sections", "zhibo_refresh_hours",
+    "zhibo_enabled",
     "zhibo_hide_dead", "zhibo_subscriptions", "zhibo_direct",
     "zhibo_categories", "zhibo_ua", "zhibo_ua_auto_proxy",
     "zhibo_auto_refresh",
@@ -113,7 +111,7 @@ NOT_WRITABLE = {
     "auto_best_source",
     # 域名自愈备用表：只有 heal 端点读取，无管理端写入口
     "source_domain_backups",
-    # （红果剧场三键已移入 WHITELIST：管理页开关/地址/缓存上限）
+    # （红果已移除：hgdj_* 三键删默认+进 _DEPRECATED，不再分类）
     # TMDB 接口地址为内部默认值，不由管理端改写。
     "tmdb_api_base", "tmdb_image_base",
     # 标题缓存性能调参：无管理端写入口，改动需改代码/默认值
@@ -191,7 +189,10 @@ def test_defaults_fully_classified():
     # 107 → 108：P1-A10 新增 updater_include_prerelease（自更新是否提示预发布版）。
     # 108 → 109：红果剧场内嵌引擎新增 hgdj_cache_max_mb（解密缓存上限）。
     # 117 → 121：直播全局 UA/自动代理/自动刷新/类别迁移标记 4 键
-    assert len(keys) == 121
+    # 121 → 119：删死键 zhibo_sections / zhibo_refresh_hours（无人读，
+    # 老配置经 _DEPRECATED 清除）。
+    # 119 → 116：红果模块移除，删 hgdj_enabled/hgdj_url/hgdj_cache_max_mb。
+    assert len(keys) == 116
     assert WHITELIST & DEDICATED == set()
     assert WHITELIST & NOT_WRITABLE == set()
     assert DEDICATED & NOT_WRITABLE == set()

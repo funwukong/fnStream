@@ -26,7 +26,7 @@ _log = get_logger("posterbadge")
 
 try:
     from PIL import Image, ImageDraw, ImageFont
-except Exception:  # noqa: BLE001
+except (ImportError, OSError):  # 无 Pillow/原生库加载失败时回退原图
     Image = None  # type: ignore
 
 _CACHE: dict[str, bytes] = {}

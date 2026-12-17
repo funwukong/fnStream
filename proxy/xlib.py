@@ -75,10 +75,6 @@ def _bounded_put(d: dict, key, value, cap: int = _XLIB_CACHE_MAX) -> None:
 # 同步阻塞到转存完成（常见 6~25s，4K 原盘偶发更久）。这里给足等待，避免客户端超时。
 _TRANSFER_TIMEOUT = 75.0
 _DPROXY_PORT = 45678     # xiaoya 容器内 STRM/转存代理端口（仅容器内网可达）
-# 小雅镜像 nginx 对 /d/ 的固定放行 sign（/etc/nginx/http.d/default.conf 里写死的
-# target_sign）。带此 sign 的 http://<小雅>:5678/d/<path> 不跳转容器内网，而由
-# AList 直接代理吐流（支持 Range、免登录），正是 TVBox/Emby STRM 的播放形式。
-_STRM_SIGN = "bbcef83496367613d707b65c898f780b"
 
 # 115 网盘 CDN 域名在本机可能被 Clash/代理 TUN 的“伪 IP（198.18/15）”DNS 劫持，
 # 导致直连超时。115 转存直链的 CDN 主机名不固定（cdnfhnfile / cdnfhn208 /
@@ -327,13 +323,6 @@ class XiaoyaLibrary:
     def base(self) -> str:
         return catvod.XIAOYA["server"].rstrip("/")
 
-    def strm_url(self, path: str) -> str:
-        """小雅 TVBox/Emby 同款播放直链：AList 经 nginx 代理 /d/<path>?sign=...
-        直接吐流，冷文件由 AList 保持连接等待转存，热文件 200 直出并支持 Range。
-        全程对外可达、免登录，可直接交给播放器（与 TVBox alist.min.js 一致）。"""
-        q = urllib.parse.quote(path)
-        return f"{self.base()}/d{q}?sign={_STRM_SIGN}"
-
     def _dproxy(self) -> str:
         """小雅 STRM 转存代理基址（容器内 :45678）。该地址是 302 的 Location，
         仅由本插件在 NAS 侧请求，不直接交给客户端，故用容器内网 IP 即可；
@@ -537,10 +526,6 @@ class XiaoyaLibrary:
                 "utf-8", "ignore"))
         return resp, client
 
-    def invalidate_raw(self, path: str) -> None:
-        """直链失效时清缓存，下次重新转存/签名。"""
-        self._raw_cache.pop(path, None)
-
     async def show_files(self, show: dict) -> list[str]:
         """播放时懒取一部剧的视频文件（本层 + 季目录），带短缓存。"""
         sid = show.get("id", "")
@@ -697,13 +682,6 @@ class XiaoyaLibrary:
                     return it
         return None
 
-    def _cat_of_show(self, show_id: str) -> Optional[str]:
-        for cid, idx in self._idx.items():
-            idx.load()
-            if show_id in idx.seen:
-                return cid
-        return None
-
     def by_guid(self, guid: str) -> Optional[dict]:
         """影片 guid 反查 {cat, show}；扫描各大类（首次加载后内存命中）。"""
         if not guid:
@@ -714,9 +692,6 @@ class XiaoyaLibrary:
                 if show_guid(it["id"]) == guid:
                     return {"cat": cid, "show": it}
         return None
-
-    def show_by_ep_guid(self, guid: str) -> Optional[dict]:
-        return self.by_guid(guid)
 
     def ensure_build(self, cat_id: str) -> None:
         """已禁用任何自动后台建库（含点进分类触发）。

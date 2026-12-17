@@ -47,7 +47,7 @@ def _entry_bytes(rec: dict) -> int:
     try:
         return len(json.dumps(rec, ensure_ascii=False,
                               separators=(",", ":")).encode("utf-8"))
-    except Exception:
+    except (TypeError, ValueError):  # 不可序列化/循环引用/编码失败
         return 0
 
 

@@ -127,10 +127,6 @@ def hidden_libs() -> set[str]:
         return set()
 
 
-def is_hidden(key: str) -> bool:
-    return key in hidden_libs()
-
-
 def set_hidden(key: str, hidden: bool) -> tuple[bool, str]:
     """设置某库的全局显隐（管理员级，不分账号）。非法库键拒绝。"""
     if not normalize_key(key):

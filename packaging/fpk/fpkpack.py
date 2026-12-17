@@ -262,13 +262,38 @@ def build_fpk(stage: Path, manifest_text: str, out_path: Path) -> Path:
     return out_path
 
 
+def stage_build_dirty(stage: Path) -> bool:
+    """暂存树 build_info.py 是否标记 BUILD_DIRTY=True（组装时工作树 dirty）。
+
+    build_info 缺失/不可读按 False 处理：stage 后临时 sed 的本机流程
+    （源码干净、只改暂存副本）不被误拦；源码 dirty 组装出的暂存则
+    必须显式放行才能直打成包（2026-12-16 dirty 门禁）。
+    """
+    bi = stage / "app" / "repo" / "proxy" / "build_info.py"
+    try:
+        text = bi.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return bool(re.search(r"^BUILD_DIRTY\s*=\s*True\b", text, re.M))
+
+
 def main() -> int:
     import argparse
     ap = argparse.ArgumentParser(description="纯 Python fpk 打包器（arm64 可用）")
     ap.add_argument("--stage", required=True, help="build.sh 组装的暂存目录")
     ap.add_argument("--out", required=True, help="输出 .fpk 路径")
     ap.add_argument("--verify", action="store_true", help="打包后自校验")
+    ap.add_argument("--allow-dirty", action="store_true",
+                    help="暂存树 BUILD_DIRTY=True 时仍打包（测试包专用；"
+                         "或设 FNSTREAM_ALLOW_DIRTY=1）")
     args = ap.parse_args()
+    if stage_build_dirty(Path(args.stage).resolve()) and not (
+            args.allow_dirty
+            or os.environ.get("FNSTREAM_ALLOW_DIRTY") == "1"):
+        print("ERROR: 暂存树由 dirty 工作树组装（BUILD_DIRTY=True），"
+              "拒绝正式打包。测试包请显式放行：--allow-dirty 或 "
+              "FNSTREAM_ALLOW_DIRTY=1", file=sys.stderr)
+        return 1
 
     stage = Path(args.stage).resolve()
     out = Path(args.out).resolve()

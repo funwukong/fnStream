@@ -45,7 +45,7 @@ import features
 try:
     import build_info as _build_info
     BUILD_LABEL = getattr(_build_info, "BUILD_LABEL", "dev")
-except Exception:  # noqa: BLE001
+except ImportError:  # 源码树无 build_info.py 时为开发版
     BUILD_LABEL = "dev"
 import providers
 import netutil
@@ -249,6 +249,10 @@ def _self_url(url: str) -> str:
 _AGG_CACHE: dict[str, tuple[float, list]] = {}
 _AGG_INFLIGHT: dict[str, asyncio.Future] = {}
 AGG_CACHE_TTL = 180
+# 空结果短 TTL（全面分析第一批④）：聚合空结果多为源站瞬时抖动/慢源
+# 被预算截断的假阴性，缓存 180s 会让同名搜索三分钟内一直无结果。
+# 空结果只缓存 20s（仍挡住连点扇出），非空不变 180s。
+AGG_CACHE_EMPTY_TTL = 20
 _AGG_CACHE_MAX = 800
 _AGG_CACHE_MAX_BYTES = 128 * 1024 * 1024  # 128MB：800 条 × 10 剧集重 brief
 # 最坏 897MB；字节上限兜底。128MB 可容数百次典型搜索（重 brief 约 112KB/条
@@ -341,7 +345,8 @@ def trim_search_caches(level: int = 1) -> int:
     dropped = 0
     now = _monotonic()
     for key, (ts, _val) in list(_AGG_CACHE.items()):
-        if now - float(ts) >= AGG_CACHE_TTL:
+        ttl = AGG_CACHE_TTL if _val else AGG_CACHE_EMPTY_TTL
+        if now - float(ts) >= ttl:
             _agg_cache_drop(key)
             dropped += 1
     try:
@@ -432,9 +437,29 @@ def standalone_source_of(lib_guid: str, _ctx=None) -> str | None:
 # HGDJ（红果短剧）：库根节点可收藏与否由 is_hgdj_series 判定；供 mediadb/mdb/item
 # 分支与 play_play 用。
 def hgdj_enabled() -> bool:
-    # 官方路线：红果走 CMS 源 + 独立库，自建虚拟库入口停用；
-    # 引擎开关仍由 hgdjmod.enabled() 管（管理页红果卡）。
+    # 修 bug「红果模块很卡」：红果模块整体移除
+    # （features.HONGGUO=False），虚拟库/详情/搜索/播放入口全关。
     return False
+
+
+def _hongguo_standalone_count() -> int:
+    """红果独立库实际条数，绝不报 catalog 占位估算。
+
+    红果 resolver 分类页不报 pagecount，catalog.total 按
+    MAX_PAGES 兜底（250 页×20×2 类=10000 虚数）。引擎片单已
+    载入时报实际片单数；未载入（引擎关/冷启动）报已物化
+    dense 条数，未物化为 0——库卡显 0/无计数也比 10000 虚数
+    强，用户点进去列表照常深翻物化。
+    """
+    if not features.HONGGUO:
+        return 0  # 红果已移除：计数恒 0，不 kick、不读 dense
+    n = hgdjmod.total()
+    if n > 0:
+        return n
+    if hgdjmod.enabled():
+        hgdjmod.kick_refresh()
+    return sum(catalog.dense_count(c, "hongguo")
+               for c, _t, _m in catalogmod.CATALOG_CATEGORIES)
 
 
 
@@ -442,7 +467,11 @@ def hgdj_enabled() -> bool:
 
 
 def standalone_sources_active() -> list[dict]:
-    out = [s for s in config.enabled_sources() if s.get("standalone")]
+    # 红果已移除：存量配置回流的红果源（id/kind=hongguo 或 api 含
+    # hongguo_web/18821）不进独立库；idj/guoapp 红果插件不受影响。
+    out = [s for s in config.enabled_sources()
+           if s.get("standalone")
+           and not features.hongguo_source_blocked(s)]
     # 直播无内置频道：关闭或无可用自定义订阅频道时不显示空库卡片。
     if any(s.get("kind") == "zhibo" for s in out):
         show = False
@@ -584,23 +613,68 @@ def _zhibo_active() -> bool:
         return False
 
 
+# briefs 版本缓存：键同 providers.zhibo_titles（数据版本/订阅/
+# enabled/hide_dead/categories/全局UA/direct/ua_auto_proxy/
+# overview 分钟）。命中时不重建 titles、不再 remember_titles
+# 持锁逐条深比较+重建索引；刷新到期检查每次仍照常做。
+_ZHIBO_BRIEFS_LOCK = threading.Lock()
+_ZHIBO_BRIEFS_CACHE: dict = {"key": None, "briefs": [], "store_refs": ()}
+
+
+def _copy_zhibo_brief(brief: dict) -> dict:
+    """brief 隔离拷贝：顶层/lines/集 dict/locator 改动不污染缓存与 store。"""
+    out = dict(brief)
+    lines = brief.get("lines")
+    if isinstance(lines, dict):
+        out["lines"] = {name: [dict(ep) for ep in eps]
+                        for name, eps in lines.items()}
+    locator = brief.get("locator")
+    if isinstance(locator, dict):
+        out["locator"] = dict(locator)
+        if isinstance(out["locator"].get("origins"), list):
+            out["locator"]["origins"] = list(out["locator"]["origins"])
+    if isinstance(brief.get("ep_durations"), dict):
+        out["ep_durations"] = dict(brief["ep_durations"])
+    return out
+
+
 def _zhibo_briefs() -> list[dict]:
     """频道 brief 列表（落 store，播放/收藏走现有链路）。无数据时后台拉取。
 
     全失效频道被隐藏时 titles 也为空，但已有缓存数据就不反复触发
-    刷新（等定时/手动刷新）。
+    刷新（等定时/手动刷新）。同版本重复调用走 briefs 缓存，
+    只做刷新到期检查与隔离拷贝。
     """
     import zhibo as _zb
     _sync_guoapp_live_source()
-    titles = providers.zhibo_titles()
-    if not titles:
+    with _ZHIBO_BRIEFS_LOCK:
+        key = _zb.titles_cache_key()
+        cached = _ZHIBO_BRIEFS_CACHE
+        # store 里的 brief 被剪枝/清空/替换时缓存不能独活：逐条
+        # 身份校验（O(频道数) 字典查找），失效则重新 remember。
+        if cached["key"] == key and all(
+                store.get_title_by_guid(b["guid"]) is ref
+                for b, ref in zip(cached["briefs"],
+                                  cached["store_refs"])):
+            briefs = cached["briefs"]
+        else:
+            titles = providers.zhibo_titles()
+            if titles:
+                remembered = store.remember_titles(titles)
+                briefs = [_copy_zhibo_brief(b) for b in remembered]
+                store_refs = tuple(remembered)
+            else:
+                briefs, store_refs = [], ()
+            _ZHIBO_BRIEFS_CACHE.update(
+                {"key": key, "briefs": briefs, "store_refs": store_refs})
+    if not briefs:
         if not _zb.has_cached_data() or _zb.subscriptions_due():
             _zhibo_kick_refresh()
         return []
     if _zb.subscriptions_missing_data() or (
             _zb.auto_refresh() and _zb.subscriptions_due()):
         _zhibo_kick_refresh()
-    return store.remember_titles(titles)
+    return [_copy_zhibo_brief(b) for b in briefs]
 
 
 _ZHIBO_REFRESHING = False
@@ -1237,20 +1311,6 @@ def _instant_stream_response(mg: str):
                          "data": _instant_stream_payload(mg)})
 
 
-def hot_cat_title(cat: str) -> str:
-    for c, title, _ in HOT_CATEGORIES:
-        if c == cat:
-            return title
-    return HOT_DEFAULT_TITLE
-
-
-def hot_cat_category(cat: str) -> str:
-    for c, _, mdbcat in HOT_CATEGORIES:
-        if c == cat:
-            return mdbcat
-    return "Mix"
-
-
 def is_hot_guid(guid: str) -> bool:
     return guid in HOT_GUID_CAT or guid == HOT_LEGACY_GUID
 
@@ -1322,11 +1382,26 @@ async def _pan_cache_cleanup_once(force: bool = False) -> dict:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # 修 bug「卡死无堆栈无法定位」：注册SIGUSR1堆栈转储，看门狗
+    # 判定卡死杀进程前先发此信号，日志留下各线程堆栈定责。
+    try:
+        import faulthandler as _fh
+        import signal as _signal
+        _fh.register(_signal.SIGUSR1, all_threads=True, chain=False)
+    except (ImportError, OSError, RuntimeError, ValueError):
+        _log.debug("faulthandler register failed", exc_info=True)
     app.state.up = httpx.AsyncClient(
         transport=httpx.AsyncHTTPTransport(uds=UPSTREAM_SOCK),
         timeout=httpx.Timeout(120), trust_env=False)
     app.state.ext = httpx.AsyncClient(
-        timeout=httpx.Timeout(30), trust_env=False, follow_redirects=True)
+        timeout=httpx.Timeout(30), trust_env=False, follow_redirects=True,
+        limits=httpx.Limits(max_connections=200,
+                            max_keepalive_connections=60,
+                            keepalive_expiry=30.0))
+    # 海报专用连接池（借鉴上游 poster_http）：与播放/预热/建库的 ext 池
+    # 隔离，32 连接/keepalive 32/存活 300s，见 poster_proxy 常量说明。
+    import poster_proxy as _poster_pool_mod
+    app.state.poster = _poster_pool_mod.make_poster_client()
     app.state.stop_hot = asyncio.Event()
     catalog.set_task_registrar(lambda coro, *, name: _managed_task(coro, name=name))
     # 小内存限额（上游 1.4.14）：注册可裁缓存回调 + 看门狗；normal 档
@@ -1335,12 +1410,21 @@ async def lifespan(app: FastAPI):
         import memguard as _mg
         _mg.register("catalog", catalog.trim_memory)
         _mg.register("search_cache", trim_search_caches)
+        import poster_proxy as _pp
+        _mg.register("poster", _pp.trim_poster_caches)
+        import hls_race as _hr
+        _mg.register("playlist", _hr.trim_playlist_caches)
+        import segprefetch as _sp
+        _mg.register("seg_prefetch", _sp.trim_cache)
+        # 搜索/建库/翻页长驻池（netutil）：内存压力时关池释放空闲连接
+        _mg.register("source_pools", netutil.trim_pooled_clients)
         _mg.start_watchdog()
         _log.info("memory guard ready: %s", _mg.describe())
     except (ImportError, AttributeError, RuntimeError, OSError) as exc:
         _log.warning("memory guard unavailable: %s", exc)
-    if hgdjmod.enabled():
-        hgdjmod.kick_refresh()
+    # 红果已移除：启动时 kick 一次仅清理旧版残留引擎孤儿进程
+    # （kick_refresh 已是 no-op 建库），不停掉它会继续占 CPU。
+    hgdjmod.kick_refresh()
     app.state.hot_task = _managed_task(_hot_worker(app), name="hot-worker")
     # 重启后后台预热热门四库首屏（纯 CMS 冠军线），消除冷启动首批片慢/无线路
     app.state.startup_warm = _managed_task(startup_prewarm_hot(), name="startup-prewarm")
@@ -1384,7 +1468,7 @@ async def lifespan(app: FastAPI):
                 try:
                     interval_h = max(1, min(72,
                                             int(config.read("auto_cache_clear_hours", 6))))
-                except Exception:
+                except (TypeError, ValueError, OverflowError):
                     pass
                 interval_s = interval_h * 3600
                 if bool(config.read("auto_cache_clear_enabled", True)):
@@ -1415,7 +1499,7 @@ async def lifespan(app: FastAPI):
                     await asyncio.wait_for(
                         catalog.refresh_routes(config.enabled_sources(),
                                                force=True),
-                        timeout=600)
+                        timeout=catalogmod.REFRESH_FULL_WAIT_TIMEOUT)
                     rebuilt = True
                 except Exception:  # noqa: BLE001
                     _log.info("auto cache clear: catalog rebuild failed/timeout, "
@@ -1562,6 +1646,14 @@ async def lifespan(app: FastAPI):
         await t4_media.metadata.close()
         await app.state.up.aclose()
         await app.state.ext.aclose()
+        _poster_client = getattr(app.state, "poster", None)
+        if _poster_client is not None:
+            await _poster_client.aclose()
+        # 搜索/建库/翻页长驻池关机真关闭（租约 aclose 只归还不关池）
+        try:
+            await netutil.close_pooled_clients()
+        except (RuntimeError, OSError, ValueError):
+            _log.debug("source pools close failed", exc_info=True)
         # 关闭前把防抖未落盘的在线资源缓存同步写一次（issue #42 异步落盘配套）
         try:
             await asyncio.to_thread(store.close)
@@ -1576,6 +1668,27 @@ async def lifespan(app: FastAPI):
 # 只限流、不多发请求，不放大对源站的压力。
 HOT_PREWARM_CONCURRENCY = 4
 HOT_PREWARM_BUDGET_SECONDS = 120.0
+# 修 bug「打开影视卡死崩溃-启动预热双路重叠饿死事件循环」：
+# startup_prewarm_hot（启动+8s）与 _hot_worker（启动+4s、每300s）
+# 原先各跑一份分类预热，叠加建库探测/独立库深翻/健康探测把单
+# worker 事件循环饿死到 healthz 连续6次无响应被看门狗杀、重启后
+# 预热再重演成环（2026-12-17真机日志15:03/15:08/15:31/15:35）。
+# 全局预热门：同一时刻只跑一轮预热，后到者直接跳过（预热是
+# 锦上添花，丢一轮无害，下轮300s再试），不排队叠加。
+_PREWARM_ACTIVE = False
+
+
+def _prewarm_try_acquire() -> bool:
+    global _PREWARM_ACTIVE
+    if _PREWARM_ACTIVE:
+        return False
+    _PREWARM_ACTIVE = True
+    return True
+
+
+def _prewarm_release() -> None:
+    global _PREWARM_ACTIVE
+    _PREWARM_ACTIVE = False
 
 
 async def _prewarm_catalog(budget: float = HOT_PREWARM_BUDGET_SECONDS) -> None:
@@ -1583,7 +1696,19 @@ async def _prewarm_catalog(budget: float = HOT_PREWARM_BUDGET_SECONDS) -> None:
 
     每类仍是 get_window(cat, 0, 22) + 25s 单类超时；整轮再加总预算，
     超时后未完成的分类直接取消、本轮已预热的分类保留，下轮再试。
+    修 bug「打开影视卡死崩溃-启动预热双路重叠」：已有预热在跑
+    （启动预热或上一轮）时整轮跳过，不与之叠加抢事件循环。
     """
+    if not _prewarm_try_acquire():
+        _log.info("catalog prewarm skipped: another prewarm active")
+        return
+    try:
+        await _prewarm_catalog_inner(budget)
+    finally:
+        _prewarm_release()
+
+
+async def _prewarm_catalog_inner(budget: float) -> None:
     sem = asyncio.Semaphore(HOT_PREWARM_CONCURRENCY)
 
     async def warm_one(cat: str) -> None:
@@ -1632,10 +1757,15 @@ async def startup_prewarm_hot() -> None:
         await asyncio.sleep(8)
         if not bool(config.read("linepredict_enabled",True)):
             return
+        # 修 bug「打开影视卡死崩溃-启动预热双路重叠」：启动预热
+        # 全程占预热门，_hot_worker 的分类预热轮次自动跳过让路。
+        if not _prewarm_try_acquire():
+            _log.info("startup prewarm skipped: another prewarm active")
+            return
         try:
             if catalog.routes_stale():
                 await asyncio.wait_for(
-                    catalog.refresh_routes(config.enabled_sources()), timeout=90)
+                    catalog.refresh_routes(config.enabled_sources()), timeout=catalogmod.REFRESH_WAIT_TIMEOUT)
                 _log.info("startup catalog routes refreshed (on-demand mode)")
             # 预热海量库各分类首页到 dense 缓存：TV/盒子/安卓启动会并发拉取多个媒体库，
             # 未预热时每个 catalog 首页（客户端首屏 page_size=72，约 4 个 CMS 分页）都要
@@ -1688,6 +1818,8 @@ async def startup_prewarm_hot() -> None:
             raise
         except Exception:
             _log.info("startup catalog routes warm skipped", exc_info=True)
+        finally:
+            _prewarm_release()
     except asyncio.CancelledError:
         raise
     except Exception:
@@ -1714,7 +1846,7 @@ async def _hot_worker(app: FastAPI):
             try:
                 await asyncio.wait_for(
                     catalog.refresh_routes(config.enabled_sources()),
-                    timeout=90)
+                    timeout=catalogmod.REFRESH_WAIT_TIMEOUT)
             except Exception as exc:
                 _log.warning("catalog routes failed: %s", exc)
         # 预热海量四库首屏：首次打开现抓多源页面要 6~19s，超过客户端等待就会
@@ -1838,8 +1970,9 @@ async def _access(request: Request, call_next):
         # 这里收敛为同构 code=-1 JSON（HTTP 200），页面能正常渲染提示。
         if not _pth.startswith(_SAFE_ERROR_PATHS):
             raise
-        _log.warning("virtual library handler failed: %s %s err=%s",
-                     request.method, _pth, exc)
+        _log.warning(
+            "virtual library handler failed: %s %s err=%s: %s",
+            request.method, _pth, type(exc).__name__, exc)
         resp = JSONResponse(_safe_error_payload(_pth), status_code=200)
     finally:
         if _hist_tokens is not None:
@@ -1851,13 +1984,20 @@ async def _access(request: Request, call_next):
         query = _diagnostic_query(request)
         elapsed_ms = int((time.monotonic() - started) * 1000)
         # 慢请求 / 错误每次记 info；其余每 100 次采样 1 条 info，剩下记 debug。
-        _emit = (_log.info if (elapsed_ms >= _ACCESS_SLOW_MS
+        # 修 bug「起播无阶段耗时无法验收」：main/seg/preset 不采样
+        # （占位 200 又快又成功，采样下完全不可见），并带占位标记；
+        # 分段耗时见 hls_race 的 play_stage 日志。
+        _is_play_path = p.endswith(("/main.m3u8", "/preset.m3u8", "/seg"))
+        _emit = (_log.info if (_is_play_path
+                               or elapsed_ms >= _ACCESS_SLOW_MS
                                or resp.status_code >= 400
                                or _sampled_log("access"))
                  else _log.debug)
-        _emit("%s %s -> %s client=%s elapsed_ms=%d", request.method,
+        _ph = 1 if resp.headers.get("X-fnmedia-Placeholder") else 0
+        _emit("%s %s -> %s client=%s elapsed_ms=%d placeholder=%d",
+              request.method,
               (p + ("?" + query if query else ""))[:120],
-              resp.status_code, _client_of(request).label, elapsed_ms)
+              resp.status_code, _client_of(request).label, elapsed_ms, _ph)
     _live_record(request, resp.status_code, p)
     return resp
 
@@ -1984,7 +2124,7 @@ def _live_record(request: Request, status: int, path: str) -> None:
             if status in (502, 504):
                 try:
                     fnerr = resp.headers.get("X-Fnmedia-Error") or ""
-                except Exception:
+                except AttributeError:
                     fnerr = ""
                 if fnerr:
                     note = f"{note}（{fnerr}）"
@@ -2004,6 +2144,17 @@ def ext_client(req: Request) -> httpx.AsyncClient:
     return req.app.state.ext
 
 
+def poster_client(req: Request) -> httpx.AsyncClient | None:
+    """海报专用池 client；未跑 lifespan 时回退 ext 池，再不行回 None
+    （ext_get_retry 见 None 自行取 ext 池；单测假 request 无 app）。"""
+    state = getattr(getattr(req, "app", None), "state", None)
+    client = getattr(state, "poster", None)
+    # 已关闭的专用池（lifespan 退出后残留引用）回退 ext，不拿死池抓图
+    if client is not None and not getattr(client, "is_closed", False):
+        return client
+    return getattr(state, "ext", None)
+
+
 # 源站/CDN 偶发抖动（keep-alive 失效、瞬时 5xx/429、读超时）在长视频播放中必然出现。
 # 一次失败就给播放器 502 会表现为“播到一半弹出播放出错”。所有外站 GET
 # （m3u8、分片、密钥、直链）统一走带退避的重试。
@@ -2013,12 +2164,15 @@ _RETRIABLE_EXC = (httpx.TimeoutException, httpx.TransportError)
 
 async def ext_get_retry(req: Request, url: str, headers: dict | None = None,
                         *, tries: int = 3, timeout: float | None = 20.0,
-                        deadline: float | None = None):
+                        deadline: float | None = None,
+                        client: httpx.AsyncClient | None = None):
     """带重试的外站 GET。成功（2xx/3xx 或不可重试状态码）即返回；网络异常或
     可重试状态码指数退避后重试，最后一次把原始响应/异常交给调用方。
     deadline：loop.time() 绝对时间戳（2A/P1-D5）；到点即停，不再发起新尝试，
-    每次尝试的超时取 min(timeout, 剩余时间)，总耗时封顶。"""
-    client = ext_client(req)
+    每次尝试的超时取 min(timeout, 剩余时间)，总耗时封顶。
+    client：指定连接池（如海报专用池）；缺省走 ext 池，口径不变。"""
+    if client is None:
+        client = ext_client(req)
     last_exc: Exception | None = None
     r = None
     loop = asyncio.get_running_loop()
@@ -2244,7 +2398,9 @@ async def _aggregate_briefs(keyword: str, maxn: int | None = None,
     loop = asyncio.get_running_loop()
     _hit = None if refresh else _AGG_CACHE.get(cache_key)
     if _hit:
-        if (_monotonic() - _hit[0]) < AGG_CACHE_TTL:
+        # 空结果短 TTL：假阴性 20s 后即可重搜，非空仍 180s
+        _ttl = AGG_CACHE_TTL if _hit[1] else AGG_CACHE_EMPTY_TTL
+        if (_monotonic() - _hit[0]) < _ttl:
             # 真 LRU：命中即移到队尾（pop 后重插，O(1)），下次超限先淘汰别人
             _AGG_CACHE[cache_key] = _AGG_CACHE.pop(cache_key)
             return [dict(b) for b in _hit[1]]
@@ -2266,12 +2422,9 @@ async def _aggregate_briefs(keyword: str, maxn: int | None = None,
             keyword, maxn, fast_only, timeout, include_t4=include_t4,
             visible=visible, early_min_wait=early_min_wait,
             early_min_results=early_min_results, exclude_fast=exclude_fast)
-        # remember_merged 幂等：命中缓存路径也已入库，这里再确保 store 有这些 brief
-        try:
-            store.remember_merged(result)
-        except Exception:
-            _log.debug("_aggregate_briefs failed", exc_info=True)
-            pass
+        # 入库只在 __aggregate_briefs_inner 末尾做一次（remember_merged
+        # 返回值即 result）；旧实现这里再 remember 一遍，同一批 brief
+        # 重复走索引/脏标记。缓存命中路径不入库（首次聚合已入库）。
         _agg_cache_put(cache_key, result)
         if not fut.done():
             fut.set_result(result)
@@ -2519,8 +2672,10 @@ async def online_search(keyword: str, client: httpx.AsyncClient,
 
         def visible(title, _ctx=ctx):
             try:
-                return libfiltermod.brief_visible(
-                    inj.brief_of(title), _ctx.can_open_key)
+                # 只判归属不建完整 brief（每条到达标题都判，见
+                # libfilter.title_visible）；判定口径与 brief_of 后
+                # brief_visible 一致，成人源排除口径不变。
+                return libfiltermod.title_visible(title, _ctx.can_open_key)
             except Exception:
                 _log.debug("visible failed: title=%s", title, exc_info=True)
                 return False
@@ -2748,7 +2903,7 @@ def _brief_line_flags(brief: dict) -> tuple[str, int | None, set]:
 # 向注入层提供海报角标（网盘名 + 健康等级），使所有 search_item 路径统一生效
 try:
     inj.set_badge_provider(lambda b: _brief_line_flags(b)[:2])
-except Exception:  # noqa: BLE001
+except AttributeError:  # 旧注入层无此注册口时跳过角标
     pass
 
 
@@ -2819,7 +2974,7 @@ def _line_speed_badge(line: str) -> str:
 # 向注入层提供速度角标文本，使 search_item 的标题后缀统一生效。
 try:
     inj.set_speed_badge_provider(lambda b: _brief_speed_badge(b))
-except Exception:  # noqa: BLE001
+except AttributeError:  # 旧注入层无此注册口时跳过角标
     pass
 
 
@@ -3457,8 +3612,18 @@ def _favorite_viewable(request: Request, rec: dict, _ctx=None) -> bool:
 #    触发一次刷新（单飞 + 60s 冷却，防失败时反复打豆瓣）。
 _MEDIADB_CARD_BUDGET_S = 0.8
 _MEDIADB_LIST_CACHE_TTL_S = 5.0
+# SWR（全面分析第一批⑦）：新鲜期 5s 直回；过期后 30s 内先回旧卡片、
+# 后台单飞刷新（下次请求即新），首页不再每 5s 有一请求同步等构造；
+# 超过 stale 窗口才同步构造。配置变更靠 revision 入键立即换键，
+# 旧键 stale 不会被误用，SWR 不延迟配置生效。
+_MEDIADB_LIST_CACHE_STALE_S = 30.0
 _MEDIADB_LIST_CACHE_MAX = 64
 _MEDIADB_LIST_CACHE: dict[tuple, tuple[float, dict]] = {}
+_MEDIADB_REFRESHING: set[tuple] = set()  # 后台刷新单飞键集
+# 修 bug「mediadb SWR刷新失败无冷却反复构造」：失败后同键60s内
+# 不再后台刷新，避免构造快速失败时每次库列表请求都重起一轮。
+_MEDIADB_REFRESH_FAIL: dict[tuple, float] = {}
+_MEDIADB_REFRESH_FAIL_COOLDOWN_S = 60.0
 _CHART_KICK_COOLDOWN_S = 60.0
 _chart_kick_last = float("-inf")  # monotonic 可能是开机后小值，不能用 0
 
@@ -3466,10 +3631,10 @@ _chart_kick_last = float("-inf")  # monotonic 可能是开机后小值，不能�
 _MEDIADB_CFG_KEYS = (
     "hot_library_enabled", "catalog_library_enabled",
     "welfare_library_enabled", "pan_lib_enabled", "zhibo_enabled",
-    "hgdj_enabled", "t4_library_enabled",
+    "t4_library_enabled",
     "lib_hidden", "lib_order", "lib_placement", "lib_anchor",
     "acl_default_visible", "pinned_libs",
-    "zhibo_subscriptions", "zhibo_sections", "zhibo_categories",
+    "zhibo_subscriptions", "zhibo_categories",
     "zhibo_hide_dead", "zhibo_direct", "zhibo_ua",
     "zhibo_ua_auto_proxy", "zhibo_auto_refresh",
 )
@@ -3515,17 +3680,37 @@ def _mediadb_list_cache_get(key: tuple) -> dict | None:
     if hit is None:
         return None
     ts, value = hit
-    if time.monotonic() - ts >= _MEDIADB_LIST_CACHE_TTL_S:
-        _MEDIADB_LIST_CACHE.pop(key, None)
+    age = time.monotonic() - ts
+    if age >= _MEDIADB_LIST_CACHE_TTL_S:
+        # 过期：stale 窗口内保留旧值供 SWR 先回旧，超窗才删
+        if age >= (_MEDIADB_LIST_CACHE_TTL_S
+                   + _MEDIADB_LIST_CACHE_STALE_S):
+            _MEDIADB_LIST_CACHE.pop(key, None)
         return None
     # 深拷贝出缓存：合并步骤与调用方不得改到缓存里的卡片。
+    return copy.deepcopy(value)
+
+
+def _mediadb_list_cache_get_stale(key: tuple) -> dict | None:
+    """SWR 读：过期但仍在 stale 窗口内返回旧值（深拷贝），否则 None。
+
+    新鲜命中仍走 _mediadb_list_cache_get；本函数只供过期先回旧。"""
+    hit = _MEDIADB_LIST_CACHE.get(key)
+    if hit is None:
+        return None
+    ts, value = hit
+    if time.monotonic() - ts >= (_MEDIADB_LIST_CACHE_TTL_S
+                                 + _MEDIADB_LIST_CACHE_STALE_S):
+        _MEDIADB_LIST_CACHE.pop(key, None)
+        return None
     return copy.deepcopy(value)
 
 
 def _mediadb_list_cache_put(key: tuple, value: dict) -> None:
     now = time.monotonic()
     expired = [k for k, (ts, _v) in _MEDIADB_LIST_CACHE.items()
-               if now - ts >= _MEDIADB_LIST_CACHE_TTL_S]
+               if now - ts >= (_MEDIADB_LIST_CACHE_TTL_S
+                               + _MEDIADB_LIST_CACHE_STALE_S)]
     for k in expired:
         _MEDIADB_LIST_CACHE.pop(k, None)
     _MEDIADB_LIST_CACHE[key] = (now, copy.deepcopy(value))
@@ -3536,6 +3721,46 @@ def _mediadb_list_cache_put(key: tuple, value: dict) -> None:
 def _invalidate_mediadb_list_cache() -> None:
     """主动失效短缓存（配置写操作已靠 revision 入键失效，此为兜底入口）。"""
     _MEDIADB_LIST_CACHE.clear()
+
+
+def _schedule_mediadb_refresh(request, viewer: dict, key: tuple) -> bool:
+    """SWR 后台刷新：同键单飞，构造成功回填缓存，失败保留旧值。
+
+    request 只被构造路径读 headers 做 ACL 判定，响应后对象仍可读；
+    viewer 是已解析的账号 dict。返回是否真的起飞。"""
+    if key in _MEDIADB_REFRESHING:
+        return False
+    _fail_ts = _MEDIADB_REFRESH_FAIL.get(key)
+    if (_fail_ts is not None and time.monotonic() - _fail_ts
+            < _MEDIADB_REFRESH_FAIL_COOLDOWN_S):
+        return False
+    _MEDIADB_REFRESHING.add(key)
+
+    async def _refresh():
+        try:
+            built = await _build_mediadb_virtual_cards(request, viewer)
+            _mediadb_list_cache_put(key, built)
+            _MEDIADB_REFRESH_FAIL.pop(key, None)
+        except (RuntimeError, ValueError, KeyError, TypeError, OSError):
+            _MEDIADB_REFRESH_FAIL[key] = time.monotonic()
+            _log.debug("mediadb swr refresh failed", exc_info=True)
+        finally:
+            _MEDIADB_REFRESHING.discard(key)
+
+    try:
+        task = _managed_task(_refresh(), name="mediadb-swr-refresh")
+    except RuntimeError:
+        _MEDIADB_REFRESHING.discard(key)
+        _log.debug("mediadb swr schedule failed", exc_info=True)
+        return False
+
+    def _done(done):
+        _MEDIADB_REFRESHING.discard(key)
+        if not done.cancelled() and done.exception() is not None:
+            _log.debug("mediadb swr refresh error: %s", done.exception())
+
+    task.add_done_callback(_done)
+    return True
 
 
 def _kick_chart_refresh_background() -> bool:
@@ -3714,7 +3939,7 @@ async def _build_mediadb_virtual_cards_inner(request: Request, viewer: dict,
     for s in standalone:
         scope = s["id"]
         if str(s.get("kind") or "") == "zhibo":
-            briefs = _zhibo_briefs()
+            briefs = await asyncio.to_thread(_zhibo_briefs)
             ps = [inj._poster(b["poster"]) for b in briefs
                   if b.get("poster")][:8]
             card = _card(standalone_lib_guid(scope), standalone_lib_name(s),
@@ -3725,7 +3950,7 @@ async def _build_mediadb_virtual_cards_inner(request: Request, viewer: dict,
         if str(s.get("kind") or "") == "idj":
             # idj 独立库首屏不阻塞库列表：立即出空海报卡，后台预暖
             # providers.idj_home_titles（60s 缓存+单飞），下次刷新命中。
-            _managed_task(providers.idj_home_warm(s),
+            _managed_task(providers.idj_home_warm(s, deep_target=providers.IDJ_PREWARM_DEEP_TARGET),
                           name=f"idj-warm:{scope}")
             _card(standalone_lib_guid(scope), standalone_lib_name(s), "Mix")
             continue
@@ -3766,9 +3991,8 @@ async def _build_mediadb_virtual_cards_inner(request: Request, viewer: dict,
         _log.warning("inject xlib libs failed: %s", exc)
     # <<< PRIVATE:CATVOD
 
-    # 6) 红果剧场虚拟库（开关打开且已载入至少一条条目时展示；缺省关闭）
-    # kick_refresh 非阻塞：开且库空/过期时后台拉起内嵌引擎建库，关时停引擎。
-    hgdjmod.kick_refresh()
+    # 6) 红果剧场虚拟库：已移除（hgdj_enabled 恒 False），
+    # 列表路径不再 kick_refresh，避免每轮扫残留进程。
     if hgdj_enabled() and hgdjmod.total() > 0:
         ps = [q for q in hgdjmod.cached_posters(8)
               if q.startswith("/online/")]
@@ -3871,9 +4095,15 @@ async def mediadb_list(request: Request):
         cache_key = _mediadb_list_cache_key(viewer)
         built = _mediadb_list_cache_get(cache_key)
         if built is None:
-            built = await _build_mediadb_virtual_cards(request, viewer)
-            # 构造成功才入缓存：异常走下方兜底返回上游，错误不缓存。
-            _mediadb_list_cache_put(cache_key, built)
+            # SWR（⑦）：过期 30s 内先回旧卡片、后台单飞刷新，
+            # 本请求不等构造；无旧值/超窗才同步构造。
+            built = _mediadb_list_cache_get_stale(cache_key)
+            if built is not None:
+                _schedule_mediadb_refresh(request, viewer, cache_key)
+            else:
+                built = await _build_mediadb_virtual_cards(request, viewer)
+                # 构造成功才入缓存：异常走下方兜底返回上游，错误不缓存。
+                _mediadb_list_cache_put(cache_key, built)
         pinned, rest = built["pinned"], built["rest"]
         placement = built["placement"]
         # 置顶与相对本地库的位置：front=之前；back=之后；after=插到指定本地库之后。
@@ -4015,7 +4245,7 @@ async def mdb_detail(guid: str, request: Request):
     if sscope and any(s["id"] == sscope for s in standalone_sources_active()):
         src = next((s for s in config.all_sources() if s["id"] == sscope), {})
         if str(src.get("kind") or "") == "zhibo":
-            posters = [inj._poster(b["poster"]) for b in _zhibo_briefs()
+            posters = [inj._poster(b["poster"]) for b in await asyncio.to_thread(_zhibo_briefs)
                        if b.get("poster")][:8]
             payload = {
                 "guid": guid, "name": standalone_lib_name(src),
@@ -4164,20 +4394,19 @@ async def mediadb_sum(request: Request):
             # 路由，idj 独立库 sum 恒缺失，库卡显 0/无计数像没数据。
             # 缓存冷时后台预暖，下次 sum 命中。
             n = providers.idj_home_cached_count(s)
-            if not n:
-                _managed_task(providers.idj_home_warm(s),
-                              name=f"idj-warm:{scope}")
+            _managed_task(providers.idj_home_warm(s, deep_target=providers.IDJ_PREWARM_DEEP_TARGET),
+                          name=f"idj-warm:{scope}")
             if n:
                 payload["data"][standalone_lib_guid(scope)] = n
                 total_added += n
             continue
-        if scope == "hongguo" and hgdjmod.total() > 0:
-            # 红果 resolver 分类页不报 pagecount，catalog.total 用
-            # MAX_PAGES 占位估算（250页×20×2类=10000 虚数）；库卡片
-            # 计数用引擎实际片单数，与管理页/可浏览数一致。
-            n = hgdjmod.total()
-            payload["data"][standalone_lib_guid(scope)] = n
-            total_added += n
+        if scope == "hongguo":
+            # 红果计数只报实际数（引擎片单/已物化），不报
+            # catalog 占位 10000；为 0 时不写计数，点入照常深翻。
+            n = _hongguo_standalone_count()
+            if n:
+                payload["data"][standalone_lib_guid(scope)] = n
+                total_added += n
             continue
         if catalog.standalone_available(scope):
             pool = list(catalogmod.CATALOG_CATEGORIES)
@@ -5089,7 +5318,7 @@ async def item_list(request: Request):
         src = next((s for s in config.all_sources() if s["id"] == sscope), {})
         lib_name = standalone_lib_name(src)
         if str(src.get("kind") or "") == "zhibo":
-            briefs = _zhibo_briefs()
+            briefs = await asyncio.to_thread(_zhibo_briefs)
             page = max(1, int(body.get("page") or body.get("page_index") or 1))
             page_size = max(1, min(int(body.get("page_size") or 22), 100))
             offset = int(body["offset"]) if body.get("offset") is not None \
@@ -5115,8 +5344,12 @@ async def item_list(request: Request):
                 "jump_list": None}})
         if str(src.get("kind") or "") == "idj":
             try:
-                titles = await providers.idj_home_quick(
-                    src, limit=200, wait=_CATALOG_WINDOW_WAIT)
+                _page0 = max(1, int(body.get("page") or body.get("page_index") or 1))
+                _ps0 = max(1, min(int(body.get("page_size") or 22), 100))
+                _off0 = int(body["offset"]) if body.get("offset") is not None \
+                    else (_page0 - 1) * _ps0
+                titles, _idj_total = await providers.idj_standalone_window(
+                    src, _off0, _ps0, wait=_CATALOG_WINDOW_WAIT)
                 # idj_home_quick 给的是 OnlineTitle 对象，search_item
                 # 要 brief dict：此前直接喂对象必抛 TypeError 被下面
                 # except 吞成空墙（guoapp/红果独立库打开无数据）。
@@ -5125,10 +5358,7 @@ async def item_list(request: Request):
                 briefs = store.remember_merged(
                     [inj.brief_of(t) for t in titles])
                 rows = []
-                page = max(1, int(body.get("page") or body.get("page_index") or 1))
-                page_size = max(1, min(int(body.get("page_size") or 22), 100))
-                start = (page - 1) * page_size
-                for b in briefs[start:start + page_size]:
+                for b in briefs:
                     row = inj.search_item(b)
                     row["ancestor_guid"] = aguid
                     row["ancestor_name"] = lib_name
@@ -5148,7 +5378,7 @@ async def item_list(request: Request):
                         "jump_list": None}})
                 return JSONResponse({"code": 0, "msg": "", "data": {
                     "mdb_name": lib_name, "mdb_category": "Mix", "top_dir": "",
-                    "dir": "", "total": len(titles), "list": rows,
+                    "dir": "", "total": _idj_total, "list": rows,
                     "jump_list": None}})
             except Exception:
                 _log.debug("idj standalone browse failed: scope=%s", sscope,
@@ -5205,8 +5435,12 @@ async def item_list(request: Request):
             rows.append(_vod_directory_card(row))
         rows = clientmod.normalize_cards(rows, client)
         _schedule_browse_probe(rows, request)
-        if sscope == "hongguo" and hgdjmod.total() > 0:
-            total = hgdjmod.total()
+        if sscope == "hongguo":
+            # total 不报占位 10000：实际数与已出页取大，满页时
+            # 多给一页让客户端继续滚动深翻物化。
+            total = max(_hongguo_standalone_count(), offset + len(rows))
+            if len(rows) >= page_size:
+                total = max(total, offset + len(rows) + page_size)
         return JSONResponse({"code": 0, "msg": "", "data": {
             "mdb_name": lib_name, "mdb_category": "Mix", "top_dir": "",
             "dir": "", "total": total, "list": rows, "jump_list": None}})
@@ -5636,11 +5870,17 @@ async def item_detail(guid: str, request: Request):
             data["play_error"] = ""
             return JSONResponse({"code": 0, "msg": "", "data": data})
         if str(src.get("kind") or "") == "idj":
+            # 详情是 GET、无 body：此前误用列表接口的 body 变量，
+            # NameError 不在 except 名单内冒泡成 code=-1，idj/guoapp
+            # 独立库点进去全显「无效的参数」。计数走已累积数
+            # （与 mediadb/sum 同口径）；冷缓存有界拉一次 home。
             try:
-                titles = await providers.idj_home_quick(
-                    src, limit=200, wait=_CATALOG_WINDOW_WAIT)
-                n = len(titles)
-            except (AttributeError, KeyError, TypeError, ValueError):
+                n = providers.idj_home_cached_count(src)
+                if not n:
+                    await providers.idj_home_quick(
+                        src, limit=200, wait=_CATALOG_WINDOW_WAIT)
+                    n = providers.idj_home_cached_count(src)
+            except Exception:
                 _log.debug("idj standalone count failed", exc_info=True)
                 n = 0
             data = inj._base_item(
@@ -5651,10 +5891,13 @@ async def item_detail(guid: str, request: Request):
             data["play_item_guid"] = ""
             data["play_error"] = ""
             return JSONResponse({"code": 0, "msg": "", "data": data})
-        _pool = list(catalogmod.CATALOG_CATEGORIES)
-        if catalogmod._welfare_on() and src.get("adult"):
-            _pool = _pool + [(c, "", "") for c in catalogmod.WELFARE_CATS]
-        n = sum(catalog.total(c, sscope) for c, _, _ in _pool)
+        if sscope == "hongguo":
+            n = _hongguo_standalone_count()
+        else:
+            _pool = list(catalogmod.CATALOG_CATEGORIES)
+            if catalogmod._welfare_on() and src.get("adult"):
+                _pool = _pool + [(c, "", "") for c in catalogmod.WELFARE_CATS]
+            n = sum(catalog.total(c, sscope) for c, _, _ in _pool)
         data = inj._base_item(
             guid=guid, type="MediaDB", title=standalone_lib_name(src),
             can_play=1, number_of_episodes=n, local_number_of_episodes=n,
@@ -6141,25 +6384,37 @@ from play_proxy import (  # noqa: E402
     play_list,
     media_p,
     _line_key_match,
-    _resolve_pan_share,
     _request_without_line,
     _pick_episode,
     _client_direct_only,
     _dodge_known_bad,
     _await_pending_chart,
     _seg_url,
-    _DDUO_DECODE_CACHE,
-    _DDUO_CACHE_TTL,
-    _resolve_dduo,
-    _resolve_dduo_with_fallback,
-    _resolve_catvod,
-    _drpy_source_for,
-    _resolve_drpy,
     _safe_index,
     _idj_source_for,
     _resolve_idj,
 )
 app.router.routes.extend(play_router.routes)
+
+# 私有符号再导出必须与 play_proxy 内的 PRIVATE 块对齐（全面分析
+# 第一批③）：此前 _resolve_pan_share 等写在上方无条件导入表里，
+# 公开剥离删掉定义后 import app 直接 ImportError、公开版起不来。
+# 现按特性分块导入，剥离时导入与定义同删，公开版可正常启动；
+# 完整版行为不变（app.<name> 引用与测试 patch 点保留）。
+# >>> PRIVATE:PAN
+from play_proxy import _resolve_pan_share  # noqa: E402,F401
+# <<< PRIVATE:PAN
+# >>> PRIVATE:DDUO
+from play_proxy import (  # noqa: E402,F401
+    _DDUO_CACHE_TTL, _DDUO_DECODE_CACHE, _resolve_dduo,
+    _resolve_dduo_with_fallback)
+# <<< PRIVATE:DDUO
+# >>> PRIVATE:CATVOD
+from play_proxy import _resolve_catvod  # noqa: E402,F401
+# <<< PRIVATE:CATVOD
+# >>> PRIVATE:DRPY
+from play_proxy import _drpy_source_for, _resolve_drpy  # noqa: E402,F401
+# <<< PRIVATE:DRPY
 
 # ------------------------------------------------------- 收藏 / 已看（本地接管）
 
@@ -6312,10 +6567,50 @@ app.router.routes.extend(hls_router.routes)
 # 也不写 _LINE_SPEED（那是真实播放吞吐，2KB 探活量不出吞吐）；失败只记日志，
 # 不标坏线（一次轻量探测失败不等于线路已死，坏线标记仍只走 _mark_line_bad）。
 _BROWSE_PROBE_MAX_TITLES = 6        # 单次浏览最多探活的影片数（首屏前几部）
-_BROWSE_PROBE_CONCURRENCY = 3       # 探活并发上限（与故障切换分批探测同口径）
+_BROWSE_PROBE_CONCURRENCY = 3       # 全局探活并发上限（见下，全 worker 共用）
 _BROWSE_PROBE_PER_LINE_TIMEOUT = 8.0  # 单线探测超时（秒，与 _PROBE_TIMEOUT 同口径）
 _BROWSE_PROBE_BUDGET = 20.0         # 单次浏览触发的探活总耗时上限（秒），超时即停
 _BROWSE_PROBE_TASKS: set[asyncio.Task] = set()  # 在途浏览探活任务（仅跟踪，不作他用）
+# 全局预算（全面分析第一批⑥）：此前每个列表请求各起一个 worker、
+# 各带一份 3 路信号量，连续翻页/多端浏览时探活并发无界叠加，与
+# 播放抢 ext 连接与源站带宽。现三道全局闸，播放优先：
+# 1) 全局信号量（按事件循环一份）：所有 worker 合计同时探活 ≤3 路，
+#    ext 池 200 宽下探活永远只是零头，播放连接不受挤压；
+# 2) worker 上限：同时在途 worker ≥2 时新列表直接跳过调度（探活是
+#    锦上添花的预测，丢弃无害，下次浏览再探）；
+# 3) 速率预算：每分钟新起探活 ≤120 次（约 6~7 个列表的量），
+#    防异常客户端高频刷列表把探活打成扫描。
+_BROWSE_PROBE_MAX_WORKERS = 2
+_BROWSE_PROBE_RATE_PER_MIN = 120
+_BROWSE_PROBE_SEMS: dict[int, asyncio.Semaphore] = {}
+_BROWSE_PROBE_STARTS: list[float] = []  # 近一分钟探活启动时间戳
+_BROWSE_PROBE_STATS = {"scheduled": 0, "skipped_workers": 0,
+                       "skipped_rate": 0, "probes": 0}
+
+
+def _browse_probe_global_sem() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    sem = _BROWSE_PROBE_SEMS.get(id(loop))
+    if sem is None:
+        # 只保留当前 loop 一份，旧 loop 的信号量直接丢弃防泄漏
+        _BROWSE_PROBE_SEMS.clear()
+        sem = _BROWSE_PROBE_SEMS[id(loop)] = asyncio.Semaphore(
+            _BROWSE_PROBE_CONCURRENCY)
+    return sem
+
+
+def _browse_probe_rate_ok(now: float) -> bool:
+    """速率预算：近 60s 新起探活未超上限才放行（顺带清理过期戳）。"""
+    cutoff = now - 60.0
+    while _BROWSE_PROBE_STARTS and _BROWSE_PROBE_STARTS[0] < cutoff:
+        _BROWSE_PROBE_STARTS.pop(0)
+    return len(_BROWSE_PROBE_STARTS) < _BROWSE_PROBE_RATE_PER_MIN
+
+
+def _browse_probe_stats() -> dict:
+    return {**_BROWSE_PROBE_STATS,
+            "workers": len(_BROWSE_PROBE_TASKS),
+            "starts_last_min": len(_BROWSE_PROBE_STARTS)}
 
 
 def _browse_probe_enabled() -> bool:
@@ -6344,8 +6639,11 @@ def _browse_probe_guids(rows) -> list[str]:
             og = _parse_line_folder_guid(g) or g
             if not og or og in seen:
                 continue
-            if store.get_title_by_guid(og) is None:
+            brief = store.get_title_by_guid(og)
+            if brief is None:
                 continue
+            if (brief.get("locator") or {}).get("kind") == "zhibo":
+                continue  # 直播固定地址不做浏览探活/预热
             seen.add(og)
             ogs.append(og)
             if len(ogs) >= _BROWSE_PROBE_MAX_TITLES:
@@ -6375,8 +6673,17 @@ async def _browse_probe_worker(ogs: list[str], request: Request) -> None:
         try:
             picked = {"online_guid": og, "index": 0, "line": None,
                       "kind": "title"}
+            # 修 bug「浏览探活探idj结果无人用」：idj/guoapp 不竞速、
+            # 不走预测直出，探活结果写进 linepredict 也没人消费，
+            # 却占串行 sidecar 拖慢真起播。浏览探活排除 idj 线
+            # （guoapp 同走 kind=idj，play_from=guoapp:* 一并排除），
+            # 释放 sidecar；同集还有 CMS 线时只探 CMS 线。
             cands = [c for c in _episode_candidates(picked)
-                     if not _line_is_bad(c)]
+                     if not c.get("zhibo") and not _line_is_bad(c)
+                     and not c.get("idj")
+                     and not str(c.get("play_from") or "").startswith(
+                         "guoapp:")
+                     and str(c.get("engine") or "") != "guoapp"]
             cands = cands[:max_lines]
         except Exception:
             linepredict.clear_inflight(key)
@@ -6388,10 +6695,16 @@ async def _browse_probe_worker(ogs: list[str], request: Request) -> None:
         jobs.append((key, cands))
     if not jobs:
         return
-    sem = asyncio.Semaphore(_BROWSE_PROBE_CONCURRENCY)
+    # 全局信号量：所有 worker 合计 ≤3 路探活，播放优先（⑥）
+    sem = _browse_probe_global_sem()
 
     async def _probe_one(key: str, cand: dict):
         async with sem:
+            if not _browse_probe_rate_ok(time.monotonic()):
+                _BROWSE_PROBE_STATS["skipped_rate"] += 1
+                return key, None, None
+            _BROWSE_PROBE_STARTS.append(time.monotonic())
+            _BROWSE_PROBE_STATS["probes"] += 1
             try:
                 lat = await asyncio.wait_for(
                     _probe_latency(cand, request, build_hls=False),
@@ -6462,9 +6775,15 @@ def _schedule_browse_probe(rows, request) -> None:
         # 浏览探活会把事件循环/源站一起拖卡（日志探活超时时段）。
         if getattr(catalog, "_refreshing", False):
             return
+        # 全局 worker 上限（⑥）：在途已满直接跳过，探活丢弃无害，
+        # 不让连续翻页的 worker 排队叠加抢播放资源。
+        if len(_BROWSE_PROBE_TASKS) >= _BROWSE_PROBE_MAX_WORKERS:
+            _BROWSE_PROBE_STATS["skipped_workers"] += 1
+            return
         ogs = _browse_probe_guids(rows)
         if not ogs:
             return
+        _BROWSE_PROBE_STATS["scheduled"] += 1
         task = _managed_task(_browse_probe_worker(ogs, request),
                              name=f"browse-probe:{len(ogs)}")
         _BROWSE_PROBE_TASKS.add(task)
@@ -6620,12 +6939,15 @@ async def _poster_upstream_get(request: Request, url: str,
             host = urllib.parse.urlsplit(url).netloc.lower()
     except Exception:  # noqa: BLE001
         _log.debug("poster mirror failed", exc_info=True)
+    _deadline = asyncio.get_running_loop().time() + _POSTER_DEADLINE_S
     return await poster_queue().upstream(
         urllib.parse.urlsplit(url).hostname or "",
-        lambda: _poster_get_retry(request, url, host, extra_headers))
+        lambda: _poster_get_retry(request, url, host, extra_headers,
+                                  deadline=_deadline))
 
 
-async def _poster_get_retry(request, url, host, extra_headers):
+async def _poster_get_retry(request, url, host, extra_headers,
+                            deadline: float | None = None):
     """单张海报抓取+重试链：总预算 4s、单次超时 3s，含重试全在预算内。
 
     deadline 用 loop.time() 绝对戳传给 ext_get_retry（其内部每次尝试
@@ -6635,7 +6957,11 @@ async def _poster_get_retry(request, url, host, extra_headers):
     兜住 netutil 自适应客户端内部的二次尝试等预算外耗时。
     """
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + _POSTER_DEADLINE_S
+    if deadline is None:
+        deadline = loop.time() + _POSTER_DEADLINE_S
+    # 海报走专用连接池，不与播放/预热/建库抢 ext 连接；request 为空
+    # （单测直调）时传 None，ext_get_retry 回退 ext 池。
+    _pclient = poster_client(request) if request is not None else None
 
     def _remain() -> float:
         return deadline - loop.time()
@@ -6644,9 +6970,18 @@ async def _poster_get_retry(request, url, host, extra_headers):
     try:
         r = await ext_get_retry(request, url, headers=headers, tries=1,
                                 timeout=_POSTER_PER_TRY_TIMEOUT_S,
-                                deadline=deadline)
-    except _POSTER_NETWORK_ERRORS:
+                                deadline=deadline, client=_pclient)
+    except _POSTER_NETWORK_ERRORS as _exc:
         if _remain() <= 0:
+            return None
+        # 无代理时 netutil 新建 client 与主路同为直连，收益近零却
+        # 翻倍连接（日志 137 次）；仅配了代理或池/协议错误才重试。
+        try:
+            _has_proxy = bool(netutil.source_proxy())
+        except (AttributeError, RuntimeError, ValueError):
+            _has_proxy = False
+        if not _has_proxy and not isinstance(
+                _exc, (httpx.PoolTimeout, httpx.RemoteProtocolError)):
             return None
         _log.info("poster netutil retry host=%s", host)
         try:
@@ -6667,7 +7002,7 @@ async def _poster_get_retry(request, url, host, extra_headers):
         try:
             r = await ext_get_retry(request, url, headers=headers, tries=1,
                                     timeout=_POSTER_PER_TRY_TIMEOUT_S,
-                                    deadline=deadline)
+                                    deadline=deadline, client=_pclient)
         except asyncio.TimeoutError:
             _log.debug("poster 403 retry deadline exceeded host=%s", host)
             return r
@@ -6688,7 +7023,7 @@ async def _poster_get_retry(request, url, host, extra_headers):
                                              **(extra_headers or {})},
                                     tries=1,
                                     timeout=_POSTER_PER_TRY_TIMEOUT_S,
-                                    deadline=deadline)
+                                    deadline=deadline, client=_pclient)
         except (_POSTER_NETWORK_ERRORS, asyncio.TimeoutError):
             _log.debug("_poster_upstream_get failed", exc_info=True)
             pass
@@ -6696,26 +7031,35 @@ async def _poster_get_retry(request, url, host, extra_headers):
 
 
 async def _load_poster_image(request, url, extra, key):
+    """返回 ((content, ctype)|None, reason)。
+
+    reason 分级（⑤）：ok / queue / circuit 为瞬时占位（不入负缓存），
+    fetch_fail 为真失败（入 60s 负缓存）。原因由 PosterQueue 经
+    poster_proxy 的 ContextVar 带回；_poster_upstream_get 被替换
+    （单测 patch）未写原因时默认 fetch_fail，与旧行为一致。"""
+    import poster_proxy as _pp_reason
     disk = await asyncio.to_thread(_poster_disk_read, key)
     if disk is not None:
         _poster_ok_put(key, *disk)
-        return disk
+        return disk, "ok"
+    _pp_reason.set_last_reason("fetch_fail")
     response = await _poster_upstream_get(request, url, extra)
+    reason = _pp_reason.last_reason()
     if response is None:
-        return None
+        return None, reason
     host = urllib.parse.urlsplit(url).hostname
     if response.status_code != 200 or not response.content:
         _log.warning("海报抓取失败 host=%s status=%s", host, response.status_code)
-        return None
+        return None, "fetch_fail"
     ctype = (response.headers.get("content-type") or "").lower()
     if not ctype.startswith("image/"):
         ctype = _sniff_image(response.content[:12])
         if not ctype:
             _log.warning("海报抓取失败 host=%s：非图片内容", host)
-            return None
+            return None, "fetch_fail"
     _poster_ok_put(key, response.content, ctype)
     _poster_disk_write(key, response.content)
-    return response.content, ctype
+    return (response.content, ctype), "ok"
 
 
 async def _serve_online_poster(tok_path: str, request: Request) -> Response:
@@ -6773,8 +7117,15 @@ async def _serve_online_poster(tok_path: str, request: Request) -> Response:
             _poster_ok_put(variant_key, *disk)
             return _resp(*disk)
     if hit is None:
-        hit = await poster_queue().load(
+        import poster_proxy as _pp_neg
+        if _pp_neg._poster_neg_get(key):
+            return _poster_fallback()
+        hit, _reason = await poster_queue().load(
             key, lambda: _load_poster_image(request, u, _poster_extra, key), _managed_task)
+        # 失败分级（⑤）：排队/熔断瞬时占位不入 60s 负缓存，拥堵过后
+        # 立即可重试；真回源失败才入负缓存挡坏图床重复全链重抓。
+        if hit is None and _reason not in _pp_neg.POSTER_TRANSIENT_REASONS:
+            _pp_neg._poster_neg_put(key)
     if hit is None:
         return _poster_fallback()
     content, ctype = hit

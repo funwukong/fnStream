@@ -67,10 +67,13 @@ TEXT_SUFFIX = {".py", ".js", ".html", ".css", ".md", ".txt", ".in",
                ".lock",
                "._common", ""}
 
+# 开标记行：标签后允许跟任意说明文字（如「PRIVATE:AUTOHEAL 探活失败
+# 自动禁用（2026-11-13）」）。旧正则要求标签后只能是注释符号，带中文
+# 后缀的 AUTOHEAL/RISK 块整段漏剥、私有代码进公开包（2026-12-16 修）。
 BLOCK_RE = re.compile(
     r"^[ \t/*#<>\-!\"']*"
     r"(?P<open>>>>\s*PRIVATE:(?P<tag>[A-Z_]+))"
-    r"[ \t*/#<>\-!\"']*$"
+    r"(?:[ \t]+.*)?$"
 )
 CLOSE_RE = re.compile(r"<<<\s*PRIVATE:(?P<tag>[A-Z_]+)")
 
@@ -243,7 +246,9 @@ def main(root: str) -> int:
                            "/assets/catvod", "/assets/drpy",
                            "/assets/spiders",
                            "AListSh", "spider-runner", "runner_client",
-                           "FNM_RUNNER_URL"):
+                           "FNM_RUNNER_URL",
+                           "PRIVATE:AUTOHEAL", "PRIVATE:RISK",
+                           "source_is_risky", "import panqr"):
                 if needle in t:
                     leaks.append((rel, needle))
 

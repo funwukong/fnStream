@@ -12,7 +12,7 @@ def read_raw(state: Path, restore_backup):
         return raw, False, False
     except FileNotFoundError:
         return {}, True, False
-    except Exception:
+    except (OSError, ValueError):  # 读失败/坏 JSON/根非对象 → 走备份恢复
         raw = restore_backup() or {}
         return raw, False, bool(raw)
 

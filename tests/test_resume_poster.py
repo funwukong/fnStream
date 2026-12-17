@@ -254,8 +254,11 @@ class PosterRetryCacheTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(calls), 1)
 
     async def test_failure_not_cached_as_success(self):
-        # 失败（500×2：原请求 + 一次重试）不进成功缓存：下次仍会再抓，
-        # 图床恢复后立刻能拿到真图，而不是一直返回占位图。
+        # 失败不进成功缓存；2026-12-16 起进 60s 负缓存（日志同 host
+        # 反复重抓主因），负缓存期内直接占位不重抓，过期后仍会再抓，
+        # 图床恢复后能拿到真图，而不是一直返回占位图。
+        import poster_proxy
+        poster_proxy._POSTER_NEG_CACHE.clear()
         tok = injmod._poster("https://img.test/q.jpg")
         calls = []
 
@@ -266,8 +269,12 @@ class PosterRetryCacheTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(appmod, "ext_get_retry", side_effect=fake_get):
             r1 = await appmod._serve_online_poster(tok, SimpleNamespace())
+            r_neg = await appmod._serve_online_poster(tok, SimpleNamespace())
+            self.assertEqual(len(calls), 2)  # 负缓存期内不重抓
+            poster_proxy._POSTER_NEG_CACHE.clear()  # 模拟 60s 过期
             r2 = await appmod._serve_online_poster(tok, SimpleNamespace())
         self.assertEqual(r1.body, self._fallback_bytes())
+        self.assertEqual(r_neg.body, self._fallback_bytes())
         self.assertEqual(r2.body, b"\xff\xd8\xff\xe0fake-jpeg")
         self.assertEqual(len(calls), 3)
 

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextvars
 import hashlib
 import json
 import re
@@ -152,6 +153,9 @@ _POSTER_NETWORK_ERRORS = (
 # 1 小时；有界内存缓存让重进/换页不再重复抓同一张图。
 _POSTER_OK_CACHE: "OrderedDict[str, tuple[float, bytes, str]]" = OrderedDict()
 _POSTER_OK_BYTES = 0
+# 台标预热在后台线程写正缓存、serve 在事件循环线程读写：同一把
+# RLock 串行化正缓存增删与字节计数，防并发淘汰把计数算漂。
+_POSTER_OK_LOCK = threading.RLock()
 _POSTER_OK_MAX_ITEMS = 2048
 _POSTER_OK_MAX_BYTES = 64 * 1024 * 1024
 _POSTER_OK_TTL = 6 * 3600
@@ -162,12 +166,79 @@ _POSTER_OK_TTL = 6 * 3600
 # 熔断计数：慢图床与坏图床对海报墙的伤害相同。
 _POSTER_DEADLINE_S = 4.0
 _POSTER_PER_TRY_TIMEOUT_S = 3.0
-_POSTER_QUEUE_WAIT_S = 2.0
-_POSTER_GLOBAL_LIMIT = 12
-_POSTER_HOST_LIMIT = 4
+_POSTER_QUEUE_WAIT_S = 1.2
+_POSTER_GLOBAL_LIMIT = 24
+_POSTER_HOST_LIMIT = 8
 _POSTER_SLOW_S = 3.0
 _POSTER_CIRCUIT_THRESHOLD = 3
 _POSTER_CIRCUIT_COOLDOWN_S = 20.0
+
+# 海报专用连接池（借鉴上游 poster_http）：与播放/预热/建库共用的 ext 池
+# 隔离，预热/建库高峰耗尽 ext 连接时海报墙不被抢连接；keepalive 同宽
+# 32、存活 300s，翻页复用图床 TLS（省每图床 0.6~1.6s 握手）。全局信号量
+# 上限 24 < 池宽 32，池本身不成为新瓶颈；负缓存/熔断/信号量口径不变，
+# memguard trim 仍裁负缓存与成功图 LRU（空闲连接靠 keepalive_expiry 回收）。
+_POSTER_POOL_MAX_CONNECTIONS = 32
+_POSTER_POOL_MAX_KEEPALIVE = 32
+_POSTER_POOL_KEEPALIVE_EXPIRY_S = 300.0
+
+
+def make_poster_client() -> httpx.AsyncClient:
+    """海报专用 AsyncClient（独立连接池，见上方常量说明）。"""
+    return httpx.AsyncClient(
+        timeout=httpx.Timeout(30), trust_env=False, follow_redirects=True,
+        limits=httpx.Limits(
+            max_connections=_POSTER_POOL_MAX_CONNECTIONS,
+            max_keepalive_connections=_POSTER_POOL_MAX_KEEPALIVE,
+            keepalive_expiry=_POSTER_POOL_KEEPALIVE_EXPIRY_S))
+
+
+# ---- 海报失败分级 + 计数器（全面分析第一批⑤）----
+# 此前所有失败一律入 60s 负缓存：排队超时/熔断占位是「本地拥堵/图床
+# 被临时熔断」，不是这张图本身坏了，入负缓存会让拥堵过后 60s 内仍
+# 占位（假阴性）。现分级：queue（排队超限）/ circuit（熔断中）为
+# 瞬时占位，不入负缓存，下次请求可立即重试；fetch_fail（真回源
+# 失败：网络错误/非 200/非图片/抓取超时）才入 60s 负缓存。
+# 计数器供 status 可观测（命中/排队/熔断/占位原因），只计数不改
+# 并发口径，不抢播放带宽。
+_POSTER_COUNTERS: dict[str, int] = {
+    "ok_hit": 0,        # 内存正缓存命中
+    "fetch_ok": 0,      # 回源成功（200 图片）
+    "queue": 0,         # 排队超限占位（瞬时，不入负缓存）
+    "circuit": 0,       # 熔断占位（瞬时，不入负缓存）
+    "fetch_fail": 0,    # 真回源失败（入负缓存）
+    "neg_hit": 0,       # 负缓存命中占位
+    "neg_put": 0,       # 入负缓存次数
+}
+# 单飞 load 任务内把 upstream 的失败原因带回 _load_poster_image：
+# ContextVar 随任务上下文走，并发不同图互不串扰；serve 侧只看
+# _load_poster_image 返回的 (hit, reason)，不直接读它。
+_LAST_REASON: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "poster_last_reason", default="fetch_fail")
+# 瞬时占位原因集：不入负缓存
+POSTER_TRANSIENT_REASONS = frozenset({"queue", "circuit"})
+
+
+def _count(name: str) -> None:
+    _POSTER_COUNTERS[name] = _POSTER_COUNTERS.get(name, 0) + 1
+
+
+def poster_counters() -> dict:
+    """海报计数器快照（status 用）+ 当前负缓存条数。"""
+    return {**_POSTER_COUNTERS, "neg_cached": len(_POSTER_NEG_CACHE)}
+
+
+def reset_poster_counters() -> None:
+    for key in _POSTER_COUNTERS:
+        _POSTER_COUNTERS[key] = 0
+
+
+def set_last_reason(reason: str) -> None:
+    _LAST_REASON.set(reason)
+
+
+def last_reason() -> str:
+    return _LAST_REASON.get()
 
 
 class PosterQueue:
@@ -205,7 +276,7 @@ class PosterQueue:
         """回源结果记账：0/429/5xx 或慢于 3s 计一次失败（连续 3 次熔断
         20s）；快速 200 清零。慢 200 只记失败不清零——慢图床照样熔断，
         但本次响应照常返回给调用方。"""
-        if (status == 0 or status == 429 or status >= 500
+        if (status == 0 or status in (403, 404, 429) or status >= 500
                 or elapsed > _POSTER_SLOW_S):
             now = time.monotonic()
             count, until = self.failures.pop(host, (0, 0))
@@ -230,10 +301,22 @@ class PosterQueue:
         return await asyncio.shield(task)
 
     async def upstream(self, host, fetch):
+        response, _reason = await self.upstream_reasoned(host, fetch)
+        return response
+
+    async def upstream_reasoned(self, host, fetch):
+        """回源并返回 (response|None, reason)。
+
+        reason 分级（⑤）：ok / queue（排队超限，瞬时）/ circuit
+        （熔断，瞬时）/ fetch_fail（真失败）。瞬时占位不入负缓存，
+        由调用方按 POSTER_TRANSIENT_REASONS 判定；计数器同步记账。
+        """
         # 熔断先行：已熔断的图床直接占位，不进队列排队（旧实现先拿
         # 信号量再查熔断，队列里堆满等 20s+ 的请求，海报 69s 才回）。
         if self._circuit_open(host):
-            return None
+            _count("circuit")
+            set_last_reason("circuit")
+            return None, "circuit"
         started = time.monotonic()
         queue_deadline = started + _POSTER_QUEUE_WAIT_S
         # 先单 host 后全局：等 host 名额时不占全局名额，免得一个慢图床
@@ -245,36 +328,104 @@ class PosterQueue:
                 host_sem.acquire(),
                 timeout=max(0.0, queue_deadline - time.monotonic()))
         except asyncio.TimeoutError:
-            return None
+            _count("queue")
+            set_last_reason("queue")
+            return None, "queue"
         try:
             try:
                 await asyncio.wait_for(
                     global_sem.acquire(),
                     timeout=max(0.0, queue_deadline - time.monotonic()))
             except asyncio.TimeoutError:
-                return None
+                _count("queue")
+                set_last_reason("queue")
+                return None, "queue"
             try:
                 if self._circuit_open(host):
-                    return None
+                    _count("circuit")
+                    set_last_reason("circuit")
+                    return None, "circuit"
                 fetch_started = time.monotonic()
                 remain = _POSTER_DEADLINE_S - (fetch_started - started)
                 if remain <= 0:
                     self._record(host, 0, fetch_started - started)
-                    return None
+                    _count("fetch_fail")
+                    set_last_reason("fetch_fail")
+                    return None, "fetch_fail"
                 try:
                     response = await asyncio.wait_for(fetch(), timeout=remain)
                 except asyncio.TimeoutError:
-                    # 总预算耗尽：占位 + 计熔断（status=0 口径）。
+                    # 总预算耗尽：占位 + 计熔断（status=0 口径），真失败。
                     self._record(host, 0, time.monotonic() - fetch_started)
-                    return None
+                    _count("fetch_fail")
+                    set_last_reason("fetch_fail")
+                    return None, "fetch_fail"
                 elapsed = time.monotonic() - fetch_started
             finally:
                 global_sem.release()
         finally:
             host_sem.release()
         status = response.status_code if response is not None else 0
+        if status == 200 and response is not None:
+            # 200+非图片（错误页/防盗链页）按失败记账：旧实现快速
+            # 200 清零计数，此类图床永不熔断、每次全链重抓。
+            _ct = (response.headers.get("content-type") or "").lower()
+            if not _ct.startswith("image/") and not _sniff_image(
+                    (response.content or b"")[:12]):
+                status = 0
         self._record(host, status, elapsed)
-        return response
+        if status == 200:
+            _count("fetch_ok")
+            set_last_reason("ok")
+            return response, "ok"
+        # 非 200 / 200 非图片 / fetch 返回 None：真失败（入负缓存）。
+        # response 原样返回，调用方仍按状态码处理并出占位。
+        _count("fetch_fail")
+        set_last_reason("fetch_fail")
+        return response, "fetch_fail"
+
+
+# 海报负缓存：失败 key 60s 内直接占位不回源（坏图床/非图片每次
+# 重进全链重抓是日志 45 次同 host 失败的主因）。成功图入正缓存时
+# 同步清负缓存。条数有界，memguard 可裁。
+_POSTER_NEG_CACHE: "OrderedDict[str, float]" = OrderedDict()
+_POSTER_NEG_TTL = 60.0
+_POSTER_NEG_MAX = 1024
+
+
+def _poster_neg_get(key: str) -> bool:
+    exp = _POSTER_NEG_CACHE.get(key)
+    if exp is None:
+        return False
+    if time.monotonic() >= exp:
+        _POSTER_NEG_CACHE.pop(key, None)
+        return False
+    _count("neg_hit")
+    return True
+
+
+def _poster_neg_put(key: str) -> None:
+    _count("neg_put")
+    _POSTER_NEG_CACHE[key] = time.monotonic() + _POSTER_NEG_TTL
+    _POSTER_NEG_CACHE.move_to_end(key)
+    while len(_POSTER_NEG_CACHE) > _POSTER_NEG_MAX:
+        _POSTER_NEG_CACHE.popitem(last=False)
+
+
+def trim_poster_caches(level: int = 1) -> dict:
+    """memguard 回调：裁负缓存与成功图 LRU 的一半（可重建）。"""
+    global _POSTER_OK_BYTES
+    with _POSTER_OK_LOCK:
+        neg = len(_POSTER_NEG_CACHE)
+        _POSTER_NEG_CACHE.clear()
+        dropped = 0
+        target = len(_POSTER_OK_CACHE) // 2 if level >= 2 else \
+            len(_POSTER_OK_CACHE) * 3 // 4
+        while len(_POSTER_OK_CACHE) > target:
+            _k, (_e, _c, _t) = _POSTER_OK_CACHE.popitem(last=False)
+            _POSTER_OK_BYTES -= len(_c)
+            dropped += 1
+    return {"poster_neg": neg, "poster_ok_dropped": dropped}
 
 
 _queues = weakref.WeakKeyDictionary()
@@ -450,30 +601,35 @@ def _poster_disk_write(url: str, content: bytes) -> None:
 def reset_ok_cache() -> None:
     """清空成功图内存 LRU（测试/管理端用；字节计数一并归零）。"""
     global _POSTER_OK_BYTES
-    _POSTER_OK_CACHE.clear()
-    _POSTER_OK_BYTES = 0
+    with _POSTER_OK_LOCK:
+        _POSTER_OK_CACHE.clear()
+        _POSTER_NEG_CACHE.clear()
+        _POSTER_OK_BYTES = 0
     for queue in list(_queues.values()):
         queue.failures.clear()
 
 
 def _poster_ok_get(url: str):
     """命中返回 (内容, content-type)，未命中/过期返回 None。"""
-    ent = _POSTER_OK_CACHE.get(url)
-    if ent is None:
-        return None
-    expires, content, ctype = ent
-    if time.monotonic() >= expires:
-        _poster_ok_drop(url)
-        return None
-    _POSTER_OK_CACHE.move_to_end(url)
+    with _POSTER_OK_LOCK:
+        ent = _POSTER_OK_CACHE.get(url)
+        if ent is None:
+            return None
+        expires, content, ctype = ent
+        if time.monotonic() >= expires:
+            _poster_ok_drop(url)
+            return None
+        _POSTER_OK_CACHE.move_to_end(url)
+    _count("ok_hit")
     return content, ctype
 
 
 def _poster_ok_drop(url: str):
     global _POSTER_OK_BYTES
-    ent = _POSTER_OK_CACHE.pop(url, None)
-    if ent is not None:
-        _POSTER_OK_BYTES -= len(ent[1])
+    with _POSTER_OK_LOCK:
+        ent = _POSTER_OK_CACHE.pop(url, None)
+        if ent is not None:
+            _POSTER_OK_BYTES -= len(ent[1])
 
 
 def _poster_ok_put(url: str, content: bytes, ctype: str):
@@ -482,16 +638,18 @@ def _poster_ok_put(url: str, content: bytes, ctype: str):
     global _POSTER_OK_BYTES
     if not content:
         return
-    _poster_ok_drop(url)
-    _POSTER_OK_CACHE[url] = (time.monotonic() + _POSTER_OK_TTL,
-                             content, ctype)
-    _POSTER_OK_BYTES += len(content)
-    budget = cfgmod.cache_budget_bytes("poster_cache_mb")
-    while (_POSTER_OK_CACHE
-           and (len(_POSTER_OK_CACHE) > _POSTER_OK_MAX_ITEMS
-                or _POSTER_OK_BYTES > budget)):
-        _old_url, (_e, _c, _t) = _POSTER_OK_CACHE.popitem(last=False)
-        _POSTER_OK_BYTES -= len(_c)
+    with _POSTER_OK_LOCK:
+        _poster_ok_drop(url)
+        _POSTER_NEG_CACHE.pop(url, None)
+        _POSTER_OK_CACHE[url] = (time.monotonic() + _POSTER_OK_TTL,
+                                 content, ctype)
+        _POSTER_OK_BYTES += len(content)
+        budget = cfgmod.cache_budget_bytes("poster_cache_mb")
+        while (_POSTER_OK_CACHE
+               and (len(_POSTER_OK_CACHE) > _POSTER_OK_MAX_ITEMS
+                    or _POSTER_OK_BYTES > budget)):
+            _old_url, (_e, _c, _t) = _POSTER_OK_CACHE.popitem(last=False)
+            _POSTER_OK_BYTES -= len(_c)
 
 
 def _sniff_image(head: bytes) -> str:
@@ -504,3 +662,289 @@ def _sniff_image(head: bytes) -> str:
     if head[:6] in (b"GIF87a", b"GIF89a"):
         return "image/gif"
     return ""
+
+
+# ---- 直播台标有界预热（修「台标整墙取图占位」）----
+# 此前台标与影视海报共用取图链路但无人预热：冷启动打开直播库，
+# 首屏几十张台标同时现抓同一图床，排队/熔断/超时整墙占位。
+# 订阅刷新后由 zhibo 把首屏台标地址交到这里后台预热进同一套
+# 正缓存（内存 LRU + 磁盘，键与 serve 一致），打开首屏直接命中。
+# 纪律（防图床压力/抢播放）：只预热首屏上限内、全局 4 并发、
+# 单 host 2 并发、单张 3s/整轮 25s 截止、单 host 连败 3 次本轮
+# 跳过其余；同 key 单飞（并发预热不重复抓）；已缓存/负缓存中
+# 的不抓；失败不入负缓存、不动占位计数器（queue/circuit/
+# fetch_fail/neg_*），serve 侧仍可正常重试。不拼第三方图床兜底。
+LOGO_PREWARM_LIMIT = 96
+_LOGO_PREWARM_CONCURRENCY = 4
+_LOGO_PREWARM_HOST_LIMIT = 2
+_LOGO_PREWARM_TIMEOUT_S = 3.0
+_LOGO_PREWARM_DEADLINE_S = 25.0
+_LOGO_PREWARM_MAX_BYTES = 2 * 1024 * 1024
+_LOGO_PREWARM_HOST_FAIL_LIMIT = 3
+
+_prewarm_lock = threading.Lock()
+_prewarm_inflight: set[str] = set()   # 正在预热的缓存键（单飞）
+_prewarm_running = False
+_prewarm_pending: list[str] | None = None
+_prewarm_thread: threading.Thread | None = None
+
+
+def _prewarm_key(url: str, extra: dict) -> str:
+    """缓存键与 app._serve_online_poster 一致：无额外头用干净地址，
+    带 @Referer= 等后缀头用 headers: 哈希键，预热才命中 serve。"""
+    if not extra:
+        return url
+    payload = json.dumps([url, extra], sort_keys=True).encode()
+    return "headers:" + hashlib.sha256(payload).hexdigest()
+
+
+def _prewarm_items(urls, limit: int) -> list[tuple[str, str, dict]]:
+    """台标地址 -> [(缓存键, 干净地址, 额外头)]，去重限量。
+
+    防御性归一（zhibo 已归一，这里兜直调方）：// 补 https、
+    大写 scheme 归一；非 http/https 跳过（相对路径/data: 抓不了）。
+    """
+    items: list[tuple[str, str, dict]] = []
+    seen: set[str] = set()
+    for raw in urls or []:
+        s = str(raw or "").strip()
+        if s.startswith("//"):
+            s = "https:" + s
+        m = re.match(r"(https?)://", s, re.I)
+        if not m:
+            continue
+        s = m.group(1).lower() + "://" + s[m.end():]
+        clean, extra = _split_poster_suffix(s)
+        key = _prewarm_key(clean, extra)
+        if key in seen:
+            continue
+        seen.add(key)
+        items.append((key, clean, extra))
+        if len(items) >= max(0, int(limit)):
+            break
+    return items
+
+
+def _poster_ok_peek(url: str) -> bool:
+    """正缓存是否命中（不计数、不动 LRU 序，预热判重用）。"""
+    with _POSTER_OK_LOCK:
+        ent = _POSTER_OK_CACHE.get(url)
+        return ent is not None and time.monotonic() < ent[0]
+
+
+def _poster_neg_peek(url: str) -> bool:
+    """负缓存是否未过期（不计数，预热跳过已知坏图用）。"""
+    exp = _POSTER_NEG_CACHE.get(url)
+    return exp is not None and time.monotonic() < exp
+
+
+def _prewarm_fetch(client, url: str, extra: dict):
+    """同步抓一张台标 -> (content, ctype) | None。
+
+    与 serve 同口径校验：200 + 非空 + 图片（ctype image/* 或
+    嗅探命中，SVG 台标靠 ctype 放行）；超 2MB 放弃。client 为
+    netutil 同步客户端（尊重资源站代理配置），整轮共用一个。
+    """
+    headers = {**_poster_fetch_headers(url), **extra}
+    if hasattr(client, "stream"):
+        with client.stream("GET", url, headers=headers,
+                           timeout=_LOGO_PREWARM_TIMEOUT_S) as resp:
+            if resp.status_code != 200:
+                return None
+            chunks, total = [], 0
+            for chunk in resp.iter_bytes(65536):
+                total += len(chunk)
+                if total > _LOGO_PREWARM_MAX_BYTES:
+                    return None
+                chunks.append(chunk)
+            content = b"".join(chunks)
+            ctype = (resp.headers.get("content-type") or "").lower()
+    else:
+        # netutil 自适应同步客户端（auto 代理模式）只有 get/post，
+        # 无 stream：整包读回后按同一上限校验。
+        resp = client.get(url, headers=headers,
+                          timeout=_LOGO_PREWARM_TIMEOUT_S)
+        if resp.status_code != 200 or \
+                len(resp.content or b"") > _LOGO_PREWARM_MAX_BYTES:
+            return None
+        content = resp.content
+        ctype = (resp.headers.get("content-type") or "").lower()
+    if not content:
+        return None
+    if not ctype.startswith("image/"):
+        ctype = _sniff_image(content[:12])
+        if not ctype:
+            return None
+    return content, ctype
+
+
+def prewarm_posters(urls, *, limit: int = LOGO_PREWARM_LIMIT,
+                    fetcher=None) -> dict:
+    """同步预热一批台标进正缓存，返回计数 dict（不抛错）。
+
+    fetcher(url, headers) -> (content, ctype) | None 供单测注入；
+    缺省走 netutil 同步客户端。计数：requested/fetched/cached/
+    failed/skipped（已在预热/负缓存/超截止/坏 host 跳过合计）。
+    全程不动 _POSTER_COUNTERS、失败不入负缓存。
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    items = _prewarm_items(urls, limit)
+    stats = {"requested": len(items), "fetched": 0, "cached": 0,
+             "failed": 0, "skipped": 0}
+    if not items:
+        return stats
+    with _prewarm_lock:
+        claimed = [it for it in items if it[0] not in _prewarm_inflight]
+        _prewarm_inflight.update(it[0] for it in claimed)
+    stats["skipped"] += len(items) - len(claimed)
+    if not claimed:
+        return stats
+    deadline = time.monotonic() + _LOGO_PREWARM_DEADLINE_S
+    host_sems: dict[str, threading.Semaphore] = {}
+    host_fails: dict[str, int] = {}
+    host_lock = threading.Lock()
+    client = None
+    if fetcher is None:
+        try:
+            import netutil
+            client = netutil.sync_client(
+                timeout=_LOGO_PREWARM_TIMEOUT_S)
+        except Exception:  # noqa: BLE001 - 建客户端失败整轮放弃
+            _log.debug("logo prewarm client failed", exc_info=True)
+            with _prewarm_lock:
+                _prewarm_inflight.difference_update(
+                    it[0] for it in claimed)
+            stats["failed"] += len(claimed)
+            return stats
+
+    def _one(item) -> str:
+        key, url, extra = item
+        if _poster_ok_peek(key):
+            return "cached"
+        disk = _poster_disk_read(key)
+        if disk is not None:
+            _poster_ok_put(key, *disk)
+            return "cached"
+        if _poster_neg_peek(key):
+            return "skipped"
+        host = urllib.parse.urlsplit(url).hostname or ""
+        with host_lock:
+            if host_fails.get(host, 0) >= _LOGO_PREWARM_HOST_FAIL_LIMIT:
+                return "skipped"
+            sem = host_sems.setdefault(
+                host, threading.Semaphore(_LOGO_PREWARM_HOST_LIMIT))
+        remain = deadline - time.monotonic()
+        if remain <= 0 or not sem.acquire(timeout=remain):
+            return "skipped"
+        try:
+            # 等 host 名额期间可能已被 serve/上一轮填好或 host 已坏。
+            if _poster_ok_peek(key):
+                return "cached"
+            with host_lock:
+                if host_fails.get(host, 0) >= \
+                        _LOGO_PREWARM_HOST_FAIL_LIMIT:
+                    return "skipped"
+            if time.monotonic() >= deadline:
+                return "skipped"
+            if fetcher is not None:
+                got = fetcher(url, {**_poster_fetch_headers(url),
+                                    **extra})
+            else:
+                got = _prewarm_fetch(client, url, extra)
+        except Exception:  # noqa: BLE001 - 单张失败不拖整轮
+            _log.debug("logo prewarm fetch failed host=%s", host,
+                       exc_info=True)
+            got = None
+        finally:
+            sem.release()
+        if not got or not got[0]:
+            with host_lock:
+                host_fails[host] = host_fails.get(host, 0) + 1
+            return "failed"
+        content, ctype = got
+        _poster_ok_put(key, content, ctype)
+        # 磁盘读靠嗅探判型，SVG 等嗅探不出的只留内存，免得写了
+        # 又被 _poster_disk_read 当损坏删掉来回 churn。
+        if _sniff_image(content[:12]):
+            _poster_disk_write(key, content)
+        return "fetched"
+
+    try:
+        with ThreadPoolExecutor(
+                max_workers=_LOGO_PREWARM_CONCURRENCY,
+                thread_name_prefix="logo-prewarm") as pool:
+            for outcome in pool.map(_one, claimed):
+                stats[outcome] += 1
+    finally:
+        with _prewarm_lock:
+            _prewarm_inflight.difference_update(it[0] for it in claimed)
+        if client is not None:
+            try:
+                client.close()
+            except Exception:  # noqa: BLE001
+                _log.debug("logo prewarm client close failed",
+                           exc_info=True)
+    if stats["fetched"] or stats["failed"]:
+        _log.info("台标预热 requested=%d fetched=%d cached=%d "
+                  "failed=%d skipped=%d", stats["requested"],
+                  stats["fetched"], stats["cached"], stats["failed"],
+                  stats["skipped"])
+    return stats
+
+
+def schedule_logo_prewarm(urls, *, fetcher=None) -> bool:
+    """后台单飞预热：已在跑时合并待预热清单（新首屏优先），
+    返回是否新起了线程。刷新路径调用，不阻塞刷新结果。"""
+    global _prewarm_running, _prewarm_pending, _prewarm_thread
+    wanted = [str(u or "").strip() for u in urls or []
+              if str(u or "").strip()][:LOGO_PREWARM_LIMIT]
+    if not wanted:
+        return False
+    with _prewarm_lock:
+        if _prewarm_running:
+            merged = wanted + [u for u in (_prewarm_pending or [])
+                               if u not in wanted]
+            _prewarm_pending = merged[:LOGO_PREWARM_LIMIT]
+            return False
+        _prewarm_running = True
+    thread = threading.Thread(
+        target=_prewarm_worker, args=(wanted, fetcher),
+        name="logo-prewarm", daemon=True)
+    with _prewarm_lock:
+        _prewarm_thread = thread
+    try:
+        thread.start()
+    except RuntimeError:
+        _log.debug("logo prewarm thread start failed", exc_info=True)
+        with _prewarm_lock:
+            _prewarm_running = False
+            _prewarm_thread = None
+        return False
+    return True
+
+
+def _prewarm_worker(urls, fetcher) -> None:
+    global _prewarm_running, _prewarm_pending
+    current = urls
+    while True:
+        try:
+            prewarm_posters(current, fetcher=fetcher)
+        except Exception:  # noqa: BLE001 - 预热失败不影响主链路
+            _log.debug("logo prewarm worker failed", exc_info=True)
+        with _prewarm_lock:
+            if _prewarm_pending:
+                current, _prewarm_pending = _prewarm_pending, None
+                continue
+            _prewarm_running = False
+            return
+
+
+def wait_logo_prewarm(timeout: float = 30.0) -> bool:
+    """等当前预热线程收尾（单测/诊断用），超时返回 False。"""
+    with _prewarm_lock:
+        thread = _prewarm_thread
+    if thread is None:
+        return True
+    thread.join(timeout)
+    return not thread.is_alive()

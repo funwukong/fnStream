@@ -39,7 +39,7 @@ _log = get_logger("dduo")
 
 try:
     import wasmtime as _wt
-except Exception:  # pragma: no cover - 依赖缺失时延迟报错
+except (ImportError, OSError):  # pragma: no cover - 依赖缺失/原生库加载失败时延迟报错
     _wt = None
 
 # ---- 站点常量（从前端 index-*.js 提取） ----
@@ -413,7 +413,3 @@ async def decode_url(client: httpx.AsyncClient, source: dict,
     if code == 1 and url.startswith(("http://", "https://")):
         return url
     return None
-
-
-def is_dduo(source: dict) -> bool:
-    return bool((source or {}).get("dduo"))

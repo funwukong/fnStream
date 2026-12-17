@@ -60,3 +60,42 @@ def _isolate_config_singleton():
             cfg_obj._mtime = state_file.stat().st_mtime if state_file else 0
         except OSError:
             cfg_obj._mtime = 0
+
+
+@pytest.fixture(autouse=True)
+def _isolate_sourcehealth_and_poster_neg():
+    """健康画像/海报负缓存是进程级状态：2026-12-16 起搜索前按健康
+    预过滤、海报失败进负缓存，用例间不隔离会互相误杀（slow-src
+    被上一用例记死后本用例直接跳过）。每用例前后清空内存态，
+    落盘路径指向临时目录，绝不读写真实 state/source_health.json。"""
+    try:
+        import sourcehealth as _sh
+        _sh._STATE_PATH = str(_TEST_STATE / "source_health.json")
+        with _sh._LOCK:
+            _sh._STATS.clear()
+    except Exception:  # noqa: BLE001
+        _sh = None
+    try:
+        import poster_proxy as _pp
+        _pp._POSTER_NEG_CACHE.clear()
+    except Exception:  # noqa: BLE001
+        _pp = None
+    # netutil 长驻池是进程级状态：用例 patch httpx.AsyncClient 注入
+    # MockTransport 后，池会把上个用例的假传输带到下个用例（搜索
+    # 打到旧 handler）。每用例前后只摘注册表不 aclose（跨 loop 关
+    # 连接不安全；假传输无真连接，真池靠 keepalive 到期回收）。
+    try:
+        import netutil as _nu
+        with _nu._POOL_LOCK:
+            _nu._POOLED.clear()
+    except Exception:  # noqa: BLE001
+        _nu = None
+    yield
+    if _sh is not None:
+        with _sh._LOCK:
+            _sh._STATS.clear()
+    if _pp is not None:
+        _pp._POSTER_NEG_CACHE.clear()
+    if _nu is not None:
+        with _nu._POOL_LOCK:
+            _nu._POOLED.clear()

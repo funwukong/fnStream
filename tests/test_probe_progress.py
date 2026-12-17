@@ -72,8 +72,16 @@ def test_probe_progress_single_worker_and_legacy_result(probe_env, monkeypatch):
         result = await waiter
         assert len(result["data"]["results"]) == 2
         assert calls == ["idj-first", "idj-second"]
-        assert admin_api._probe_snapshot() == {"state": "completed", "done": 2, "total": 2,
-                                                "ok_count": 1, "fail_count": 1, "skipped_count": 0}
+        # 健康探测默认删真失败；second 未启用（registry 无 enabled、
+        # config 无行）保留并明示原因，不误删。
+        assert admin_api._probe_snapshot() == {
+            "state": "completed", "done": 2, "total": 2,
+            "ok_count": 1, "fail_count": 1, "skipped_count": 0,
+            "deleted_count": 0, "deleted": [],
+            "retained": [{"key": "second", "name": "second",
+                          "reason": "未启用，未删除",
+                          "error": "offline"}],
+            "retained_count": 1}
 
     monkeypatch.setattr(idj, "search", search)
     asyncio.run(run())

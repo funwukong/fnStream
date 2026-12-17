@@ -27,6 +27,7 @@ from typing import Optional
 
 import httpx
 
+import features
 from config import config
 
 try:
@@ -114,6 +115,8 @@ def _write_runtime_config() -> Path:
 def _spawn() -> bool:
     """拉起子进程（调用方持 _lock）。成功返回 True。"""
     global _proc, _api_key, _last_start_ts, _last_error, _last_health_ok
+    if not features.HONGGUO:
+        return False  # 红果已移除：任何路径都不拉起引擎
     node = _find_node()
     if not node:
         _last_error = "未找到 Node 运行时（需 NAS 安装 nodejs_v24）"
@@ -182,6 +185,8 @@ def _spawn_resolver() -> None:
     → MacCMS provide/vod，插件登记为普通 CMS 源 + 独立库。
     """
     global _resolver_proc
+    if not features.HONGGUO:
+        return  # 红果已移除：不拉起 resolver（18821）
     if _resolver_proc is not None and _resolver_proc.poll() is None:
         return
     resolver_dir = _PROXY_DIR / "assets" / "hongguo-resolver"
@@ -231,6 +236,8 @@ async def _health_ok() -> bool:
 async def api_key() -> str:
     """取引擎本地密钥（/api-key 自动签发）；失败返回空串。"""
     global _api_key
+    if not features.HONGGUO:
+        return ""
     if _api_key:
         return _api_key
     try:
@@ -250,6 +257,8 @@ async def ensure_running() -> bool:
     直接复用它，避免端口冲突；stop() 会按 cmdline 找回并停掉。
     """
     global _last_error
+    if not features.HONGGUO:
+        return False  # 红果已移除：不探活、不启动、不拉 resolver
     if await _health_ok():
         await api_key()
         _spawn_resolver()  # resolver 挂了自动拉起（poll 幂等）
@@ -352,6 +361,21 @@ def cache_usage() -> tuple[int, int]:
 
 def status() -> dict:
     """管理页状态（同步、廉价，不打网络）。"""
+    if not features.HONGGUO:
+        # 红果已移除：报 disabled，不扫缓存目录/不探 Node；
+        # pid 仍如实报残留孤儿（启动清理 stop 后应为 0）。
+        pid = _proc.pid if _proc_alive() else _orphan_pid()
+        return {
+            "disabled": True, "enabled": False,
+            "running": bool(pid), "pid": pid, "port": PORT,
+            "node": "", "cache_bytes": 0, "cache_files": 0,
+            "cache_max_mb": 0, "last_error": "红果模块已移除",
+            "node_install": {"state": "disabled",
+                             "detail": "红果模块已移除"},
+            "resolver_alive": bool(
+                _resolver_proc and _resolver_proc.poll() is None),
+            "loadavg": [],
+        }
     total, count = cache_usage()
     pid = _proc.pid if _proc_alive() else _orphan_pid()
     return {
@@ -393,6 +417,9 @@ async def diagnose() -> list[dict]:
     里接力（需要库内样本）。检测本身不拉起引擎——先报告现状，
     拉起由调用方在检测后决定，避免掩盖「引擎没在跑」这个事实。
     """
+    if not features.HONGGUO:
+        return [{"name": "红果模块", "ok": False,
+                 "detail": "已移除（disabled）"}]
     checks: list[dict] = []
     node = _find_node()
     if node:
@@ -437,6 +464,8 @@ async def install_node() -> dict:
     官方源失败切 npmmirror；校验 SHASUMS256（拿到才校验）。
     全程状态写 _node_install 供管理页轮询；已装则直接返回。
     """
+    if not features.HONGGUO:
+        return {"state": "disabled", "detail": "红果模块已移除"}
     if _node_install.get("state") == "running":
         return dict(_node_install)
     existing = _find_node()

@@ -26,7 +26,7 @@ def test_search_metric_aggregation_contains_no_queries_or_urls():
 
 
 def test_search_all_logs_per_source_counts(monkeypatch, caplog):
-    async def fake_dispatch(client, source, keyword):
+    async def fake_dispatch(client, source, keyword, **kwargs):
         if source["id"] == "bad":
             raise RuntimeError("boom")
         return [object(), object()] if source["id"] == "good" else []
@@ -43,7 +43,7 @@ def test_search_all_logs_per_source_counts(monkeypatch, caplog):
 
 
 def test_search_all_records_source_metrics(monkeypatch):
-    async def fake_dispatch(client, source, keyword):
+    async def fake_dispatch(client, source, keyword, **kwargs):
         if source["id"] == "bad":
             raise RuntimeError("secret query/url must not be recorded")
         return [object()]

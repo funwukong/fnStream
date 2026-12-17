@@ -127,7 +127,7 @@ def read_state_json(path) -> dict:
 
 try:
     from urllib.parse import urlsplit
-except Exception:  # pragma: no cover
+except ImportError:  # pragma: no cover
     urlsplit = None
 
 
@@ -272,13 +272,214 @@ def _client_kwargs(timeout: float, follow_redirects: bool, verify: bool) -> dict
             "verify": verify, "timeout": timeout}
 
 
+# ---- 搜索/建库/翻页共用长驻连接池（全面分析第一批①）----
+# 此前 async_client 每次新建 AsyncClient：搜索扇出、建库探测、分类深翻
+# 每轮都对同一批源站重做 TCP+TLS 握手，keepalive 完全用不上。现按
+# 「代理模式+代理地址+verify+follow_redirects」分键复用 2~3 个长驻池
+# （直连 / 全代理 / auto 自适应各一），与播放 ext 池、海报专用池隔离，
+# 互不抢连接。调用方拿到的仍是 `async with ... as client` 的租约：
+# 租约 aclose 只归还不关池，池的真关闭走 close_pooled_clients()
+# （lifespan 关机）/ invalidate_pooled_clients()（代理配置变更）/
+# trim_pooled_clients()（memguard 内存压力时裁空闲池）。
+# 池宽 64：搜索 8 路 + 建库探测 + 深翻 10 路并发下有余量，又不像
+# ext 池 200 那样在小内存机上囤连接；keepalive 32/90s 覆盖翻页与
+# 连续搜索的复用窗口，空闲连接到期自动回收。
+_POOL_LIMITS = {"max_connections": 64, "max_keepalive_connections": 32,
+                "keepalive_expiry": 90.0}
+_POOL_MAX_KEYS = 3  # 直连/全代理/auto 三键封顶，配置来回切换不囤池
+_POOLED: dict[tuple, object] = {}  # key -> httpx.AsyncClient|_AdaptiveAsyncClient
+_POOL_LOCK = threading.RLock()
+_POOL_STATS = {"created": 0, "leases": 0, "evicted": 0, "closed": 0}
+_POOL_LOOP = None  # 修 bug「长驻池trim假关闭」：取池时记下事件循环
+
+
+def _pool_key(mode: str, purl: str, verify: bool,
+              follow_redirects: bool) -> tuple:
+    # 代理地址含账号密码，只作进程内 dict 键，绝不进日志/status。
+    return (mode, purl, bool(verify), bool(follow_redirects))
+
+
+def _build_pooled(mode: str, purl: str, verify: bool,
+                  follow_redirects: bool):
+    """按模式造一个长驻池底层客户端（超时由租约逐请求注入，见下）。"""
+    kwargs = {"follow_redirects": follow_redirects, "trust_env": False,
+              "verify": verify, "timeout": 12.0,
+              "limits": httpx.Limits(**_POOL_LIMITS)}
+    if mode == "on" and purl:
+        return httpx.AsyncClient(**kwargs, **_proxy_kwargs(purl))
+    if mode != "auto" or not purl:
+        return httpx.AsyncClient(**kwargs)
+    direct = httpx.AsyncClient(**kwargs)
+    proxied = httpx.AsyncClient(**kwargs, **_proxy_kwargs(purl))
+    return _AdaptiveAsyncClient(direct, proxied)
+
+
+class _PooledLease:
+    """长驻池租约：外形同 AsyncClient，aclose/__aexit__ 只归还不关池。
+
+    timeout 是租约级默认：调用方 async_client(timeout=X) 后 client.get()
+    不带 timeout 时用 X（与旧「每客户端一个 timeout」语义一致）；
+    get/post 显式带 timeout 时以显式为准。build_request 同理注入，
+    send 的请求已带 timeout extension，不再改。
+    """
+
+    def __init__(self, underlying, timeout: float, key: tuple):
+        self._underlying = underlying
+        self._timeout = timeout
+        self.pooled_key = key
+
+    @property
+    def is_closed(self) -> bool:
+        return bool(getattr(self._underlying, "is_closed", False))
+
+    def __getattr__(self, name):
+        # _mounts 等底层属性透传（诊断/单测）；私有字段走 __dict__ 不进这里。
+        return getattr(self._underlying, name)
+
+    def build_request(self, *args, **kwargs):
+        if kwargs.get("timeout") is None:
+            kwargs["timeout"] = self._timeout
+        return self._underlying.build_request(*args, **kwargs)
+
+    async def send(self, request, **kwargs):
+        return await self._underlying.send(request, **kwargs)
+
+    async def get(self, url, **kwargs):
+        if kwargs.get("timeout") is None:
+            kwargs["timeout"] = self._timeout
+        return await self._underlying.get(url, **kwargs)
+
+    async def post(self, url, **kwargs):
+        if kwargs.get("timeout") is None:
+            kwargs["timeout"] = self._timeout
+        return await self._underlying.post(url, **kwargs)
+
+    async def aclose(self) -> None:
+        return None  # 归还租约；池由 close/invalidate/trim 统一关
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return None
+
+
+def _acquire_pooled(mode: str, purl: str, timeout: float,
+                    follow_redirects: bool, verify: bool) -> _PooledLease:
+    global _POOL_LOOP
+    try:
+        _POOL_LOOP = asyncio.get_running_loop()
+    except RuntimeError:
+        _log.debug("acquire pooled without loop", exc_info=True)
+    key = _pool_key(mode, purl, verify, follow_redirects)
+    evicted = []
+    with _POOL_LOCK:
+        client = _POOLED.get(key)
+        if client is not None and getattr(client, "is_closed", False):
+            _POOLED.pop(key, None)
+            client = None
+        if client is None:
+            client = _build_pooled(mode, purl, verify, follow_redirects)
+            _POOLED[key] = client
+            _POOL_STATS["created"] += 1
+            # 超封顶淘汰最旧的其它键（代理配置来回切换时旧池不囤积）；
+            # 淘汰池的真关闭在锁外调度，不阻塞取池路径。
+            while len(_POOLED) > _POOL_MAX_KEYS:
+                old_key = next(k for k in _POOLED if k != key)
+                evicted.append(_POOLED.pop(old_key))
+                _POOL_STATS["evicted"] += 1
+        _POOL_STATS["leases"] += 1
+    for old in evicted:
+        _schedule_pool_close(old)
+    return _PooledLease(client, timeout, key)
+
+
+def _schedule_pool_close(client) -> None:
+    # 修 bug「长驻池trim假关闭」：memguard看门狗线程无running loop，
+    # 原先调度必失败、池从未真关。改用取池时记下的loop跨线程调度。
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = _POOL_LOOP
+    if loop is None or loop.is_closed():
+        _log.debug("pool close without running loop, dropped")
+        return
+    try:
+        fut = asyncio.run_coroutine_threadsafe(
+            _close_one_pool(client), loop)
+    except RuntimeError:
+        _log.debug("pool close schedule failed", exc_info=True)
+        return
+    fut.add_done_callback(_pool_close_done)
+
+
+def _pool_close_done(task) -> None:
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        _log.debug("pooled client close failed: %s", exc)
+
+
+async def _close_one_pool(client) -> None:
+    try:
+        await client.aclose()
+        with _POOL_LOCK:
+            _POOL_STATS["closed"] += 1
+    except (RuntimeError, OSError, ValueError, AttributeError):
+        _log.debug("pooled client aclose failed", exc_info=True)
+
+
+async def close_pooled_clients() -> int:
+    """关机：关闭全部长驻池（lifespan 退出调用）。返回关闭个数。"""
+    with _POOL_LOCK:
+        clients = list(_POOLED.values())
+        _POOLED.clear()
+    for client in clients:
+        await _close_one_pool(client)
+    return len(clients)
+
+
+async def invalidate_pooled_clients() -> int:
+    """代理配置变更后失效全部长驻池，下次取池按新配置重建。
+
+    键里已含模式+代理地址，新配置本就会走新池；这里把旧池立即关掉，
+    不等淘汰/trim，避免旧代理连接被误复用或长期占内存。"""
+    return await close_pooled_clients()
+
+
+def trim_pooled_clients(level: int = 1) -> dict:
+    """memguard 回调：内存压力时关闭长驻池释放空闲连接（可重建）。
+
+    trim 在看门狗线程调用、无事件循环：只摘注册表并尝试调度关闭；
+    无 loop 时连接靠 keepalive_expiry 自行回收，下次取池重建新池。
+    在途请求持有底层引用不受影响（httpx 关闭只拒新请求）。"""
+    with _POOL_LOCK:
+        clients = list(_POOLED.values())
+        _POOLED.clear()
+    for client in clients:
+        _schedule_pool_close(client)
+    return {"source_pools_closed": len(clients)}
+
+
+def pooled_stats() -> dict:
+    """长驻池计数（status 可观测；不含代理地址）。"""
+    with _POOL_LOCK:
+        return {"pools": len(_POOLED),
+                "modes": sorted({k[0] for k in _POOLED}),
+                **_POOL_STATS}
+
+
 def async_client(*, timeout: float = 12.0, follow_redirects: bool = True,
                  verify: bool = True, px: str | None = None) -> httpx.AsyncClient:
     """构造访问资源站用的异步客户端。
 
-    - px 显式给出（""或URL）时：按该值构造（兼容旧调用，不做自适应）；
-    - px=None（默认）时：按配置的代理模式构造——off 直连、on 全走代理、
-      auto 返回自适应客户端（直连失败按主机自动切代理）。
+    - px 显式给出（""或URL）时：按该值构造一次性客户端（管理页测速
+      等单次调用，不进长驻池，避免任意代理地址把池键打爆）；
+    - px=None（默认）时：按配置的代理模式取长驻池租约——off 直连、
+      on 全走代理、auto 自适应（直连失败按主机自动切代理），
+      搜索/建库/翻页共用 keepalive。无运行事件循环时（同步构造
+      场景/单测）回退旧的一次性构造，连接不跨 loop 复用。
     """
     if px is not None:
         url = px.strip()
@@ -287,6 +488,12 @@ def async_client(*, timeout: float = 12.0, follow_redirects: bool = True,
 
     mode = proxy_mode()
     purl = source_proxy()
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        pass  # 无 loop：走下方一次性构造（旧行为）
+    else:
+        return _acquire_pooled(mode, purl, timeout, follow_redirects, verify)
     if mode == "on" and purl:
         return httpx.AsyncClient(**_client_kwargs(timeout, follow_redirects, verify),
                                  **_proxy_kwargs(purl))
@@ -465,12 +672,3 @@ class _AdaptiveSyncClient(_AdaptiveBase):
             "POST", url, params=params, content=content, json=json,
             headers=headers, timeout=timeout)
         return self.send(req)
-
-
-def _strip_send_kw(kw: dict) -> dict:
-    send_keys = {"extensions", "timeout"}
-    return {k: v for k, v in kw.items() if k not in ("stream",) }
-
-
-def _send_only_kw(kw: dict) -> dict:
-    return {k: v for k, v in kw.items() if k in ("extensions", "timeout")}

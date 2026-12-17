@@ -327,14 +327,3 @@ async def sniff(client, page_url: str, referer: str = "",
     return None
 
 
-def sniff_sync_html(html_text: str, base_url: str = "") -> str | None:
-    """不发请求，只对已有 HTML 做解析（供已抓到页面的调用方复用）。"""
-    text = _decode_escapes(html_text)
-    pa = _extract_player_aaaa(text)
-    if pa:
-        for k in ("url", "playUrl", "playurl", "link"):
-            v = pa.get(k)
-            if isinstance(v, str) and _is_media(v):
-                return urllib.parse.urljoin(base_url, v.strip())
-    cand = _extract_inline(text) or _try_b64_media(text)
-    return urllib.parse.urljoin(base_url, cand) if cand else None

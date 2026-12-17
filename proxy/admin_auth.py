@@ -76,13 +76,6 @@ def _cfg_int(cfg: dict, key: str, default: int) -> int:
         return default
 
 
-def _cfg_float(cfg: dict, key: str, default: float) -> float:
-    try:
-        return float(cfg.get(key, default) or 0)
-    except (TypeError, ValueError):
-        return default
-
-
 def token_info(cfg: dict, now: float | None = None) -> dict:
     """令牌状态（不含原文，供管理页展示）。
 

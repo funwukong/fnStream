@@ -855,14 +855,6 @@ def _host_of(url: str) -> str:
     return host
 
 
-def _reset_host_cache() -> None:
-    global _host_last_prefix, _host_last_host
-    with _host_cache_lock:
-        _host_cache.clear()
-    _host_last_prefix = ""
-    _host_last_host = ""
-
-
 def _ad_like_duration(total: float) -> bool:
     return 10.0 <= total <= 180.0
 

@@ -42,12 +42,14 @@ def parse_query(keyword):
     return {"text": text or (keyword or "").strip(), "year": year, "type": typ}
 
 
-def score(brief, keyword, year=""):
-    query = parse_query(keyword)
+def _score_parsed(brief, query, nk, year="", grams=None):
+    """score 的预计算版：query 解析与 nk 规范化由调用方算一次复用。
+
+    rank 对每条 brief 调 score 时，旧实现每条都重跑 parse_query +
+    norm(keyword)（正则多趟），brief 多时是纯浪费；口径与 score 一致。
+    """
     year = year or query["year"]
-    keyword = query["text"]
     nt = norm(str(brief.get("title") or ""))
-    nk = norm(keyword)
     if not nt or not nk:
         return 0
     if nt == nk:
@@ -59,7 +61,8 @@ def score(brief, keyword, year=""):
     elif nk in norm(str(brief.get("alias") or "")):
         s = 600
     else:
-        grams = {nk[index:index + 2] for index in range(len(nk) - 1)}
+        if grams is None:
+            grams = {nk[index:index + 2] for index in range(len(nk) - 1)}
         hits = sum(gram in nt for gram in grams)
         coverage = hits / max(1, len(grams))
         if len(grams) < 2 or coverage < 0.7:
@@ -83,18 +86,30 @@ def score(brief, keyword, year=""):
     return s
 
 
+def score(brief, keyword, year=""):
+    query = parse_query(keyword)
+    return _score_parsed(brief, query, norm(query["text"]), year)
+
+
 def rank(briefs, keyword):
     if not str(keyword or "").strip():
         return list(briefs)
-    q = parse_query(keyword)
-    ranked = [(score(brief, keyword), index, brief)
+    query = parse_query(keyword)
+    nk = norm(query["text"])
+    grams = {nk[index:index + 2] for index in range(len(nk) - 1)}
+    ranked = [(_score_parsed(brief, query, nk, grams=grams), index, brief)
               for index, brief in enumerate(briefs)]
     return [brief for relevance, _, brief in sorted(
         ranked, key=lambda item: (-item[0], item[1])) if relevance > 0]
 
 
+def exact_key(keyword):
+    """同名判定键：查询解析 + 规范化只算一次，供增量判定复用。"""
+    return norm(parse_query(keyword)["text"])
+
+
 def has_exact(titles, keyword):
-    nk = norm(parse_query(keyword)["text"])
+    nk = exact_key(keyword)
     for t in titles:
         title = t.get("title") if isinstance(t, dict) else getattr(t, "title", "")
         if norm(str(title or "")) == nk:

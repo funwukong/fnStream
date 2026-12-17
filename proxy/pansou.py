@@ -475,11 +475,6 @@ def _pansou_real_played(mg: str) -> bool:
         return False
     return True
 
-def _pansou_forget_play_evidence(mg: str) -> None:
-    """手动清掉起播证据（仅供测试与显式重置使用；``_pansou_reset`` 不调）。"""
-    if mg:
-        _PANSOU_REAL_PLAY.pop(mg, None)
-
 def _pansou_trim_maps() -> None:
     """两张意图表都按时间裁剪，长期挂机不会无界增长。"""
     if len(_PANSOU_USER_PICK) > _PANSOU_MAX:
@@ -675,7 +670,7 @@ def _pansou_search_rows(title: str, _transport=None) -> list[tuple[str, str, str
         return []
     try:
         payload = resp.json()
-    except Exception:
+    except ValueError:  # 响应非 JSON
         _pansou_record_search_error("non_json", title)
         return []
     if not isinstance(payload, dict) or payload.get("code", 0) != 0:
@@ -890,25 +885,6 @@ def _pansou_snapshot(mg: str, mark_stale: bool = False):
     if mark_stale:
         _pansou_drop_snap(mg)
     return None
-
-
-def _pansou_snapshot_for(index: int, mark_stale: bool = False):
-    """按集序找任一派生目标的快照（同一部片的所有集共用 mg 命运，这里按
-    target 上的 index 精确取，取不到再退回任意快照）。"""
-    best = None
-    for mg, snap in list(_PANSOU_MAN_SNAP.items()):
-        if not _pansou_snap_fresh(snap):
-            if mark_stale:
-                _pansou_drop_snap(mg)
-            continue
-        try:
-            if int(snap.get("index") or 0) == int(index or 0):
-                return snap
-        except (TypeError, ValueError):
-            continue
-        if best is None:
-            best = snap
-    return best
 
 
 def _pansou_reset(mg: str) -> None:

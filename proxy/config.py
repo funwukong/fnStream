@@ -555,12 +555,8 @@ DEFAULTS = {
     # 分片编码参数(SPS)指纹去广告：识别"重新编码拼接、无任何结构特征"的广告。
     # 只读分片头 4~32KB，按块时长加权投票 + 多重守卫，判定不确定时绝不删。
     "ad_filter_sps": True,
-    # 红果剧场虚拟库：内嵌 hongguo-web 引擎（Node 子进程，127.0.0.1:18099）
-    # 提供元数据/解密播放流，只分流红果数据。hgdj_url 留空=内嵌引擎；
-    # 填自定义地址=外置同协议服务。解密缓存字节上限默认 2GB。
-    "hgdj_enabled": False,
-    "hgdj_url": "",
-    "hgdj_cache_max_mb": 2048,
+    # 红果模块已移除（修 bug「红果模块很卡」）：hgdj_* 默认键删除，
+    # 旧配置残留键经 _DEPRECATED 兼容忽略（读入清除、不再写回）。
     # ---- P2 开关 ----
     # 追剧提醒：开启后，收藏的剧集数变多时在管理页 / _ext/follow 提醒。
     "follow_enabled": True,
@@ -584,12 +580,10 @@ DEFAULTS = {
     "related_enabled": True,
     # 直播频道：不内置频道源，只播用户自定义订阅；与影视库隔离，
     # 只进独立「直播频道」库，不进分类/榜单/全局搜索。
-    # 无可用订阅时不显示直播库。zhibo_sections 为旧键兼容保留，不再过滤。
+    # 无可用订阅时不显示直播库。订阅自动刷新间隔固定 10 小时
+    # （zhibo.AUTO_REFRESH_HOURS），开关在 zhibo_auto_refresh；
+    # 旧键 zhibo_sections / zhibo_refresh_hours 已删（见 _DEPRECATED）。
     "zhibo_enabled": True,
-    "zhibo_sections": [],
-    # 订阅自动刷新间隔固定 10 小时（zhibo.AUTO_REFRESH_HOURS）；
-    # 本键兼容保留，开关在 zhibo_auto_refresh。
-    "zhibo_refresh_hours": 10,
     "zhibo_auto_refresh": True,
     # 隐藏全失效频道（无 alive=1 线路）：默认开，管理台可关。
     "zhibo_hide_dead": True,
@@ -619,7 +613,12 @@ _DEPRECATED = {"public_base", "strm_root", "library_visible_users", "t4_sources"
                # P2-11：已删键。旧磁盘文件里的残留键若不进 _DEPRECATED，会被
                # load() 原样带入内存、后续任一次 _persist 写回，永久保留。
                "catalog_subcat_enabled",  # v1.2.30 二级库目录整体下线时已删
-               "catalog_cat_exclude"}  # v1.2.12 已删
+               "catalog_cat_exclude",  # v1.2.12 已删
+               # 直播旧键：分区过滤与刷新间隔早已无人读，刷新固定 10 小时。
+               # 老配置读入不报错，load() 时清除，不再写回。
+               "zhibo_sections", "zhibo_refresh_hours",
+               # 红果模块已移除：旧 hgdj_* 配置兼容忽略。
+               "hgdj_enabled", "hgdj_url", "hgdj_cache_max_mb"}
 _BUILTIN_IDS = {s["id"] for s in DEFAULT_SOURCES}
 
 
@@ -1594,18 +1593,23 @@ _TOTAL_RAM_MB: int | None = None
 
 
 def _total_ram_mb() -> int:
-    global _TOTAL_RAM_MB
-    if _TOTAL_RAM_MB is None:
-        try:
-            for line in open("/proc/meminfo", encoding="utf-8"):
-                if line.startswith("MemTotal:"):
-                    _TOTAL_RAM_MB = int(line.split()[1]) // 1024
-                    break
-        except (OSError, ValueError, IndexError):
-            _log.debug("meminfo read failed", exc_info=True)
-        if _TOTAL_RAM_MB is None:
-            _TOTAL_RAM_MB = 4096
-    return _TOTAL_RAM_MB
+    """内存上限统一口径（全面分析第一批②）：与 memguard 同源。
+
+    此前这里只读 /proc/meminfo 物理内存，memguard 读 cgroup 上限，
+    双口径不一致：大内存宿主上小内存容器（cgroup 限 1G）在这里被
+    判 standard 档（四缓存合计约 320MB），memguard 却按 tiny 裁剪，
+    缓存档位不收紧、靠看门狗事后裁。现统一走 memguard.limit_mb()
+    = min(物理内存, cgroup 上限)（FNM_MEM_LIMIT_MB 可覆盖，读不到
+    按 4096 不误收紧），两处档位同源。_TOTAL_RAM_MB 显式赋值仍
+    作为测试/排障覆盖缝保留。"""
+    if _TOTAL_RAM_MB is not None:
+        return _TOTAL_RAM_MB
+    try:
+        import memguard
+        return int(memguard.limit_mb())
+    except (ImportError, AttributeError, TypeError, ValueError):
+        _log.debug("memguard limit unavailable, assume 4096", exc_info=True)
+        return 4096
 
 
 def cache_budget_mb(key: str) -> int:
@@ -1619,8 +1623,9 @@ def cache_budget_mb(key: str) -> int:
     profile = str(config.read("cache_budget_profile", "auto") or "auto")
     default = CACHE_BUDGET_PROFILES["standard"][key]
     if profile == "auto":
-        # 小内存 NAS（≤1.5GB）自动 low 档：standard 合计约 320MB，
-        # 叠加双 Node 进程在 512MB-1GB 机器上有 OOM 风险。
+        # 小内存（统一口径 min(物理,cgroup) ≤1.5GB）自动 low 档：
+        # standard 合计约 320MB，叠加双 Node 进程在 512MB-1GB
+        # 机器/容器上有 OOM 风险。小内存容器现在也能正确收紧。
         profile = "low" if _total_ram_mb() <= 1536 else "standard"
     if profile == "custom":
         return clamp_cache_budget_mb(config.read(key, default), default)

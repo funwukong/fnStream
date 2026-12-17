@@ -75,7 +75,7 @@ if os.path.isdir(_VENDOR) and _VENDOR not in sys.path:
     sys.path.insert(0, _VENDOR)
 try:
     import segno  # type: ignore
-except Exception:  # noqa: BLE001
+except ImportError:
     segno = None  # type: ignore
 
 

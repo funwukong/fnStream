@@ -53,19 +53,35 @@ Referer，代理时注入。
 channels.json 与独立 epg.json 配对拉取（多镜像、EPG 过期跳过），
 每 15 分钟刷新；模块停用/删除时托管订阅同步停用/移除。未安装
 zhibo 时不存在该订阅，不破坏「无内置频道」规矩。
+
+台标：m3u 属性单/双引号都认，logo/icon 等别名键都收，协议相对
+地址（//图床/…）补 https、大写 scheme 归一小写（normalize_logo_url，
+存量落盘数据经合并池重归一同样受益）；真实订阅刷新后有界预热
+首屏台标进海报缓存（poster_proxy.schedule_logo_prewarm，限量
+单飞、失败不入负缓存），整墙取图不再首屏现抓占位。源里没台标
+时按池田 2026-12-17 指定仓库 mytv-android/myTVlogo 运行时拉取
+logo_list.txt 索引、按台名归一精确匹配兜底（资产不打进包，
+只引用原仓库 raw 地址；匹配不准宁缺勿错）。
+EPG：订阅自带节目单优先；缺失时按池田指定仓库
+mickophoenix/epg 的 pl.xml.gz（XMLTV）运行时拉取，只保留
+当前时间窗节目、按台名归一精确匹配补 overview，不打进包。
 """
 from __future__ import annotations
 
+import functools
+import gzip
 import hashlib
+import io
 import json
 import logging
 import os
 import re
 import threading
 import time
+import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 _log = logging.getLogger(__name__)
 
@@ -116,14 +132,57 @@ DEFAULT_UA = "Mozilla/5.0"
 MAX_LINES = 20
 # 自定义订阅响应大小上限，防误填大文件把内存/落盘撑爆。
 _MAX_SUB_BYTES = 10 * 1024 * 1024
+# 台标/EPG 兜底源（池田 2026-12-17 指定仓库；运行时拉取缓存，
+# 资产不打进包）：logo_list.txt 为 img/<台名>.png 文件名索引
+# （约 6.7k 条/83KB，AGPL-3.0 仓库，只引用 raw 地址不分发资产）；
+# pl.xml.gz 为 XMLTV 节目单（约 510 台/2MB gz，e.xml 原文 55MB
+# 不拉）。台标索引 7 天刷一次，EPG 12 小时刷一次，只保留
+# [now-2h, now+36h] 窗口节目防内存/落盘膨胀。
+_LOGO_INDEX_URL = ("https://raw.githubusercontent.com/"
+                   "mytv-android/myTVlogo/main/logo_list.txt")
+_LOGO_IMG_BASE = ("https://raw.githubusercontent.com/"
+                  "mytv-android/myTVlogo/main/img/")
+_EPG_XML_URL = ("https://raw.githubusercontent.com/"
+                "mickophoenix/epg/main/pl.xml.gz")
+_LOGO_META_INTERVAL_S = 7 * 24 * 3600
+_EPG_META_INTERVAL_S = 12 * 3600
+_MAX_LOGO_INDEX_BYTES = 1024 * 1024
+_MAX_EPG_GZ_BYTES = 8 * 1024 * 1024
 
 
 _LOCK = threading.Lock()
+# 合并池构建单飞锁：并发请求只让一个线程做全量 merge，其余等
+# 同一版本结果，避免每次列表/计数请求都重算饿死事件循环。
+_POOL_LOCK = threading.Lock()
 _cache: dict = {"epg": {}, "epg_generated": "", "loaded": False,
                 "last_fetch_at": 0.0, "last_ok": None, "last_error": "",
                 # sub_id -> {url, format, generated, channels, fetched_at,
                 #             last_ok, last_error}
-                "subs": {}}
+                "subs": {},
+                # 直播数据版本号：订阅频道/EPG 真实变化、落盘载入、
+                # 订阅增删启停导致 EPG 重建时递增（进程内单调，reset
+                # 也不回退，防 providers/app 缓存键跨代碰撞）。合并池、
+                # channels/total、titles/briefs 共用同一版本失效。
+                "version": 0,
+                # EPG 当前对应的启用订阅指纹；指纹变了先重建 EPG。
+                "epg_key": None,
+                # 合并池快照 {key, rows, stats} 与 channels 变体缓存
+                # {variant_key: rows 元组}，均只存内部引用，对外拷贝。
+                "pool": None,
+                "channels_cache": {},
+                # 台标/EPG 兜底索引（运行时拉取落盘 zhibo_meta.json）：
+                # meta_logo {台名归一键: 文件名}、meta_epg {键: 节目行}。
+                "meta_logo": {}, "meta_epg": {},
+                "meta_logo_at": 0.0, "meta_epg_at": 0.0,
+                "meta_error": ""}
+_META_LOCK = threading.Lock()
+
+
+def _bump_data_version_locked() -> None:
+    """数据版本递增并清派生缓存（调用时须持 _LOCK）。"""
+    _cache["version"] = int(_cache.get("version") or 0) + 1
+    _cache["pool"] = None
+    _cache["channels_cache"] = {}
 
 
 def _state_dir() -> Path:
@@ -143,6 +202,10 @@ def _epg_path() -> Path:
 
 def _subs_path() -> Path:
     return _state_dir() / "zhibo_subscriptions.json"
+
+
+def _meta_path() -> Path:
+    return _state_dir() / "zhibo_meta.json"
 
 
 def _atomic_write_json(path: Path, data: dict) -> None:
@@ -301,11 +364,26 @@ _CAT_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 
+# 测试频道分组标记（简繁/混排）：18+ 改名测试频道后，订阅分组
+# group-title="测试频道"/「測試頻道_0799」是唯一归类信号，台名
+# 本身（XXL/Playboy TV 等）多半不含成人关键词。修 bug「订阅
+# 测试频道无法在测试频道类别显示」：此前 _classify_text 不认
+# 该标记，分组兜底落空，频道散进其他/国外等类，勾选测试频道
+# 也看不到。
+_TEST_GROUP_MARKERS = ("测试频道", "測試頻道", "测试頻道", "測試频道")
+
+
+def _is_test_group(text: str) -> bool:
+    return any(w in str(text or "") for w in _TEST_GROUP_MARKERS)
+
+
 def _classify_text(text: str) -> str | None:
     raw = str(text or "").upper()
     norm = re.sub(r"[\s\-_·.]+", "", raw)
     if not norm:
         return None
+    if _is_test_group(text):
+        return "18频道"
     if any(w in norm for w in _ADULT_KW) or _ADULT_RE.search(raw):
         return "18频道"
     if any(w in norm for w in _UHD_KW):
@@ -331,12 +409,19 @@ def category_of(row, group: str = "", section: str = "") -> str:
     但先命中港澳台；CCTV5 体育先命中央视；湖南/北京卫视命中
     卫视而非地方；上海五星体育命中体育而非地方）。
     """
+    groups: list[str] = []
     if isinstance(row, dict):
         name = str(row.get("name") or "")
         group = group or str(row.get("group") or "")
         section = section or str(row.get("section") or "")
+        groups = [str(g or "") for g in row.get("_groups") or []]
     else:
         name = str(row or "")
+    # 订阅明确标了测试频道分组时以分组为准（优先于台名关键词）：
+    # 台名含 Sport/国际等词也会被名称判定抢走，整组散掉。
+    if _is_test_group(group) or _is_test_group(section) \
+            or any(_is_test_group(g) for g in groups):
+        return "18频道"
     return (_classify_text(name) or _classify_text(group)
             or _classify_text(section) or "其他")
 
@@ -351,7 +436,10 @@ def enabled_categories() -> list[str]:
     raw = _cfg_read("zhibo_categories", None)
     if not isinstance(raw, list):
         return list(DEFAULT_CATEGORIES)
-    picked = {str(x) for x in raw}
+    # 显示名映射回内部键：配置里若存了「测试频道」（改名后任何
+    # 一处按 label 保存），不映射则勾了也永远隐藏。
+    _label_to_key = {v: k for k, v in CATEGORY_LABELS.items()}
+    picked = {_label_to_key.get(str(x), str(x)) for x in raw}
     if not _cfg_read("zhibo_categories_v2", False):
         picked |= set(_MIGRATE_ADD_CATEGORIES)
         try:
@@ -422,7 +510,8 @@ def _clean_name(name: str, upper: bool = True) -> str:
     return re.sub(r"[\s\-_·./|]+", "", s)
 
 
-def canonical_name(name: str) -> str:
+@functools.lru_cache(maxsize=8192)
+def _canonical_name_cached(name: str) -> str:
     """频道名归一到标准台名（同台合并键与显示名）。
 
     中央1台/CCTV1/央视一套/CCTV1综合/中央高清1台 -> CCTV-1；
@@ -479,6 +568,11 @@ def canonical_name(name: str) -> str:
     if disp.endswith("频道") and len(disp) > 2:
         disp = disp[:-2]
     return _done(_ALIAS.get(s, disp))
+
+
+def canonical_name(name: str) -> str:
+    """频道名归一（有界 memo：同名跨订阅/刷新反复出现，不重复正则清洗）。"""
+    return _canonical_name_cached(str(name or ""))
 
 
 def _derived_id(name: str) -> str:
@@ -547,6 +641,45 @@ def _norm_line(ln) -> dict | None:
             "kbs": _kbs_of(ln.get("kbs"))}
 
 
+# 台标别名键（优先级序）：不同订阅写法不一，tvg-logo 是 m3u 标准，
+# logo/icon 是 channels.json 与部分 m3u 的常见别名。键名大小写不敏感。
+_LOGO_KEYS = ("tvg-logo", "logo", "icon", "tvg_logo", "logo-url",
+              "logo_url", "icon-url", "icon_url", "tvg-icon")
+
+
+def normalize_logo_url(value) -> str:
+    """台标地址归一（修「台标解析丢非标准写法」）。
+
+    剥首尾空白与成对引号（单/双）；协议相对 //图床/… 补 https:；
+    HTTP://、Https:// 等大写 scheme 归一小写（下游 inject/海报
+    代理只认小写 http 开头，不归一整墙占位）。其余形态（相对
+    路径、data: 等）原样保留，不臆造地址、不拼第三方图床兜底。
+    """
+    s = str(value or "").strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
+        s = s[1:-1].strip()
+    if s.startswith("//"):
+        s = "https:" + s
+    m = re.match(r"(https?)://", s, re.I)
+    if m:
+        s = m.group(1).lower() + "://" + s[m.end():]
+    return s
+
+
+def _logo_of(row: dict) -> str:
+    """频道行 -> 台标地址（别名键 + 大小写不敏感，归一后返回）。"""
+    for key in _LOGO_KEYS:
+        val = row.get(key)
+        if isinstance(val, str) and val.strip():
+            return normalize_logo_url(val)
+    lowered = {str(k).lower(): v for k, v in row.items()}
+    for key in _LOGO_KEYS:
+        val = lowered.get(key)
+        if isinstance(val, str) and val.strip():
+            return normalize_logo_url(val)
+    return ""
+
+
 def _norm_channel(row, *, default_section: str = "自定义") -> dict | None:
     """任意来源的频道行 -> 统一形态 {id,name,section,group,logo,lines}。"""
     if not isinstance(row, dict):
@@ -563,7 +696,7 @@ def _norm_channel(row, *, default_section: str = "自定义") -> dict | None:
                           default_section)
     out = {"id": cid, "name": name, "section": section,
            "group": str(row.get("group") or ""),
-           "logo": str(row.get("logo") or "").strip(),
+           "logo": _logo_of(row),
            "lines": lines}
     if isinstance(row.get("_ids"), list) and row["_ids"]:
         out["_ids"] = [str(x) for x in row["_ids"]]
@@ -620,6 +753,8 @@ def merge_channels(groups: list[tuple]) -> list[dict]:
             if cur is None:
                 cur = dict(row, name=canon, lines=[], _custom=is_custom,
                            _origins=[origin],
+                           _groups=[g for g in (row.get("group"),
+                                                row.get("section")) if g],
                            _ids=list(row.get("_ids") or [row["id"]]),
                            _logo_n=len(row["lines"]) if row.get("logo") else 0)
                 out.append(cur)
@@ -632,6 +767,11 @@ def merge_channels(groups: list[tuple]) -> list[dict]:
                 for _i in row.get("_ids") or [row["id"]]:
                     if _i not in cur["_ids"]:
                         cur["_ids"].append(_i)
+                # 同台多订阅分组全保留：先到普通分组、后到测试频道
+                # 分组时，分类判定仍能看到测试标记（不被首组吞掉）。
+                for _g in (row.get("group"), row.get("section")):
+                    if _g and _g not in cur.setdefault("_groups", []):
+                        cur["_groups"].append(_g)
                 if row.get("logo") and len(row["lines"]) > cur.get("_logo_n", 0):
                     cur["logo"] = row["logo"]
                     cur["_logo_n"] = len(row["lines"])
@@ -691,19 +831,32 @@ def _merge_same_name(rows: list[dict]) -> list[dict]:
     return merge_channels([(rows, True)])
 
 
-_ATTR_RE = re.compile(r'([\w-]+)="([^"]*)"')
+# 属性值单/双引号都认（修「台标解析丢非标准写法」：不少订阅
+# tvg-logo='…' 单引号，旧正则只认双引号，台标与分组整行丢弃）。
+_ATTR_RE = re.compile(r"""([\w-]+)=(?:\"([^\"]*)\"|'([^']*)')""")
+
+
+def _parse_attrs(text: str) -> dict:
+    return {k.lower(): (dq if dq else sq)
+            for k, dq, sq in _ATTR_RE.findall(text)}
 
 
 def _extinf_name(rest: str) -> tuple[dict, str]:
-    """#EXTINF 行后半段 -> (属性 dict, 频道名)。逗号在引号外才算分隔。"""
-    in_quote = False
+    """#EXTINF 行后半段 -> (属性 dict, 频道名)。逗号在引号外才算分隔。
+
+    引号只在属性值位置（紧跟 =）开启，避免未加引号值里的撇号
+    （如 tvg-name=Bob's）误开引号把分隔逗号吞掉。
+    """
+    quote = ""
     for i, ch in enumerate(rest):
-        if ch == '"':
-            in_quote = not in_quote
-        elif ch == "," and not in_quote:
-            attrs = {k.lower(): v for k, v in _ATTR_RE.findall(rest[:i])}
-            return attrs, rest[i + 1:].strip()
-    return {k.lower(): v for k, v in _ATTR_RE.findall(rest)}, ""
+        if quote:
+            if ch == quote:
+                quote = ""
+        elif ch in ("\"", "'") and i > 0 and rest[i - 1] == "=":
+            quote = ch
+        elif ch == ",":
+            return _parse_attrs(rest[:i]), rest[i + 1:].strip()
+    return _parse_attrs(rest), ""
 
 
 def _split_url_headers(url: str) -> tuple[str, str, str]:
@@ -733,7 +886,10 @@ def parse_m3u(text: str) -> list[dict]:
             attrs, name = _extinf_name(line.split(":", 1)[1] if ":" in line else "")
             pending = {
                 "name": name or attrs.get("tvg-name", "").strip(),
-                "logo": attrs.get("tvg-logo", "").strip(),
+                # 台标别名（tvg-logo 标准、logo/icon 常见变体），
+                # 归一（//补 https/大写 scheme）在 _norm_channel。
+                "logo": next((attrs[k].strip() for k in _LOGO_KEYS
+                              if attrs.get(k, "").strip()), ""),
                 "group": attrs.get("group-title", "").strip() or group,
                 "ua": attrs.get("user-agent", "").strip(),
                 "referer": (attrs.get("http-referrer", "")
@@ -855,10 +1011,235 @@ def _cleanup_legacy_cache() -> None:
                        path, exc_info=True)
 
 
-def _rebuild_epg_locked() -> None:
-    """EPG 只来自启用自定义订阅自带的 epg 字段。"""
+# ---------------- 台标/EPG 兜底索引（运行时拉取） ----------------
+
+def _meta_key(name: str) -> str:
+    """台标/EPG 匹配键：同台归一后清洗（CCTV-1/CCTV1/中央1台同键）。
+
+    只做精确归一匹配，不做模糊/子串——匹配不准宁缺勿错，
+    防张冠李戴（北京卫视≠北京台靠 canonical_name 本身区分）。
+    """
+    return _clean_name(canonical_name(str(name or "")))
+
+
+def _parse_logo_index(text: str) -> dict:
+    """logo_list.txt（每行一个 img 文件名主干）-> {匹配键: 文件名}。
+
+    同键多文件（如 CCTV1 与 CCTV-1）优先无前导 -、更短者；
+    前导 - 的条目文件真实存在（-CCTV1.png），不丢弃只降优先。
+    """
+    out: dict[str, str] = {}
+    for line in str(text or "").splitlines():
+        stem = line.strip()
+        if not stem or "/" in stem or "\\" in stem:
+            continue
+        if stem.lower().endswith(".png"):
+            stem = stem[:-4]
+        key = _meta_key(stem.lstrip("-"))
+        if not key:
+            continue
+        cur = out.get(key)
+        if cur is None or (cur.startswith("-") and not stem.startswith("-")) \
+                or (cur.startswith("-") == stem.startswith("-")
+                    and len(stem) < len(cur)):
+            out[key] = stem
+    return out
+
+
+def _xmltv_time_ms(value: str) -> int:
+    """XMLTV 时间 YYYYMMDDHHMMSS +ZZZZ -> epoch ms（手切防 strptime 慢）。"""
+    s = str(value or "").strip()
+    dt = datetime(int(s[0:4]), int(s[4:6]), int(s[6:8]),
+                  int(s[8:10]), int(s[10:12]), int(s[12:14]),
+                  tzinfo=timezone.utc)
+    offset = 0
+    tail = s[14:].strip()
+    if len(tail) >= 5 and tail[0] in "+-":
+        sign = 1 if tail[0] == "+" else -1
+        offset = sign * (int(tail[1:3]) * 60 + int(tail[3:5])) * 60000
+    return int(dt.timestamp() * 1000) - offset
+
+
+def _parse_xmltv_epg(data: bytes, now_ms: int | None = None) -> dict:
+    """XMLTV（可 gzip）-> {匹配键: [[start_ms, 分钟, 标题], ...]}。
+
+    只保留 [now-2h, now+36h] 窗口节目（overview 只需正在播/下一个，
+    全量 14 万条不进内存/落盘）；同键多频道（CCTV-4 与 CCTV-4
+    欧洲归一同键时）保留节目更多者，不合并防串台。
+    """
+    raw = bytes(data or b"")
+    if raw[:2] == b"\x1f\x8b":
+        raw = gzip.decompress(raw)
+    now = int(now_ms if now_ms is not None else time.time() * 1000)
+    lo, hi = now - 2 * 3600 * 1000, now + 36 * 3600 * 1000
+    by_channel: dict[str, list] = {}
+    for _event, elem in ET.iterparse(io.BytesIO(raw), events=("end",)):
+        if elem.tag != "programme":
+            continue
+        try:
+            channel = str(elem.get("channel") or "").strip()
+            start_s, stop_s = elem.get("start") or "", elem.get("stop") or ""
+            title_el = elem.find("title")
+            title = (title_el.text or "").strip() if title_el is not None else ""
+            if not channel or not title:
+                continue
+            start = _xmltv_time_ms(start_s)
+            stop = _xmltv_time_ms(stop_s)
+        except (ValueError, TypeError, OverflowError):
+            continue
+        finally:
+            elem.clear()
+        if stop <= lo or start > hi or stop <= start:
+            continue
+        minutes = max(1, (stop - start) // 60000)
+        by_channel.setdefault(channel, []).append([start, minutes, title])
+    out: dict[str, list] = {}
+    for channel, rows in by_channel.items():
+        key = _meta_key(channel)
+        if not key:
+            continue
+        rows.sort(key=lambda r: r[0])
+        if key not in out or len(rows) > len(out[key]):
+            out[key] = rows
+    return out
+
+
+def _fetch_bytes(url: str, fetcher=None, max_bytes: int = 0) -> bytes:
+    if fetcher is not None:
+        data = fetcher(url)
+        if isinstance(data, str):
+            data = data.encode("utf-8")
+        data = bytes(data or b"")
+    else:
+        import netutil
+        with netutil.sync_client(timeout=30.0) as client:
+            r = client.get(url, headers={"User-Agent": "Mozilla/5.0"})
+            r.raise_for_status()
+            data = r.content
+    if max_bytes and len(data) > max_bytes:
+        raise ValueError("兜底索引内容过大")
+    return data
+
+
+def _persist_meta_locked() -> None:
+    _atomic_write_json(_meta_path(), {
+        "logo": _cache["meta_logo"], "epg": _cache["meta_epg"],
+        "logo_at": _cache["meta_logo_at"],
+        "epg_at": _cache["meta_epg_at"]})
+
+
+def _load_meta_locked() -> None:
+    try:
+        raw = json.loads(_meta_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        _log.debug("zhibo meta disk load failed", exc_info=True)
+        return
+    if not isinstance(raw, dict):
+        return
+    if isinstance(raw.get("logo"), dict):
+        _cache["meta_logo"] = {str(k): str(v)
+                               for k, v in raw["logo"].items()}
+    if isinstance(raw.get("epg"), dict):
+        _cache["meta_epg"] = {str(k): v for k, v in raw["epg"].items()
+                              if isinstance(v, list)}
+    _cache["meta_logo_at"] = float(raw.get("logo_at") or 0)
+    _cache["meta_epg_at"] = float(raw.get("epg_at") or 0)
+
+
+def refresh_meta(fetcher=None, *, force: bool = False) -> dict:
+    """拉取台标/EPG 兜底索引（到期才拉，失败保留旧索引）。
+
+    单飞；无启用订阅时不拉（无内置频道时不产生外部请求）。
+    成功更新后 bump 数据版本，合并池重建时补台标、overview
+    补节目单。返回覆盖统计。
+    """
+    if not any(s["enabled"] for s in subscriptions()):
+        return {"skipped": "no_subscription", "changed": False,
+                "error": "", "logo_channels": 0, "epg_channels": 0}
+    if not _META_LOCK.acquire(blocking=False):
+        return {"skipped": "busy", "changed": False, "error": "",
+                "logo_channels": len(_cache.get("meta_logo", {})),
+                "epg_channels": len(_cache.get("meta_epg", {}))}
+    try:
+        now = time.time()
+        with _LOCK:
+            _load_disk_locked()
+            logo_due = force or now - float(
+                _cache.get("meta_logo_at") or 0) >= _LOGO_META_INTERVAL_S
+            epg_due = force or now - float(
+                _cache.get("meta_epg_at") or 0) >= _EPG_META_INTERVAL_S
+        changed = False
+        errors = []
+        if logo_due:
+            try:
+                text = _fetch_bytes(
+                    _LOGO_INDEX_URL, fetcher,
+                    _MAX_LOGO_INDEX_BYTES).decode("utf-8", "replace")
+                index = _parse_logo_index(text)
+                if not index:
+                    raise ValueError("台标索引为空")
+                with _LOCK:
+                    _cache["meta_logo"] = index
+                    _cache["meta_logo_at"] = now
+                changed = True
+            except (OSError, ValueError, TypeError, *_httpx_errors()) as exc:
+                _log.debug("zhibo logo meta fetch failed", exc_info=True)
+                errors.append(f"台标索引：{_safe_error(exc)}")
+        if epg_due:
+            try:
+                data = _fetch_bytes(_EPG_XML_URL, fetcher,
+                                    _MAX_EPG_GZ_BYTES)
+                epg = _parse_xmltv_epg(data)
+                if not epg:
+                    raise ValueError("EPG 索引为空")
+                with _LOCK:
+                    _cache["meta_epg"] = epg
+                    _cache["meta_epg_at"] = now
+                changed = True
+            except (OSError, ValueError, TypeError, ET.ParseError,
+                    *_httpx_errors()) as exc:
+                _log.debug("zhibo epg meta fetch failed", exc_info=True)
+                errors.append(f"EPG 索引：{_safe_error(exc)}")
+        with _LOCK:
+            _cache["meta_error"] = "；".join(errors)
+            if changed:
+                _bump_data_version_locked()
+                try:
+                    _persist_meta_locked()
+                except OSError:
+                    _log.debug("zhibo meta persist failed", exc_info=True)
+            return {"logo_channels": len(_cache["meta_logo"]),
+                    "epg_channels": len(_cache["meta_epg"]),
+                    "changed": changed, "error": _cache["meta_error"]}
+    finally:
+        _META_LOCK.release()
+
+
+def _schedule_meta_refresh() -> None:
+    """后台线程刷兜底索引（不阻塞订阅刷新/请求路径）。"""
+    def _run():
+        try:
+            refresh_meta()
+        except (OSError, ValueError, RuntimeError):
+            _log.debug("zhibo meta refresh failed", exc_info=True)
+    threading.Thread(target=_run, name="zhibo-meta",
+                     daemon=True).start()
+
+
+def _logo_fallback_url(name: str) -> str:
+    """无台标频道按台名精确匹配兜底台标地址，无匹配返回 ""。"""
+    with _LOCK:
+        stem = _cache.get("meta_logo", {}).get(_meta_key(name), "")
+    if not stem:
+        return ""
+    return _LOGO_IMG_BASE + quote(stem, safe="") + ".png"
+
+
+def _rebuild_epg_locked(subs: list[dict] | None = None) -> None:
+    """EPG 只来自启用自定义订阅自带的 epg 字段（调用时须持 _LOCK）。"""
+    subs = subscriptions() if subs is None else subs
     epg: dict = {}
-    for sub in subscriptions():
+    for sub in subs:
         if not sub["enabled"]:
             continue
         rec = _cache["subs"].get(sub["id"]) or {}
@@ -866,6 +1247,7 @@ def _rebuild_epg_locked() -> None:
         if isinstance(data, dict):
             epg.update(data)
     _cache["epg"] = epg
+    _cache["epg_key"] = _enabled_subs_fingerprint(subs)
 
 
 def _load_disk_locked() -> None:
@@ -881,7 +1263,9 @@ def _load_disk_locked() -> None:
                               if isinstance(v, dict)}
     except (OSError, ValueError):
         _log.debug("zhibo subs disk load failed", exc_info=True)
+    _load_meta_locked()
     _rebuild_epg_locked()
+    _bump_data_version_locked()
 
 
 def _persist_subs_locked() -> None:
@@ -995,6 +1379,59 @@ def subscriptions() -> list[dict]:
     return out
 
 
+def _enabled_subs_fingerprint(subs: list[dict]) -> tuple:
+    """启用订阅指纹：增删/启停/地址/镜像/EPG 地址/来源变化都失效。
+
+    只含启用订阅——停用订阅改地址不影响当前池/EPG，不必重算；
+    重新启用时指纹自然变化。订阅数很少，每次请求算一遍可忽略。
+    """
+    return tuple(
+        (sub["id"], sub["url"], sub.get("origin", ""),
+         sub.get("module_id", ""), tuple(sub.get("mirror_urls") or ()),
+         tuple(sub.get("epg_urls") or ()),
+         int(sub.get("refresh_minutes") or 0))
+        for sub in subs if sub.get("enabled"))
+
+
+def _sync_epg_locked(subs: list[dict]) -> None:
+    """启用订阅集合变了（启停/增删/外部改配置）时重建 EPG 并 bump 版本。
+
+    调用时须持 _LOCK 且已 _load_disk_locked。EPG 内容随订阅数据
+    刷新变化的路径在刷新处显式重建+bump，这里只管订阅集合变化。
+    """
+    if _cache.get("epg_key") != _enabled_subs_fingerprint(subs):
+        _rebuild_epg_locked(subs)
+        _bump_data_version_locked()
+
+
+def data_version() -> int:
+    """当前直播数据版本号（订阅/EPG 变化递增，派生缓存同源失效）。"""
+    subs = subscriptions()
+    with _LOCK:
+        _load_disk_locked()
+        _sync_epg_locked(subs)
+        return int(_cache.get("version") or 0)
+
+
+def titles_cache_key(now: float | None = None) -> tuple:
+    """titles/briefs 缓存键：数据版本 + 全部失效面。
+
+    含订阅指纹与 EPG（数据版本）、enabled/hide_dead/categories、
+    全局 UA/direct/ua_auto_proxy（播放形态相关设置一变就重建，
+    不让旧 headers/直连口径滞留），以及 overview 的分钟维度
+    （节目单「正在播/下一个」按分钟换新，不每请求重算）。
+    """
+    subs = subscriptions()
+    with _LOCK:
+        _load_disk_locked()
+        _sync_epg_locked(subs)
+        version = int(_cache.get("version") or 0)
+    minute = int((time.time() if now is None else float(now)) // 60)
+    return (version, _enabled_subs_fingerprint(subs), enabled(),
+            hide_dead(), tuple(enabled_categories()), global_ua(),
+            direct(), ua_auto_proxy(), minute)
+
+
 def refresh_interval_s(sub: dict) -> int:
     """单订阅自动刷新间隔：托管订阅 refresh_minutes 优先，默认 10 小时。"""
     minutes = int((sub or {}).get("refresh_minutes") or 0)
@@ -1068,29 +1505,16 @@ def subscriptions_missing_data() -> bool:
 def subscriptions_due(now: float | None = None) -> bool:
     """任一启用订阅到自动刷新时间（普通 10 小时/托管 15 分钟等）。
 
-    从未拉到数据也算到期；失败过的按各自间隔重试，不在列表请求
-    里反复打源站。
+    从未拉到数据也算到期；刷新失败过的按 last_attempt_at 退避一个
+    间隔——有旧数据时 fetched_at 停在旧值，若仍按 fetched_at 判
+    到期，失败后每个列表请求都会立刻再打源站（退避洞）。
     """
     now = float(now if now is not None else time.time())
     with _LOCK:
         _load_disk_locked()
         data = dict(_cache["subs"])
-    for sub in subscriptions():
-        if not sub["enabled"]:
-            continue
-        rec = data.get(sub["id"]) or {}
-        fetched = float(rec.get("fetched_at") or 0)
-        if not (rec.get("channels") or []):
-            # 失败记录的 fetched_at 保留旧值；无旧数据时用 last_attempt
-            # 防每轮列表请求都重试。
-            attempted = float(rec.get("last_attempt_at") or 0)
-            if not attempted or now - attempted >= refresh_interval_s(sub):
-                return True
-            continue
-        if now - fetched >= refresh_interval_s(sub):
-            return True
-    return False
-
+    return any(_sub_due(sub, data.get(sub["id"]) or {}, now)
+               for sub in subscriptions() if sub["enabled"])
 
 _REFRESH_LOCK = threading.Lock()
 
@@ -1187,17 +1611,53 @@ def refresh_subscriptions(fetcher=None, only_id: str = "",
     if not _REFRESH_LOCK.acquire(blocking=False):
         return subscription_status()
     try:
-        return _refresh_subscriptions_locked(fetcher, only_id,
-                                             due_only=due_only)
+        result = _refresh_subscriptions_locked(fetcher, only_id,
+                                               due_only=due_only)
     finally:
         _REFRESH_LOCK.release()
+    # 修「台标整墙取图占位」：真实刷新后有界预热首屏台标入海报
+    # 缓存（限量单飞在 poster_proxy，失败不入负缓存、不动占位
+    # 计数）。注入 fetcher 的调用（单测/假响应）不触发，避免
+    # 测试里真打图床；刷新锁忙时上面已早返回，由在跑那轮收尾。
+    if fetcher is None:
+        _schedule_meta_refresh()
+        _schedule_logo_prewarm()
+    return result
+
+
+def _schedule_logo_prewarm() -> None:
+    """取首屏（可见频道序前 N 个带台标者）台标，交 poster_proxy 预热。
+
+    顺序与直播库首屏一致（_channels_rows 已按类别勾选/失效隐藏
+    过滤）；只收集地址不抓图，抓取限量/单飞/防图床压力在
+    poster_proxy.schedule_logo_prewarm。异常只记日志，不影响刷新。
+    """
+    try:
+        import poster_proxy
+        limit = poster_proxy.LOGO_PREWARM_LIMIT
+        urls = []
+        for row in _channels_rows():
+            logo = str(row.get("logo") or "").strip()
+            if logo:
+                urls.append(logo)
+                if len(urls) >= limit:
+                    break
+        if urls:
+            poster_proxy.schedule_logo_prewarm(urls)
+    except (ImportError, AttributeError, RuntimeError, ValueError):
+        _log.debug("zhibo logo prewarm schedule failed", exc_info=True)
 
 
 def _sub_due(sub: dict, rec: dict, now: float) -> bool:
+    """单订阅是否到期。失败退避优先：上次尝试失败后隔一个间隔再试，
+    不论有没有旧数据（旧数据 fetched_at 不更新，不能据此反复重试）。"""
+    interval = refresh_interval_s(sub)
+    attempted = float(rec.get("last_attempt_at") or 0)
+    if rec.get("last_ok") is False and attempted:
+        return now - attempted >= interval
     if not (rec.get("channels") or []):
-        attempted = float(rec.get("last_attempt_at") or 0)
-        return not attempted or now - attempted >= refresh_interval_s(sub)
-    return now - float(rec.get("fetched_at") or 0) >= refresh_interval_s(sub)
+        return not attempted or now - attempted >= interval
+    return now - float(rec.get("fetched_at") or 0) >= interval
 
 
 def _refresh_subscriptions_locked(fetcher=None,
@@ -1251,6 +1711,11 @@ def _refresh_subscriptions_locked(fetcher=None,
             _cache["last_ok"] = bool(rec.get("last_ok"))
             _cache["last_error"] = rec.get("last_error", "")
             _rebuild_epg_locked()
+            # 频道/EPG 对象被替换（拉取成功）才 bump 版本失效派生
+            # 缓存；失败保留旧对象，合并池/briefs 继续命中不重算。
+            if rec.get("channels") is not old.get("channels") or \
+                    rec.get("epg") is not old.get("epg"):
+                _bump_data_version_locked()
             try:
                 _persist_subs_locked()
             except OSError:
@@ -1293,6 +1758,10 @@ def set_subscription_enabled(sub_id: str, enabled_flag: bool) -> dict:
     if not hit:
         raise ValueError("订阅不存在")
     _save_subscriptions(subs)
+    with _LOCK:
+        _load_disk_locked()
+        _rebuild_epg_locked(subs)
+        _bump_data_version_locked()
     return status()
 
 
@@ -1301,6 +1770,7 @@ def _drop_subscription_data(sub_id: str) -> None:
         _load_disk_locked()
         _cache["subs"].pop(sub_id, None)
         _rebuild_epg_locked()
+        _bump_data_version_locked()
         try:
             _persist_subs_locked()
         except OSError:
@@ -1346,10 +1816,15 @@ def upsert_managed_subscription(*, sub_id: str, name: str, url: str,
             _save_subscriptions(subs)
             with _LOCK:
                 _load_disk_locked()
-                _rebuild_epg_locked()
+                _rebuild_epg_locked(subs)
+                _bump_data_version_locked()
             return True
     subs.append(want)
     _save_subscriptions(subs)
+    with _LOCK:
+        _load_disk_locked()
+        _rebuild_epg_locked(subs)
+        _bump_data_version_locked()
     return True
 
 
@@ -1393,12 +1868,38 @@ def _hhmm(ms: int) -> str:
     return datetime.fromtimestamp(ms / 1000).strftime("%H:%M")
 
 
+def _meta_epg_now_next(name: str, now_ms: int | None = None):
+    """兜底 EPG 按台名归一键查正在播/下一个（订阅自带优先）。"""
+    with _LOCK:
+        rows = _cache.get("meta_epg", {}).get(_meta_key(name)) or []
+    now = int(now_ms if now_ms is not None else time.time() * 1000)
+    cur = nxt = None
+    for row in rows:
+        if not isinstance(row, (list, tuple)) or len(row) < 3:
+            continue
+        try:
+            start, minutes = int(row[0]), int(row[1])
+        except (TypeError, ValueError):
+            continue
+        item = {"title": str(row[2]), "start_ms": start,
+                "end_ms": start + minutes * 60000}
+        if start <= now < item["end_ms"]:
+            cur = item
+        elif start > now and nxt is None:
+            nxt = item
+            break
+    return cur, nxt
+
+
 def overview_of(row: dict, now_ms: int | None = None) -> str:
     cur = nxt = None
     for cid in [str(row.get("id") or "")] + list(row.get("_ids") or []):
         cur, nxt = epg_now_next(cid, now_ms)
         if cur or nxt:
             break
+    if not cur and not nxt:
+        # 订阅无节目单时用兜底 EPG 按台名补（精确归一匹配）。
+        cur, nxt = _meta_epg_now_next(str(row.get("name") or ""), now_ms)
     parts = []
     if cur:
         parts.append(f"正在播：{cur['title']} "
@@ -1408,67 +1909,192 @@ def overview_of(row: dict, now_ms: int | None = None) -> str:
     return " · ".join(parts) or str(row.get("section") or "直播")
 
 
+def _copy_channel(row: dict) -> dict:
+    """频道 dict 隔离拷贝：调用方改返回值的顶层/lines/_ids/_origins
+    不污染缓存池（线路 dict 一并浅拷贝）。"""
+    out = dict(row)
+    out["lines"] = [dict(ln) for ln in row.get("lines") or []]
+    if isinstance(row.get("_ids"), list):
+        out["_ids"] = list(row["_ids"])
+    if isinstance(row.get("_origins"), list):
+        out["_origins"] = list(row["_origins"])
+    if isinstance(row.get("_groups"), list):
+        out["_groups"] = list(row["_groups"])
+    return out
+
+
+def _pool_stats(rows) -> dict:
+    """合并池统计随池一并缓存，status() 不再逐台重算类别/可见性。"""
+    cat_all = {c: 0 for c in CATEGORIES}
+    cat_visible = {c: 0 for c in CATEGORIES}
+    dead = visible_count = 0
+    for r in rows:
+        cat_all[r["_category"]] += 1
+        if r["_visible"]:
+            visible_count += 1
+            cat_visible[r["_category"]] += 1
+        else:
+            dead += 1
+    return {
+        # 同台合并数：每台合并来源数-1 之和（解析期已合并的也算）。
+        "merged_same": sum(max(0, len(r.get("_ids") or [1]) - 1)
+                           for r in rows),
+        "dead": dead,
+        "visible_count": visible_count,
+        "cat_all": cat_all,
+        "cat_visible": cat_visible,
+        "custom": sum(1 for r in rows if r.get("_custom")),
+        # 分来源计数：同台两边都有时两边各计一次（合并后仍是一张卡）。
+        "guoapp": sum(1 for r in rows
+                      if "guoapp" in (r.get("_origins") or [])),
+        "custom_origin": sum(1 for r in rows
+                             if "custom" in (r.get("_origins") or [])),
+        "logo_total": sum(1 for r in rows if r.get("logo")),
+        "logo_fallback": sum(1 for r in rows if r.get("_logo_fallback")),
+    }
+
+
+_EMPTY_POOL_STATS = _pool_stats(())
+
+
+def _pool_snapshot() -> dict:
+    """合并池同源版本缓存：同版本+同启用订阅指纹只 merge 一次。
+
+    channels/total/status/channel 共用同一快照；类别与可见性在
+    建池时逐台算好存 _category/_visible，后续过滤/计数不再重算。
+    返回内部快照（rows 为内部引用，调用方只读、对外须拷贝）。
+    """
+    subs = subscriptions()
+    with _LOCK:
+        _load_disk_locked()
+        _sync_epg_locked(subs)
+        key = (int(_cache.get("version") or 0),
+               _enabled_subs_fingerprint(subs))
+        snap = _cache.get("pool")
+        if snap is not None and snap["key"] == key:
+            return snap
+    with _POOL_LOCK:
+        # 等锁期间版本/配置可能已变，进锁后按最新状态复查。
+        subs = subscriptions()
+        with _LOCK:
+            _load_disk_locked()
+            _sync_epg_locked(subs)
+            key = (int(_cache.get("version") or 0),
+                   _enabled_subs_fingerprint(subs))
+            snap = _cache.get("pool")
+            if snap is not None and snap["key"] == key:
+                return snap
+            sub_data = dict(_cache["subs"])
+        groups: list[tuple[list[dict], bool, str]] = []
+        for sub in subs:
+            if not sub["enabled"]:
+                continue
+            rows = (sub_data.get(sub["id"]) or {}).get("channels") or []
+            if rows:
+                # guoapp 托管（origin=guoapp）与用户自定义订阅分开
+                # 标记；两边同台合并时 _origins 并存，启停/删除仍
+                # 各管各的订阅行。
+                managed = bool(sub.get("origin"))
+                groups.append((rows, not managed,
+                               "guoapp" if managed else "custom"))
+        pool = merge_channels(groups)
+        for row in pool:
+            row["_category"] = category_of(row)
+            row["_visible"] = _channel_visible(row)
+            # 修 bug「电视直播库无台标」：订阅没给 tvg-logo 的频道
+            # 按台名精确匹配兜底索引补台标（源里有的不覆盖）。
+            if not str(row.get("logo") or "").strip():
+                fallback = _logo_fallback_url(str(row.get("name") or ""))
+                if fallback:
+                    row["logo"] = fallback
+                    row["_logo_fallback"] = True
+        snap = {"key": key, "rows": tuple(pool),
+                "stats": _pool_stats(pool)}
+        with _LOCK:
+            # 构建期间若已 bump 版本，这里存的是旧 key 快照，下次
+            # 请求 key 不匹配会重建，不会把旧数据当新数据用。
+            _cache["pool"] = snap
+        return snap
+
+
 def _merged_pool(section_filter: list[str] | None = None) -> list[dict]:
-    """启用自定义订阅合并去重后的频道池（无内置频道）。
+    """启用自定义订阅合并去重后的频道池（无内置频道，版本缓存）。
 
     section_filter 显式给出时按分区过滤（详情回放传全部分区
     等价不过滤）；默认不过滤，用户订阅的分组原样保留。
+    返回隔离拷贝，改返回值不污染缓存。
     """
-    with _LOCK:
-        _load_disk_locked()
-        sub_data = dict(_cache["subs"])
-    groups: list[tuple[list[dict], bool, str]] = []
-    for sub in subscriptions():
-        if not sub["enabled"]:
-            continue
-        rows = (sub_data.get(sub["id"]) or {}).get("channels") or []
-        if rows:
-            # guoapp 托管（origin=guoapp）与用户自定义订阅分开标记；
-            # 两边同台合并时 _origins 并存，启停/删除仍各管各的订阅行。
-            managed = bool(sub.get("origin"))
-            groups.append((rows, not managed,
-                           "guoapp" if managed else "custom"))
-    pool = merge_channels(groups)
+    rows = _pool_snapshot()["rows"]
     if section_filter is not None:
-        pool = [r for r in pool if r.get("section") in section_filter
-                or r.get("section") not in SECTIONS]
-    return pool
+        rows = tuple(r for r in rows if r.get("section") in section_filter
+                     or r.get("section") not in SECTIONS)
+    return [_copy_channel(r) for r in rows]
+
+
+def _channels_rows(section_filter: list[str] | None = None,
+                   *, include_dead: bool = False,
+                   include_category_hidden: bool = False) -> tuple:
+    """channels 过滤结果（内部引用元组，变体缓存；对外拷贝）。
+
+    失效面：池版本/订阅指纹（池 key）+ hide_dead + categories +
+    过滤参数。enabled 关时直接空，不进缓存。
+    """
+    if not enabled():
+        return ()
+    hide = hide_dead()
+    picked = (None if include_category_hidden
+              else tuple(enabled_categories()))
+    snap = _pool_snapshot()
+    key = (snap["key"], hide, picked, include_dead,
+           include_category_hidden,
+           tuple(section_filter) if section_filter is not None else None)
+    with _LOCK:
+        hit = _cache["channels_cache"].get(key)
+        if hit is not None:
+            return hit
+    picked_set = set(picked) if picked is not None else None
+    rows = tuple(
+        r for r in snap["rows"]
+        if (section_filter is None
+            or r.get("section") in section_filter
+            or r.get("section") not in SECTIONS)
+        and (include_dead or not hide or r["_visible"])
+        and (picked_set is None or r["_category"] in picked_set))
+    with _LOCK:
+        if len(_cache["channels_cache"]) >= 16:
+            _cache["channels_cache"].clear()
+        _cache["channels_cache"][key] = rows
+    return rows
 
 
 def channels(section_filter: list[str] | None = None,
              *, include_dead: bool = False,
              include_category_hidden: bool = False) -> list[dict]:
-    """直播库频道（自定义订阅合并，线路已排序）。
+    """直播库频道（自定义订阅合并，线路已排序，版本缓存）。
 
     开关关时返回空；默认隐藏全失效频道（hide_dead 开且未显式
     include_dead 时），且只显示管理台勾选的频道类别（显式
-    include_category_hidden 时不过滤类别）。
+    include_category_hidden 时不过滤类别）。返回隔离拷贝。
     """
-    if not enabled():
-        return []
-    pool = _merged_pool(section_filter)
-    if not include_dead and hide_dead():
-        pool = [r for r in pool if _channel_visible(r)]
-    if not include_category_hidden:
-        picked = set(enabled_categories())
-        pool = [r for r in pool if category_of(r) in picked]
-    return pool
+    return [_copy_channel(r) for r in _channels_rows(
+        section_filter, include_dead=include_dead,
+        include_category_hidden=include_category_hidden)]
 
 
 def channel(channel_id: str) -> dict | None:
     # 详情/收藏回放不受失效隐藏与类别隐藏影响。
     if not enabled():
         return None
-    for row in _merged_pool():
+    for row in _pool_snapshot()["rows"]:
         if str(channel_id) in [str(row.get("id"))] + \
                 [str(x) for x in row.get("_ids") or []]:
-            return row
+            return _copy_channel(row)
     return None
 
 
 def total() -> int:
-    return len(channels())
-
+    """可见频道数：与 channels 同源缓存，只数长度不拷贝全池。"""
+    return len(_channels_rows())
 
 def has_cached_data() -> bool:
     """任一订阅已有数据（避免全失效隐藏时反复触发刷新）。"""
@@ -1489,38 +2115,39 @@ def _age_days(generated: str) -> float | None:
 
 
 def status() -> dict:
+    subs_all = subscription_status()
+    is_enabled = enabled()
+    # 池快照先行：订阅集合变化时 EPG 已同步重建，snap 取到最新。
+    snap_pool = _pool_snapshot() if is_enabled else None
     with _LOCK:
         _load_disk_locked()
+        if snap_pool is None:
+            _sync_epg_locked(subscriptions())
         snap = dict(_cache)
-    subs_all = subscription_status()
     generated = max((str((snap["subs"].get(x["id"]) or {}).get(
         "generated") or "") for x in subs_all), default="")
     epg_generated = max((str((snap["subs"].get(x["id"]) or {}).get(
         "epg_generated") or "") for x in subs_all), default="")
     age = _age_days(generated) if generated else None
-    pool = _merged_pool() if enabled() else []
-    # 同台合并数：每台合并来源数-1 之和（解析期已合并的也算）。
-    merged_same = sum(max(0, len(r.get("_ids") or [1]) - 1) for r in pool)
-    dead = sum(1 for r in pool if not _channel_visible(r))
-    alive_pool = ([r for r in pool if _channel_visible(r)]
-                  if hide_dead() else list(pool))
+    pool = snap_pool["rows"] if snap_pool else ()
+    stats = snap_pool["stats"] if snap_pool else _EMPTY_POOL_STATS
+    hide = hide_dead()
     picked = enabled_categories()
-    cat_counts = {c: 0 for c in CATEGORIES}
-    for r in alive_pool:
-        cat_counts[category_of(r)] += 1
+    cat_counts = stats["cat_visible"] if hide else stats["cat_all"]
     hidden_category = sum(n for c, n in cat_counts.items()
                           if c not in picked)
-    visible = len(alive_pool) - hidden_category
+    alive_count = stats["visible_count"] if hide else len(pool)
+    visible = alive_count - hidden_category
     subs = subs_all
     # 上次刷新时间：内存记录优先，重启后用各订阅落盘 fetched_at 最大值。
     last_fetch = snap["last_fetch_at"] or max(
         (float((snap["subs"].get(x["id"]) or {}).get("fetched_at") or 0)
          for x in subs_all), default=0.0)
     return {
-        "enabled": enabled(),
+        "enabled": is_enabled,
         "sections": sections(),
         "all_sections": list(SECTIONS),
-        "hide_dead": hide_dead(),
+        "hide_dead": hide,
         "direct": direct(),
         "ua": global_ua(),
         "ua_presets": [{"name": n, "value": v} for n, v in UA_PRESETS],
@@ -1529,20 +2156,17 @@ def status() -> dict:
         "refresh_hours": AUTO_REFRESH_HOURS,
         "channels_total": len(pool),
         "channels_merged": len(pool),
-        "channels_merged_same": merged_same,
-        "channels_visible": visible if enabled() else 0,
-        "channels_dead": dead,
-        "channels_hidden_dead": dead if hide_dead() else 0,
+        "channels_merged_same": stats["merged_same"],
+        "channels_visible": visible if is_enabled else 0,
+        "channels_dead": stats["dead"],
+        "channels_hidden_dead": stats["dead"] if hide else 0,
         "categories": [{"name": c, "label": category_label(c),
                         "enabled": c in picked,
                         "channels": cat_counts[c]} for c in CATEGORIES],
         "channels_hidden_category": hidden_category,
-        "custom_channels": sum(1 for r in pool if r.get("_custom")),
-        # 分来源计数：同台两边都有时两边各计一次（合并后仍是一张卡）。
-        "channels_guoapp": sum(
-            1 for r in pool if "guoapp" in (r.get("_origins") or [])),
-        "channels_custom": sum(
-            1 for r in pool if "custom" in (r.get("_origins") or [])),
+        "custom_channels": stats["custom"],
+        "channels_guoapp": stats["guoapp"],
+        "channels_custom": stats["custom_origin"],
         "subscriptions": subs,
         "subscriptions_failed": sum(
             1 for s in subs if s["enabled"] and s["last_ok"] is False),
@@ -1551,17 +2175,30 @@ def status() -> dict:
         "stale": bool(age is not None and age > 7),
         "epg_generated": epg_generated or generated,
         "epg_channels": len(snap["epg"]),
+        # 台标/EPG 兜底覆盖（运行时索引，资产不打进包）。
+        "logo_channels": stats.get("logo_total", 0),
+        "logo_fallback_channels": stats.get("logo_fallback", 0),
+        "logo_index_channels": len(snap.get("meta_logo") or {}),
+        "epg_fallback_channels": len(snap.get("meta_epg") or {}),
+        "meta_error": snap.get("meta_error", ""),
         "last_fetch_at": last_fetch,
         "last_refresh_at": last_fetch,
         "last_ok": snap["last_ok"],
         "last_error": snap["last_error"],
     }
 
-
 def _reset_for_test() -> None:
     if _REFRESH_LOCK.locked():
         _REFRESH_LOCK.release()
     with _LOCK:
+        # 版本号单调递增不回退：providers/app 的缓存键跨 reset
+        # 不会与上一代碰撞误命中旧 titles/briefs。
+        version = int(_cache.get("version") or 0) + 1
         _cache.update({"epg": {}, "epg_generated": "", "loaded": False,
                        "last_fetch_at": 0.0, "last_ok": None,
-                       "last_error": "", "subs": {}})
+                       "last_error": "", "subs": {},
+                       "version": version, "epg_key": None,
+                       "pool": None, "channels_cache": {},
+                       "meta_logo": {}, "meta_epg": {},
+                       "meta_logo_at": 0.0, "meta_epg_at": 0.0,
+                       "meta_error": ""})

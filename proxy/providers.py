@@ -114,11 +114,6 @@ DEFAULT_SOURCES: list[dict] = [
     {"id": "xinlang", "name": "新狼资源", "api": "https://api.xinlangapi.com/xinlangapi.php/provide/vod/at/json", "enabled": True},
     {"id": "dytt", "name": "电影天堂", "api": "https://caiji.dyttzyapi.com/api.php/provide/vod/at/json", "enabled": True},
     {"id": "s360", "name": "360资源", "api": "https://360zy.com/api.php/provide/vod/at/json", "enabled": False},
-    # 红果短剧：内嵌引擎的 MacCMS 兼容层（官方路线），独立成库；
-    # 引擎未启动时该源取数为空，不影响其它源。
-    {"id": "hongguo", "name": "红果短剧",
-     "api": "http://127.0.0.1:18821/s/hongguo_web/provide/vod/at/json",
-     "enabled": True, "standalone": True, "builtin": True},
     # 直播频道（仅用户自定义订阅，无内置频道）：与影视库隔离，
     # 只进独立库，不进分类/榜单/搜索；无可用订阅时库卡片不显示。
     {"id": "zhibo", "name": "直播频道", "api": "zhibo://custom",
@@ -475,8 +470,15 @@ def _site_root(api: str) -> str:
     return f"{p.scheme}://{p.netloc}/"
 
 
+# 单源搜索最多解析的标题数（与聚合层 max_per_keyword 默认 12 对齐）：
+# 超出的 vod 不再逐条解析播放地址，见 search_source。
+_SEARCH_SOURCE_TITLE_LIMIT = 12
+
+
 async def search_source(client: httpx.AsyncClient, source: dict,
                         keyword: str) -> list[OnlineTitle]:
+    if features.hongguo_source_blocked(source):
+        return []  # 红果已移除：直调也不打 18821 resolver
     # P2 源健康自动降级：连续失败 5 次的源在 3 分钟冷却窗内直接跳过，
     # 不再每次都等超时拖慢整体搜索；冷却过后自动放行一次试探。
     # 开关 source_health_enabled 关闭时不跳过、也不记录（降级不记录/不冷却）。
@@ -500,7 +502,8 @@ async def search_source(client: httpx.AsyncClient, source: dict,
             _health.record(source.get("id", ""), True, time.monotonic() - _t0)
         return out
     if source.get("kind") == "idj":
-        return await idj_search_source(client, source, keyword)
+        return await idj_search_source(client, source, keyword,
+                                       timeout=timeout)
     params = {"ac": "detail", "wd": keyword}
     try:
         r = await client.get(source["api"], params=params,
@@ -520,14 +523,27 @@ async def search_source(client: httpx.AsyncClient, source: dict,
         if _health_on and _health is not None:
             _health.record(source.get("id", ""), False, time.monotonic() - _t0)
         return []
+    if not isinstance(j, dict) or j.get("code") not in (1, "1"):
+        # HTTP 200 但 WAF/错误 JSON 不算健康成功（旧实现先记 True
+        # 清零连续失败，死源永不熔断）。
+        if _health_on and _health is not None:
+            _health.record(source.get("id", ""), False,
+                           time.monotonic() - _t0)
+        return []
     if _health_on and _health is not None:
         _health.record(source.get("id", ""), True, time.monotonic() - _t0)
-    if not isinstance(j, dict) or j.get("code") not in (1, "1"):
-        return []
     out = []
     dropped = 0
     first_err = ""
     for v in j.get("list", []) or []:
+        # 只解析需要的条数：聚合层最多保留 max_per_keyword（默认 12）
+        # 个 brief，单源超过 12 条的 vod 再逐条 _parse_play（每集正则+
+        # 广告判定）纯属浪费；空标题条目不解析播放地址直接跳过
+        # （旧实现先全解析再丢弃）。集数本身不截断，选集口径不变。
+        if len(out) >= _SEARCH_SOURCE_TITLE_LIMIT:
+            break
+        if not isinstance(v, dict) or not str(v.get("vod_name") or "").strip():
+            continue
         try:
             t = _map_vod(v, source)
         except Exception as exc:
@@ -878,6 +894,11 @@ async def probe_any_source(source: dict, timeout: float = 8.0,
     由调用方决定不据此禁用，避免误伤。
     """
     src = dict(source or {})
+    if features.hongguo_source_blocked(src):
+        return {"ok": True, "alive": False, "reachable": False,
+                "status": 0, "count": 0, "sample": "", "hit": "",
+                "tried": [], "error": "", "reason": "红果模块已移除",
+                "elapsed_ms": 0}
     kind = _source_kind_of(src)
 
     if kind in ("", "cms", "t4"):
@@ -1139,7 +1160,8 @@ def _drpy_map_item(source: dict, v: dict) -> OnlineTitle:
 
 
 async def drpy_search_source(client, source: dict,
-                             keyword: str) -> list[OnlineTitle]:
+                             keyword: str,
+                             timeout: float = 8.0) -> list[OnlineTitle]:
     import asyncio
     import drpy
     try:
@@ -1147,11 +1169,12 @@ async def drpy_search_source(client, source: dict,
         # 超时下传到 sidecar 读循环（8s 与外层 wait_for 同口径）：
         # 挂起站点只拖池内一个进程，预算到点自退/被杀，不堵其余源。
         fut = netutil.spawn_blocking_source(
-            lambda: drpy.search(site, keyword, False, 1, timeout=8.0),
+            lambda: drpy.search(site, keyword, False, 1, timeout=timeout),
             name="drpy-search")
         # 与爬虫搜索同一上限：8s 内无结果即放弃（shield：超时只断开等待，
         # 不取消底层的 to_thread 任务本身）。
-        lst = await asyncio.wait_for(asyncio.shield(fut), timeout=8)
+        lst = await asyncio.wait_for(asyncio.shield(fut),
+                                     timeout=timeout + 0.5)
     except Exception as exc:
         _log.debug("drpy_search_source failed: source=%s", source, exc_info=True)
         try:
@@ -1250,10 +1273,39 @@ class _IdjHomeCacheEntry:
     titles: list["OnlineTitle"]
     built_at: float
     fut: object = None
+    categories: list = field(default_factory=list)
+    has_more: bool = True
 
 
 _IDJ_HOME_CACHE_TTL = 300.0
 _idj_home_cache: dict[str, _IdjHomeCacheEntry] = {}
+# 独立库深翻累积：home 只有首分类第一页（真机 4~34 条），列表/计数
+# 若只用 home 就永远几十条。按分类 category 逐页累积去重，懒触发、
+# 单飞、预算化；sum 只读已累积数不触发深翻，避免首页被多库打爆。
+_IDJ_DEEP_MAX_TITLES = 2000
+_IDJ_DEEP_MAX_PAGES = 50
+_idj_deep: dict[str, dict] = {}
+_IDJ_DEEP_WARM_SEM = None
+# 后台预热上限与正式浏览深翻分开：预热只备首屏+计数（96 覆盖
+# page_size<=72 首屏再留一页），不再预翻 300 条长期占 sidecar 串行
+# 队列拖慢打开目录；用户真下滑时前台窗口按需继续深翻到 2000。
+IDJ_PREWARM_DEEP_TARGET = 96
+# 修bug「idj/guoapp独立库深翻过载」：220 是首页口径上限（不是
+# 目标值）。首页物化/total 都不超过 220，翻到下一页才按需深翻；
+# 每请求新增累积同样封顶 220，防客户端按 total 连翻/跳页把
+# sidecar 串行队列一次打到累积上限 2000。后台预热仍只备 96
+# （所有独立库都预热，口径必须比用户真打开的那一个库更小）。
+IDJ_STANDALONE_FIRST_PAGE_MAX = 220
+_idj_deep_prefetch_tasks: set = set()
+# 打开目录（前台）后暂停后台预热深翻的窗口：前台请求优先 sidecar。
+_IDJ_FOREGROUND_PAUSE_SECONDS = 5.0
+_idj_foreground_until = 0.0
+_idj_deep_warm_queued: set[str] = set()
+
+
+def _idj_note_foreground() -> None:
+    global _idj_foreground_until
+    _idj_foreground_until = time.monotonic() + _IDJ_FOREGROUND_PAUSE_SECONDS
 
 
 def _idj_home_cache_key(source: dict) -> str:
@@ -1269,7 +1321,40 @@ async def _idj_home_fetch(source: dict) -> list[OnlineTitle]:
         lambda: _idjmod.home(source, timeout=20.0), name="idj-home")
     res = await asyncio.wait_for(asyncio.shield(fut), timeout=20)
     rows = (res.get("items") or []) if isinstance(res, dict) else (res or [])
-    return [t for row in rows for t in [_idj_map_item(source, row)] if t and t.title]
+    titles = [t for row in rows for t in [_idj_map_item(source, row)] if t and t.title]
+    cats = []
+    if isinstance(res, dict):
+        for c in res.get("categories") or res.get("class") or []:
+            if isinstance(c, dict) and str(c.get("id") or "") != "":
+                cats.append({"id": str(c["id"]),
+                             "name": str(c.get("name") or c["id"])})
+            elif isinstance(c, (str, int)) and str(c) != "":
+                cats.append({"id": str(c), "name": str(c)})
+    has_more = True
+    if isinstance(res, dict) and "hasMore" in res:
+        has_more = bool(res.get("hasMore"))
+    return titles, cats, has_more
+
+
+def forget_idj_source(source_id: str) -> int:
+    """删除 idj/guoapp 源后同步清独立库缓存（home/深翻累积/预热队列）。
+
+    修 bug「idj健康检查失败插件残留难管理」：只删 registry/config
+    时 home 与深翻计数缓存残留，重装同 key 会先看到旧首屏/旧计数。
+    在飞 home 回写靠 _idj_home_start 的占位身份校验防复活。
+    """
+    key = str(source_id or "")
+    if not key:
+        return 0
+    n = 0
+    if _idj_home_cache.pop(key, None) is not None:
+        n += 1
+    if _idj_deep.pop(key, None) is not None:
+        n += 1
+    if key in _idj_deep_warm_queued:
+        _idj_deep_warm_queued.discard(key)
+        n += 1
+    return n
 
 
 def _idj_home_start(source: dict) -> "asyncio.Future":
@@ -1279,16 +1364,44 @@ def _idj_home_start(source: dict) -> "asyncio.Future":
     prev = _idj_home_cache.get(key)
     stale = list(prev.titles) if prev and prev.titles else []
     stale_at = prev.built_at if prev else time.monotonic()
+    holder: dict = {}
 
     async def _run():
+        cats, has_more = [], True
         try:
-            titles = await _idj_home_fetch(source)
+            got = await _idj_home_fetch(source)
+            # 测试替身可能只回 titles 列表，兼容旧形状
+            if isinstance(got, tuple):
+                titles, cats, has_more = got
+            else:
+                titles = got
         except Exception:
             _log.debug("idj_home fetch failed: source=%s", key, exc_info=True)
             titles = []
+        if _idj_home_cache.get(key) is not holder.get("entry"):
+            # 源已被删除（forget_idj_source）或新一轮已接管：
+            # 在飞结果不回写，避免已删独立库缓存复活。
+            return titles or stale
         if titles:
             _idj_home_cache[key] = _IdjHomeCacheEntry(
-                titles, time.monotonic(), fut=None)
+                titles, time.monotonic(), fut=None,
+                categories=cats, has_more=has_more)
+            # home 刷新保留深翻累积（分类未变时）：此前每次刷新清掉
+            # 累积、预热再从头深翻数百条，sidecar 长期被预热占满，
+            # 打开目录排在 category 队列后。分类变了才重建；新首屏
+            # 条目并到累积头部去重，翻页进度保留。
+            _st = _idj_deep.get(key)
+            _old_cat_ids = [c.get("id") for c in (_st or {}).get("cats") or []]
+            _new_cat_ids = [c.get("id") for c in cats]
+            if _st is not None and _old_cat_ids == _new_cat_ids:
+                _seen = _st.setdefault("seen", set())
+                _fresh = [t for t in titles
+                          if _idj_title_key(t) not in _seen]
+                for _t in _fresh:
+                    _seen.add(_idj_title_key(_t))
+                _st["titles"] = _fresh + list(_st.get("titles") or [])
+            elif _st is not None:
+                _idj_deep.pop(key, None)
             return titles
         # 刷新失败/空结果保留旧首屏（stale-while-revalidate）：此前
         # 一开刷就把缓存清成空、失败也落空，独立库打开必空墙。
@@ -1298,7 +1411,8 @@ def _idj_home_start(source: dict) -> "asyncio.Future":
         return stale
 
     fut = asyncio.ensure_future(_run())
-    _idj_home_cache[key] = _IdjHomeCacheEntry(stale, stale_at, fut=fut)
+    holder["entry"] = _IdjHomeCacheEntry(stale, stale_at, fut=fut)
+    _idj_home_cache[key] = holder["entry"]
     return fut
 
 
@@ -1310,14 +1424,332 @@ def _idj_home_pending(source: dict) -> "asyncio.Future":
     return _idj_home_start(source)
 
 
-async def idj_home_warm(source: dict) -> None:
-    """Warm the standalone idj library cache in the background (item A)."""
-    entry = _idj_home_cache.get(_idj_home_cache_key(source))
+async def idj_home_warm(source: dict, deep_target: int = 0) -> None:
+    """Warm the standalone idj library cache in the background (item A).
+
+    deep_target>0 时后台深翻累积到该条数（独立库计数不再停在 home
+    几十条）；深翻单飞且逐页串行，不与列表请求重复打 sidecar。
+    """
+    key = _idj_home_cache_key(source)
+    entry = _idj_home_cache.get(key)
     if (entry is not None and not entry.titles and entry.fut is None
             and time.monotonic() - entry.built_at < 10.0):
         # 刚失败过：10s 内不再重复点火，避免库列表刷新把 sidecar 打爆。
         return
-    _idj_home_pending(source)
+    if (entry is not None and entry.titles and entry.fut is None
+            and time.monotonic() - entry.built_at < _IDJ_HOME_CACHE_TTL):
+        # home 仍新鲜：不重拉。此前 warm 不查 TTL，mediadb/list 与
+        # sum 每次调用都重拉 home 并连带清深翻再预翻，预热永不停、
+        # 打开目录必排队。深翻未达标时仍走下面补翻。
+        fut = None
+    else:
+        fut = _idj_home_pending(source)
+    if deep_target > 0:
+        st0 = _idj_deep.get(key)
+        if st0 is not None and (st0.get("exhausted")
+                                or len(st0.get("titles") or []) >= deep_target):
+            return
+        if key in _idj_deep_warm_queued:
+            return  # 同源预热已排队/在跑，不叠任务
+        _idj_deep_warm_queued.add(key)
+        async def _deep():
+            global _IDJ_DEEP_WARM_SEM
+            try:
+                if fut is not None:
+                    await asyncio.wait_for(asyncio.shield(fut), timeout=25)
+            except Exception:
+                _log.debug("idj deep warm home wait failed", exc_info=True)
+                _idj_deep_warm_queued.discard(key)
+                return
+            # 全局只跑一个后台深翻预热：多独立库同时深翻会占满
+            # sidecar 池、拖慢播放取链；列表打开触发的深翻不走此闸。
+            try:
+                if _IDJ_DEEP_WARM_SEM is None:
+                    _IDJ_DEEP_WARM_SEM = asyncio.Semaphore(1)
+                async with _IDJ_DEEP_WARM_SEM:
+                    await _idj_deep_fill(source, deep_target,
+                                         background=True)
+            finally:
+                _idj_deep_warm_queued.discard(key)
+        asyncio.ensure_future(_deep())
+
+
+def _idj_title_key(t) -> str:
+    return str(getattr(t, "online_id", "") or "") or \
+        (str(getattr(t, "title", "") or "") + "|" +
+         str(getattr(t, "year", "") or ""))
+
+
+def _idj_deep_state(source: dict) -> dict | None:
+    """从 home 缓存初始化深翻状态；home 未就绪返回 None。"""
+    key = _idj_home_cache_key(source)
+    st = _idj_deep.get(key)
+    if st is not None:
+        return st
+    entry = _idj_home_cache.get(key)
+    if entry is None or not entry.titles:
+        return None
+    titles = list(entry.titles)
+    cats = [{"id": c["id"], "page": 1, "done": False}
+            for c in (entry.categories or []) if c.get("id") is not None]
+    if not cats:
+        # 无分类表：用空分类试 category（guoapp host 兜底首分类，
+        # idj 插件多以空 id 表默认分类）；整页无新增即 exhausted。
+        cats = [{"id": "", "page": 2, "done": False}]
+    st = {"titles": titles,
+          "seen": {_idj_title_key(t) for t in titles},
+          "cats": cats, "exhausted": not entry.has_more and not entry.categories,
+          "fut": None, "built_at": entry.built_at}
+    _idj_deep[key] = st
+    return st
+
+
+def _idj_drain_pending(st: dict, upto: int) -> None:
+    """把已取未物化的 pending 条目排入累积（不打 sidecar）。
+
+    category 一页常 24 条，深翻目标 220/96 若整页入累积会冲过
+    上限；超目标的新条目暂存 pending（已入 seen 去重），下次
+    需要时先排空再取新页——物化严格 <= 目标且不漏不重。
+    """
+    pending = st.get("pending") or []
+    while pending and len(st["titles"]) < upto:
+        st["titles"].append(pending.pop(0))
+    st["pending"] = pending
+
+
+async def _idj_deep_fill(source: dict, need: int,
+                         background: bool = False) -> dict | None:
+    """逐页 category 累积到 need 条或 exhausted；单飞，失败保留已累积。
+
+    物化条数严格 <= need：整页超目标的部分进 pending 暂存，
+    后续 fill 先排空 pending 再取新页，不漏不重。
+    """
+    key = _idj_home_cache_key(source)
+    st = _idj_deep_state(source)
+    if st is None:
+        return None
+    _idj_drain_pending(st, need)
+    if len(st["titles"]) >= need or st["exhausted"]:
+        return st
+    fut = st.get("fut")
+    if fut is not None and not fut.done():
+        # 已有深翻在飞：等它（它可能只填到较小 need，醒来再补一轮）
+        try:
+            await asyncio.wait_for(asyncio.shield(fut), timeout=30)
+        except Exception:
+            _log.debug("idj deep join failed: %s", key, exc_info=True)
+        _idj_drain_pending(st, need)
+        return await _idj_deep_fill(source, need, background=background) \
+            if len(st["titles"]) < need and not st["exhausted"] else st
+
+    async def _run():
+        import idj as _idjmod
+        while len(st["titles"]) < need and not st["exhausted"] \
+                and len(st["titles"]) < _IDJ_DEEP_MAX_TITLES:
+            added_round = 0
+            fetched_beyond_first = False
+            for cat in st["cats"]:
+                if cat["done"] or len(st["titles"]) >= need:
+                    continue
+                if background:
+                    # 前台打开目录期间暂停后台预热：逐页前让路，
+                    # sidecar 先服务前台 home/detail/播放取链。
+                    while time.monotonic() < _idj_foreground_until:
+                        await asyncio.sleep(min(
+                            0.5, _idj_foreground_until - time.monotonic()))
+                if cat["page"] > _IDJ_DEEP_MAX_PAGES:
+                    cat["done"] = True
+                    continue
+                page = cat["page"]
+                if page > 1:
+                    fetched_beyond_first = True
+                try:
+                    fut2 = netutil.spawn_blocking_source(
+                        lambda c=cat["id"], pg=page: _idjmod.category(
+                            source, c, pg, None, timeout=12.0),
+                        name="idj-category")
+                    res = await asyncio.wait_for(
+                        asyncio.shield(fut2), timeout=13)
+                except Exception:
+                    _log.debug("idj category failed: %s cat=%s page=%s",
+                               key, cat["id"], page, exc_info=True)
+                    cat["done"] = True
+                    continue
+                cat["page"] = page + 1
+                rows = (res.get("items") or []) if isinstance(res, dict) \
+                    else (res or [])
+                added = 0
+                for row in rows if isinstance(rows, list) else []:
+                    t = _idj_map_item(source, row)
+                    if not t or not t.title:
+                        continue
+                    k = _idj_title_key(t)
+                    if k in st["seen"]:
+                        continue
+                    st["seen"].add(k)
+                    if len(st["titles"]) < need:
+                        st["titles"].append(t)
+                    else:
+                        st.setdefault("pending", []).append(t)
+                    added += 1
+                added_round += added
+                has_more = res.get("hasMore") if isinstance(res, dict) else None
+                if not rows or has_more is False:
+                    cat["done"] = True
+                _log.info("idj standalone deep: source=%s cat=%s page=%s "
+                          "rows=%s added=%s total=%s exhausted=%s",
+                          key, cat["id"], page,
+                          len(rows) if isinstance(rows, list) else 0,
+                          added, len(st["titles"]),
+                          all(c["done"] for c in st["cats"]))
+            if all(c["done"] for c in st["cats"]) or \
+                    (added_round == 0 and fetched_beyond_first):
+                # 整轮无新增（首分类第1页与 home 重复不算）：插件
+                # 忽略 page/分类与 home 同源，停翻退化为现状，
+                # 不无限打 sidecar。
+                st["exhausted"] = True
+        return st
+
+    fut = asyncio.ensure_future(_run())
+    st["fut"] = fut
+    try:
+        return await fut
+    finally:
+        if st.get("fut") is fut:
+            st["fut"] = None
+
+
+def _idj_standalone_total(st: dict, offset: int, limit: int) -> int:
+    """total 计数口径：翻完精确，未翻完只给下一页地平线估算上界。
+
+    此前未翻完恒报已累积+200，客户端按 total 预取会连翻数页、
+    每页再把深翻目标往后推，等于打开首页就一路深翻到 2000。
+    改为 max(已累积, 本页末+一页)：客户端最多预取到下一页，
+    真翻到那页才再深翻并把地平线往后推一页。total 恒 >= 已累积
+    （与 mediadb/sum 的已物化计数同口径、不倒挂），恒 > 本页末
+    （未翻完时滚动不停）；首页再封顶 220（已累积本身超过 220
+    时不回退到 220 以下，翻完精确值也不封顶）。
+    """
+    # 已知条数 = 已物化 + pending（已取未物化，排空不打 sidecar）
+    have = len(st.get("titles") or []) + len(st.get("pending") or [])
+    if st.get("exhausted"):
+        return have
+    total = max(have, offset + 2 * limit)
+    if offset == 0:
+        # 首页封顶 220：pending 已知条数不把 total 顶过 220；
+        # 已物化本身 >220（此前真翻过）才不回退到物化数以下。
+        total = min(total, max(IDJ_STANDALONE_FIRST_PAGE_MAX,
+                               len(st.get("titles") or [])))
+    return total
+
+
+def _idj_standalone_fill_target(offset: int, limit: int, have: int) -> int:
+    """本请求深翻目标（累积条数）：首页封顶、翻页一页预取、增量封顶。
+
+    首页只填到 max(本页需求, 预热目标 96) 且 <=220：220 是上限
+    不是目标，page_size=100 时不再像此前填到 need+limit=200
+    白翻一倍 category 页。翻页（offset>0，用户真在下滑）填到
+    本页末+一页预取，下一页直读；但单请求新增累积 <=220，
+    跳页/连翻预取也只能一截一截往后推，不一次打满 sidecar。
+    """
+    need = offset + limit
+    if offset == 0:
+        return min(IDJ_STANDALONE_FIRST_PAGE_MAX,
+                   max(need, IDJ_PREWARM_DEEP_TARGET))
+    return min(need + limit, have + IDJ_STANDALONE_FIRST_PAGE_MAX)
+
+
+def _idj_schedule_next_page_prefetch(source: dict, st: dict,
+                                     offset: int, limit: int) -> None:
+    """翻页时后台预取下一页一页：当前页已够、下一页未够才点火。
+
+    首页不预取（打开目录够页直读、不回退，预热 96 负责首屏后
+    几页）；已有深翻在飞（含被前台让路暂停的后台预热）不叠任务，
+    下一页真请求时前台 fill 会 join 并解除暂停。单飞由
+    _idj_deep_fill 保证，目标经增量封顶，不会连锁深翻。
+    """
+    if offset == 0:
+        return
+    if st.get("exhausted") and not st.get("pending"):
+        return
+    have = len(st.get("titles") or []) + len(st.get("pending") or [])
+    if have < offset + limit or have >= offset + 2 * limit:
+        return
+    fut = st.get("fut")
+    if fut is not None and not fut.done():
+        return
+    target = _idj_standalone_fill_target(offset, limit, have)
+    task = asyncio.ensure_future(_idj_deep_fill(source, target))
+    _idj_deep_prefetch_tasks.add(task)
+
+    def _done(t):
+        _idj_deep_prefetch_tasks.discard(t)
+        if not t.cancelled() and t.exception() is not None:
+            _log.debug("idj standalone prefetch failed: %s",
+                       _idj_home_cache_key(source), exc_info=t.exception())
+
+    task.add_done_callback(_done)
+
+
+async def idj_standalone_window(source: dict, offset: int, limit: int,
+                                wait: float = 6.0):
+    """独立库窗口：home 首屏 + category 深翻累积，返回 (titles, total)。
+
+    修bug「idj/guoapp独立库深翻过载」：首页只限定 220 条
+    （返回条数、深翻物化、total 三口径都封顶），点到下一页才
+    刷下一页数据（翻页按需深翻+预取一页，单请求增量 <=220）。
+    total 未 exhausted 时给下一页地平线估算上界，exhausted 后
+    精确。等待预算内先回已累积部分，深翻在后台继续（单飞），
+    下次翻页命中更多；已累积够当前页时直读不触发取数。
+    """
+    offset = max(0, int(offset))
+    limit = max(1, int(limit))
+    if offset == 0:
+        limit = min(limit, IDJ_STANDALONE_FIRST_PAGE_MAX)
+    _idj_note_foreground()  # 打开目录：后台预热让路
+    need0 = offset + limit
+    st_fast = _idj_deep.get(_idj_home_cache_key(source))
+    if st_fast is not None:
+        # pending 已取未物化：排空到下一页地平线（首页封顶 220），
+        # 不打 sidecar，够页直读不回退 home 刷新。
+        _drain_upto = offset + 2 * limit
+        if offset == 0:
+            _drain_upto = min(_drain_upto, IDJ_STANDALONE_FIRST_PAGE_MAX)
+        _idj_drain_pending(st_fast, _drain_upto)
+    if st_fast is not None and len(st_fast.get("titles") or []) >= need0:
+        # 已累积够当前页：只切当前页立即回，不等 home 刷新、不阻塞
+        # 深翻、不全量扫（海报只是 URL，客户端懒加载）；翻页时后台
+        # 预取下一页一页，首页不预取。
+        _idj_schedule_next_page_prefetch(source, st_fast, offset, limit)
+        return list(st_fast["titles"][offset:need0]), \
+            _idj_standalone_total(st_fast, offset, limit)
+    titles = await idj_home_quick(source, limit=200, wait=wait)
+    st = _idj_deep_state(source)
+    if st is None:
+        return titles[offset:offset + limit], len(titles)
+    need = offset + limit
+    _drain_upto = offset + 2 * limit
+    if offset == 0:
+        _drain_upto = min(_drain_upto, IDJ_STANDALONE_FIRST_PAGE_MAX)
+    _idj_drain_pending(st, _drain_upto)
+    if len(st["titles"]) < need and not st["exhausted"]:
+        # 前台真需要更多条：解除预热暂停让在飞深翻继续（单飞 join）
+        global _idj_foreground_until
+        _idj_foreground_until = 0.0
+        target = _idj_standalone_fill_target(
+            offset, limit,
+            len(st["titles"]) + len(st.get("pending") or []))
+        # 后台深翻 + 有界等待：超时先回已累积，不卡骨架屏
+        task = asyncio.ensure_future(_idj_deep_fill(source, target))
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=wait)
+        except Exception:
+            _log.debug("idj standalone window wait: %s",
+                       _idj_home_cache_key(source), exc_info=True)
+    else:
+        _idj_schedule_next_page_prefetch(source, st, offset, limit)
+    return list(st["titles"][offset:offset + limit]), \
+        _idj_standalone_total(st, offset, limit)
 
 
 async def idj_home_titles(source: dict, limit: int = 200) -> list[OnlineTitle]:
@@ -1357,19 +1789,29 @@ async def idj_home_quick(source: dict, limit: int = 200,
 
 
 def idj_home_cached_count(source: dict) -> int:
-    """已缓存首屏条数（mediadb/sum 计数用，不触发取数）。"""
+    """已物化条数（mediadb/sum 计数用，不触发取数）。
+
+    深翻累积后报累积数（数百），未深翻报 home 首屏数；sum 不触发
+    深翻，深翻由库列表打开/warm(deep_target) 懒触发。含 pending
+    已知条数，与列表 total 同口径（total 恒 >= sum 计数）。
+    """
+    st = _idj_deep.get(_idj_home_cache_key(source))
+    if st is not None and st.get("titles"):
+        return len(st["titles"]) + len(st.get("pending") or [])
     entry = _idj_home_cache.get(_idj_home_cache_key(source))
     return len(entry.titles) if entry and entry.titles else 0
 
 
-async def idj_search_source(client, source: dict, keyword: str) -> list[OnlineTitle]:
+async def idj_search_source(client, source: dict, keyword: str,
+                            timeout: float = 8.0) -> list[OnlineTitle]:
     import idj as _idjmod
     try:
         # sidecar 内超时 8 秒（不是默认 45 秒）：asyncio 取消只取消等待方，
         # 线程仍占串行锁；给 sidecar 本身设限，卡死的插件搜索最多堵 8 秒。
-        fut = netutil.spawn_blocking_source(_idjmod.search, source, keyword, 1, 8.0,
-                                            name="idj-search")
-        res = await asyncio.wait_for(asyncio.shield(fut), timeout=12)
+        fut = netutil.spawn_blocking_source(_idjmod.search, source, keyword,
+                                            1, timeout, name="idj-search")
+        res = await asyncio.wait_for(asyncio.shield(fut),
+                                     timeout=timeout + 0.5)
     except Exception as exc:
         _log.debug("idj_search_source failed: source=%s", source.get("id"),
                    exc_info=True)
@@ -1386,6 +1828,31 @@ async def idj_search_source(client, source: dict, keyword: str) -> list[OnlineTi
 
 
 # ---------------- zhibo 直播频道（隔离独立库） ----------------
+# titles 版本缓存：键含直播数据版本/订阅指纹/enabled/hide_dead/
+# categories/全局UA/direct/ua_auto_proxy/overview 分钟维度
+# （zhibo.titles_cache_key）。命中时不重建 Episode、不重算
+# overview/类别；返回隔离拷贝，调用方改 titles 不污染缓存。
+_ZHIBO_TITLES_LOCK = threading.Lock()
+_ZHIBO_TITLES_CACHE: dict = {"key": None, "titles": []}
+
+
+def _copy_zhibo_title(t: OnlineTitle) -> OnlineTitle:
+    import copy as _copy
+    out = _copy.copy(t)
+    out.sources = {}
+    for name, eps in (t.sources or {}).items():
+        copied = []
+        for ep in eps:
+            ep_copy = _copy.copy(ep)
+            ep_copy.headers = dict(ep.headers or {})
+            copied.append(ep_copy)
+        out.sources[name] = copied
+    out.locator = dict(t.locator or {})
+    if isinstance(out.locator.get("origins"), list):
+        out.locator["origins"] = list(out.locator["origins"])
+    return out
+
+
 def zhibo_titles(source: dict | None = None) -> list[OnlineTitle]:
     """频道 -> 伪剧集条目：每条线路一「集」，详情选集墙点哪条播哪条。
 
@@ -1399,8 +1866,21 @@ def zhibo_titles(source: dict | None = None) -> list[OnlineTitle]:
     出选集墙），locator.kind="zhibo" 供隔离判定（不进搜索/
     分类/榜单、不记续播，收藏保留）。
     provider 固定 "zhibo"，guid 走 make_guid 的 md5("on_zhibo_<频道id>")。
+    同版本重复调用走缓存（见 _ZHIBO_TITLES_CACHE），不全量重算。
     """
     import zhibo as _zb
+    with _ZHIBO_TITLES_LOCK:
+        key = _zb.titles_cache_key()
+        if _ZHIBO_TITLES_CACHE["key"] == key:
+            return [_copy_zhibo_title(t)
+                    for t in _ZHIBO_TITLES_CACHE["titles"]]
+        out = _build_zhibo_titles(_zb)
+        _ZHIBO_TITLES_CACHE["key"] = key
+        _ZHIBO_TITLES_CACHE["titles"] = out
+        return [_copy_zhibo_title(t) for t in out]
+
+
+def _build_zhibo_titles(_zb) -> list[OnlineTitle]:
     out: list[OnlineTitle] = []
     for row in _zb.channels():
         cid = str(row.get("id") or "")
@@ -1434,7 +1914,8 @@ def zhibo_titles(source: dict | None = None) -> list[OnlineTitle]:
         source_label = ("guoapp+自定义订阅" if len(origins) > 1 else
                         "guoapp直播" if origins == ["guoapp"] else
                         "自定义订阅" if origins == ["custom"] else "")
-        cat_label = _zb.category_label(_zb.category_of(row))
+        cat_label = _zb.category_label(
+            row.get("_category") or _zb.category_of(row))
         remarks = " · ".join(x for x in (
             source_label, cat_label,
             section if section != cat_label else "",
@@ -1519,8 +2000,14 @@ async def search_all(keyword: str, sources=None,
     # PanSou 不进全局搜索（仅播放菜单手动线）。
     # idj 排在 legacy 最前：任务先创建、先占 sidecar 队列，不被 CMS 挤后。
     remote = [s for s in enabled if s.get("kind") == "t4"]
-    legacy = idj_srcs + [s for s in enabled
-                         if s.get("kind") not in ("t4", "idj")]
+    _cms = [s for s in enabled if s.get("kind") not in ("t4", "idj")]
+    # 健康预过滤+排序：死源冷却窗内不占并发名额（到期自动试探，
+    # usable 语义不变）；健康快的 CMS 先跑，早返回不再把排在后面
+    # 的健康 custom 源整批取消（日志 cancelled ~27 的主因）。
+    if _health is not None and _source_health_enabled():
+        _cms = [s for s in _cms if _health.usable(s.get("id", ""))]
+        _cms.sort(key=lambda s: _health.weight(s.get("id", "")))
+    legacy = idj_srcs + _cms
     scheduled = [s for pair in zip_longest(remote, legacy)
                  for s in pair if s is not None]
     if budget is None:
@@ -1556,12 +2043,26 @@ async def search_all(keyword: str, sources=None,
                 # 单源有界：慢源 3.5s 不回就放弃，不占并发名额等满预算；
                 # 快源 1.2-1.6s 已回，早返回后其余慢源整批取消。
                 rows = await asyncio.wait_for(
-                    _dispatch_search(client, source, keyword), timeout=3.5)
+                    _dispatch_search(client, source, keyword,
+                                     timeout=3.5), timeout=3.5)
             per_source[sid] = len(rows) if isinstance(rows, list) else 0
             record_search_metric(sid, status="success", duration_ms=(time.monotonic()-started)*1000,
                                  result_count=per_source[sid])
             return rows
+        except asyncio.TimeoutError:
+            # 单源 3.5s 超时记健康失败：旧实现 CancelledError 不进
+            # search_source 的 except，慢挂死源永不熔断、每轮白占
+            # 名额。idj/drpy 超时不记插件坏（拥堵口径不变）。
+            if (source.get("kind") not in ("idj",)
+                    and not source.get("drpy")
+                    and _health is not None
+                    and _source_health_enabled()):
+                _health.record(sid, False, time.monotonic() - started)
+            record_search_metric(sid, status="timeout",
+                                 duration_ms=(time.monotonic()-started)*1000)
+            return []
         except asyncio.CancelledError:
+            # 早返回取消不记账，避免误伤慢而健康的源。
             record_search_metric(sid, status="cancelled",
                                  duration_ms=(time.monotonic()-started)*1000)
             raise
@@ -1605,9 +2106,21 @@ async def search_all(keyword: str, sources=None,
             pending = set(tasks)
             results = []
             seen_ids = set()
-            # 早返回阈值按可见数计：visible 传入时只累计判定为可见的标题，
-            # 增量计数（到达即判，不重算）；不传时沿用原始总数。
+            # 早返回判定全部增量维护（到达即判，不重算）：可见数/原始
+            # 总数逐批累加，同名命中逐条比对预计算的 exact_key。旧实现
+            # 每 0.25s 轮询都全表 sum + flatten + has_exact 重扫已到达
+            # 的全部标题（且每轮重跑 parse_query），源越多越贵。
             visible_total = 0
+            raw_total = 0
+            exact_found = False
+            try:
+                import search_rank as _sr
+                _exact_key = _sr.exact_key(keyword)
+                _norm_title = _sr.norm
+            except (ImportError, AttributeError, TypeError):
+                _log.debug("search quality gate failed", exc_info=True)
+                _exact_key = None
+                _norm_title = None
             while pending and loop.time() < deadline:
                 done, pending = await asyncio.wait(
                     pending, timeout=min(0.25, deadline - loop.time()),
@@ -1620,29 +2133,25 @@ async def search_all(keyword: str, sources=None,
                         if isinstance(r, list):
                             results.append(r)
                             seen_ids.add(id(t))
-                            if visible is not None:
-                                for title in r:
+                            raw_total += len(r)
+                            for title in r:
+                                if visible is not None:
                                     try:
                                         if visible(title):
                                             visible_total += 1
                                     except Exception:
                                         _log.debug("search_all failed", exc_info=True)
-                                        pass
-                if visible is not None:
-                    total = visible_total
-                else:
-                    total = sum(len(x) for x in results if isinstance(x, list))
+                                if (not exact_found
+                                        and _exact_key is not None
+                                        and _norm_title(str(
+                                            getattr(title, "title", "")
+                                            or "")) == _exact_key):
+                                    exact_found = True
+                total = visible_total if visible is not None else raw_total
                 # 质量门：凑满条数还不够，已有同名命中才早返回，
                 # 否则等满预算，避免慢源里的同名片被取消。
-                _exact = True
-                if total >= early_min_results:
-                    try:
-                        import search_rank as _sr
-                        _flat = [t for r in results if isinstance(r, list) for t in r]
-                        _exact = _sr.has_exact(_flat, keyword)
-                    except (ImportError, AttributeError, TypeError):
-                        _log.debug("search quality gate failed", exc_info=True)
-                        _exact = True
+                # _exact_key 为 None（search_rank 不可用）时沿用旧兜底放行。
+                _exact = exact_found or _exact_key is None
                 if loop.time() >= early_gate and total >= early_min_results and _exact \
                         and (not idj_gate or idj_done or loop.time() >= idj_gate):
                     break
@@ -1686,14 +2195,18 @@ async def search_all(keyword: str, sources=None,
     return titles
 
 
-async def _dispatch_search(client, source, keyword):
+async def _dispatch_search(client, source, keyword,
+                           timeout: float = 8.0):
     """按源类型把一次搜索分发到对应的搜索实现。"""
-    if source.get("kind") == "hongguo":
-        import hongguo_source
-        return await hongguo_source.search(client, source, keyword)
+    # 修 bug「红果模块很卡」：红果已移除，存量配置回流的红果源
+    # （id/kind=hongguo 或 api 含 hongguo_web/18821）搜索恒空，
+    # 不再打内嵌引擎/resolver。idj/guoapp 红果插件不受影响。
+    if features.hongguo_source_blocked(source):
+        return []
     # >>> PRIVATE:DRPY
     if features.DRPY and source.get("drpy"):
-        return await drpy_search_source(client, source, keyword)
+        return await drpy_search_source(client, source, keyword,
+                                        timeout=timeout)
     # <<< PRIVATE:DRPY
     # >>> PRIVATE:PAN
     # PanSou 网盘搜索：结果映射为真实的一集（上游同款行为 ——

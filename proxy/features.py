@@ -38,6 +38,29 @@ DRPY = True
 # 无论何种构建都恒为真的安全红线开关（仅用于语义清晰，不参与剥离）
 REDLINE = True
 
+# 修 bug「红果模块很卡」：红果模块整体移除。放在 PRIVATE:FEATURE_FLAGS
+# 块外——公开构建剥离该块时本开关仍在，恒为 False，所有红果入口
+# （默认源/独立库/引擎/管理页）据此全关；存量配置里的红果源与
+# hgdj_* 旧键只被忽略、不删除，回退旧包仍可恢复。
+HONGGUO = False
+
+
+def hongguo_source_blocked(source: dict | None) -> bool:
+    """该源是否为已移除的红果源（存量配置回流时也要拦）。
+
+    判定：id 恰为 ``hongguo``、kind 恰为 ``hongguo``，或 api 含
+    ``hongguo_web`` / ``18821``（内嵌 resolver 地址）。idj/guoapp 的
+    红果短剧插件 id 形如 ``idj-hongguo``、kind=idj，不命中、不受影响。
+    """
+    if HONGGUO or not isinstance(source, dict):
+        return False
+    if str(source.get("id") or "") == "hongguo":
+        return True
+    if str(source.get("kind") or "") == "hongguo":
+        return True
+    api = str(source.get("api") or "")
+    return "hongguo_web" in api or "18821" in api
+
 
 def names() -> tuple[str, ...]:
-    return ("DDUO", "ADULT", "DRPY", "IDJ")
+    return ("DDUO", "ADULT", "DRPY", "IDJ", "HONGGUO")

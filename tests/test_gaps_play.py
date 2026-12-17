@@ -205,13 +205,11 @@ class GapsPlayTests(unittest.IsolatedAsyncioTestCase):
 
     # ---------- 取流级熔断（上游 v0.2.70，接已有 sourcehealth）----------
 
-    # ---------- 熔断阈值：搜索级与取流级均为 5 次/3 分钟（搜索级对齐上游 v0.2.71） ----------
+    # ---------- 熔断阈值：搜索级 3 次、取流级 5 次（均为 3 分钟起退避） ----------
 
-    def test_search_breaker_trips_after_5_failures(self):
-        # 搜索级（默认 level="search"）：4 次不触发，第 5 次才熔断。
+    def test_search_breaker_trips_after_3_failures(self):
+        # 搜索级（默认 level="search"）：2 次不触发，第 3 次才熔断。
         self.assertFalse(sourcehealth.is_dead("dead-src"))
-        sourcehealth.record("dead-src", False, 1.0)
-        sourcehealth.record("dead-src", False, 1.0)
         sourcehealth.record("dead-src", False, 1.0)
         sourcehealth.record("dead-src", False, 1.0)
         self.assertFalse(sourcehealth.is_dead("dead-src"))  # 未触发
@@ -248,8 +246,9 @@ class GapsPlayTests(unittest.IsolatedAsyncioTestCase):
 
     def test_breaker_cooldowns(self):
         # 冷却窗：搜索级与取流级均为 3 分钟（now 注入，精确到秒）。
+        # 搜索级阈值 3（2026-12-16 日志优化），取流级仍 5。
         import time as _time
-        for _ in range(5):
+        for _ in range(sourcehealth.DEAD_FAILS):
             sourcehealth.record("dead-src", False, 1.0)
         t = _time.time()
         self.assertTrue(sourcehealth.is_dead("dead-src", now=t + 179))

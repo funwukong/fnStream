@@ -138,7 +138,11 @@ def test_subfetch_keeps_verify_false():
 
 # ---------------------------------------------------------- 分类路由 / 深翻
 def test_refresh_routes_verifies():
-    """refresh_routes：两处 httpx.AsyncClient 均不再传 verify=False。"""
+    """refresh_routes：取源客户端不再传 verify=False。
+
+    force=True 绕过盘上路由快速恢复（否则有新鲜落盘状态时零构造、
+    断言假失败）；长驻池复用后构造次数为 1（旧口径两处各造一个），
+    只断言至少构造一次且每次 verify 都不为 False。"""
     import catalog
 
     seen: list[dict] = []
@@ -162,8 +166,9 @@ def test_refresh_routes_verifies():
           mock.patch.object(catalog.Catalog, "standalone_scopes",
                             lambda self: [])):
         asyncio.run(cat.refresh_routes(
-            [{"id": "s1", "api": "https://cms.example.com/api"}]))
-    assert len(seen) == 2
+            [{"id": "s1", "api": "https://cms.example.com/api"}],
+            force=True))
+    assert len(seen) >= 1
     assert all(_no_verify_false(kw) for kw in seen)
 
 

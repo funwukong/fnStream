@@ -436,25 +436,6 @@ def absolutize_drpy_site(site: dict, base: str) -> dict:
     return site
 
 
-# 依赖 ARM 原生库（加密 so 经 ndk_translation 反调试自检会 SIGABRT）的
-# FongMi/Yoursmile 爬虫类：在 x86_64 redroid 上一调用即杀进程，必须在导入/调度前
-# 屏蔽，避免打崩整个 bridge（连累其它正常源）。依据是 jar 内 native so 的 JNI 导出
-# 符号 + dex 继承闭包（en.NetPan/en.BaseApi 派生族）。网盘类尤其在此。
-_FONGMI_NATIVE_CLASSES = {
-    # libstub 直接导出 native 方法的类
-    "Wogg", "kongbai", "Jpys", "GuanYing",
-    "TgYunDouBanPan", "TgYunPanLocal",
-    # en.NetPan / en.BaseApi 派生族（dex 继承闭包，含网盘与网盘聚合）
-    "Bili", "ConfigCenter", "Douyu", "Emby", "FourKZN", "GuaZi",
-    "HuaJuan", "Huya", "Ikanbot", "PanSearch", "PanSou", "PanSouFish",
-    "PanSouQuark", "PanTa", "Push", "Qiwei", "SeedHub", "Star2",
-    "WoNiu", "Youtube", "光鸭社区", "网盘集合",
-}
-
-
-def _is_fongmi_native_class(cls: str) -> bool:
-    """去 csp_ 前缀后的类名是否命中饭太硬 native 崩溃黑名单。"""
-    return (cls or "").strip() in _FONGMI_NATIVE_CLASSES
 
 
 def classify_subscription(sites: list[dict], spider: str = "",

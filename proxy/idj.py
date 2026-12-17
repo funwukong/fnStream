@@ -206,6 +206,28 @@ def _record_health(key: str, ok: bool, ms: float, error: str = "",
             _log.debug("idj health write failed", exc_info=True)
 
 
+def _forget_health(key: str) -> None:
+    """删除插件时同步清健康记录（内存缓存 + health.json 落盘）。
+
+    修 bug「idj健康检查失败插件残留难管理」：此前 remove_remote 只删
+    registry/脚本/config 行，health.json 里失败记录残留，unhealthy_keys
+    仍把已删插件算不健康、重装同 key 还带着旧失败状态。
+    """
+    key = str(key or "")
+    if not key:
+        return
+    with _HEALTH_LOCK:
+        data = _read_health()
+        _HEALTH_WRITTEN_AT.pop(key, None)
+        if key not in data:
+            return
+        data.pop(key, None)
+        try:
+            _atomic_write_json(_health_path(), data)
+        except OSError:
+            _log.debug("idj health forget write failed", exc_info=True)
+
+
 def health_rank(key: str) -> tuple:
     """搜索排队优先级：健康且快的最前，未探测居中，失败的最后。"""
     row = _read_health().get(str(key or "")) or {}
@@ -464,16 +486,43 @@ def _entry_md5(manifest: dict, source: str) -> str:
     return hashlib.md5(source.encode("utf-8")).hexdigest()
 
 
+def _normalize_origin(origin: dict | None) -> dict:
+    """来源记录归一：只保留可核实字段，无来源返回 {}（不编造）。
+
+    修 bug「idj来源与更新状态无法识别」：此前 registry 不记插件来自
+    哪个订阅，管理台无从标注；存量插件无此记录时如实标未记录，
+    重新导入/更新后才有来源。
+    """
+    if not isinstance(origin, dict):
+        return {}
+    out = {}
+    for k in ("kind", "name", "url", "manifest_url"):
+        v = str(origin.get(k) or "").strip()
+        if v:
+            out[k] = v[:500]
+    for k in ("installed_at", "updated_at"):
+        try:
+            ts = int(origin.get(k) or 0)
+        except (TypeError, ValueError):
+            ts = 0
+        if ts > 0:
+            out[k] = ts
+    return out
+
+
 def _install(name: str, manifest: dict, source: str,
              reg: dict, *, action: str = "add", engine: str = "idj",
              default_enabled: bool = False,
              extra_site: dict | None = None,
              fallback_type: str = "",
-             fallback_adult: bool = False) -> dict:
+             fallback_adult: bool = False,
+             origin: dict | None = None) -> dict:
     """校验 integrity → 写脚本落盘 → 更新 registry → 注册进 config.sources。
 
     单一事实来源 = config.sources：导入后插件即出现在「资源站」列表，可单独
     启用/停用/删除（走既有 /v/api/ext/config 与 source/delete 路径）。
+    origin 记录来源订阅/线路与安装/更新时刻，供管理台标注来源与
+    更新状态；升版继承首次安装时刻，来源以本次导入为准。
     """
     verified = _check_integrity(manifest, str(manifest.get("entry") or "main.js"), source)
     key = hashlib.sha1(
@@ -495,10 +544,26 @@ def _install(name: str, manifest: dict, source: str,
                 if k != key and str((r.get("site") or {}).get("id") or "")
                 == site["id"]]
     cfg_rows = _config_idj_rows()
+    # 来源合并：本次导入来源为准，首次安装时刻从旧版继承；
+    # 本次没给来源（如旧调用方）保留旧记录，不清掉已识别来源。
+    _prev = reg.get(key) or (reg.get(old_keys[0]) if old_keys else None) or {}
+    _prev_origin = _normalize_origin(
+        _prev.get("origin") or (_prev.get("site") or {}).get("origin"))
+    _now = int(time.time())
+    merged_origin = _normalize_origin(origin) or {
+        k: v for k, v in _prev_origin.items()
+        if k not in ("installed_at", "updated_at")}
+    if merged_origin:
+        merged_origin["installed_at"] = int(
+            _prev_origin.get("installed_at") or _now)
+        merged_origin["updated_at"] = _now
+        # site 内也存一份：配置导出/恢复带 site，来源不丢。
+        site["origin"] = dict(merged_origin)
     if key in reg:
         reg[key].update({"name": disp, "script": f"idj/sub/{key}.js",
                          "site": site, "enabled": bool(reg[key].get("enabled", True)),
-                         "integrity_verified": verified})
+                         "integrity_verified": verified,
+                         "origin": merged_origin})
         en = reg[key]["enabled"]
         change = "updated"
     else:
@@ -509,7 +574,8 @@ def _install(name: str, manifest: dict, source: str,
                 "enabled", reg[old_keys[0]].get("enabled", True)))
         reg[key] = {"key": key, "name": disp, "script": f"idj/sub/{key}.js",
                     "site": site, "enabled": en,
-                    "integrity_verified": verified}
+                    "integrity_verified": verified,
+                    "origin": merged_origin}
         change = "updated" if old_keys else action
     standalone = bool((cfg_rows.get("idj-" + key) or {}).get("standalone")) or any(
         bool((cfg_rows.get("idj-" + k) or {}).get("standalone"))
@@ -520,6 +586,7 @@ def _install(name: str, manifest: dict, source: str,
     for old_key in old_keys:
         replaced.append(str(reg.pop(old_key, {}).get("name") or old_key))
         _remove_config_source("idj-" + old_key)
+        _forget_health(old_key)
         try:
             os.unlink(_script_path(old_key))
         except OSError:
@@ -533,7 +600,8 @@ def _install(name: str, manifest: dict, source: str,
     return {"key": key, "name": disp, "enabled": en, "change": change,
             "version": site.get("version") or "",
             "plugin_id": site["id"], "replaced": replaced,
-            "integrity_verified": verified}
+            "integrity_verified": verified,
+            "origin": dict(merged_origin)}
 
 
 def _config_idj_rows() -> dict:
@@ -589,11 +657,14 @@ def _register_in_config(site: dict, key: str, disp: str, enabled: bool) -> None:
 
 
 def import_bundle(bundle_text: str, name: str = "",
-                  _quiet: bool = False) -> list[dict]:
+                  _quiet: bool = False,
+                  origin: dict | None = None) -> list[dict]:
     """导入单个 .idjplugin 整包。"""
     manifest, source = parse_bundle(bundle_text)
     reg = _read_registry()
-    out = [_install(name, manifest, source, reg)]
+    out = [_install(name, manifest, source, reg,
+                    origin=origin or {"kind": "bundle",
+                                      "name": "本地整包导入"})]
     _write_registry(reg)
     _prune_orphan_scripts(reg)
     if not _quiet:
@@ -625,12 +696,15 @@ def _fetch_one(p: dict, base: str) -> tuple:
     if _is_filtered(pname, ptype):
         return ("filtered", pname)
     murl = str(p.get("manifest") or "").strip()
+    manifest_url = ""
     if murl.startswith(("http://", "https://")):
+        manifest_url = murl
         mtext = _download(murl)
         mbase = murl.rpartition("/")[0]
     elif base and murl and not murl.startswith(("/", "file:")):
         # 仅支持订阅同目录相对路径；file:// 会变成任意本地文件读取，不提供。
         mt = (base + "/" + murl.lstrip("/")) if base else murl
+        manifest_url = mt
         mtext = _download(mt)
         mbase = base
     else:
@@ -644,7 +718,8 @@ def _fetch_one(p: dict, base: str) -> tuple:
     # type/adult 时不丢弃订阅分类，否则 ai_adult 入选永远进不去）。
     sub_type = ptype or ("shortdrama" if p.get("shortDrama") else "")
     sub_adult = bool(p.get("adult", False))
-    return ("ok", pname, manifest, source, sub_type, sub_adult)
+    return ("ok", pname, manifest, source, sub_type, sub_adult,
+            manifest_url)
 
 
 def import_subscription(url: str, *, text: str | None = None) -> dict:
@@ -700,7 +775,11 @@ def _import_subscription_inner(url: str, *, text: str | None = None) -> dict:
     if not isinstance(obj, dict):
         raise ValueError("订阅 JSON 顶层必须是对象")
     if "plugins" not in obj and "manifest" in obj and "files" in obj:
-        items = import_bundle(body, _quiet=True)
+        items = import_bundle(
+            body, _quiet=True,
+            origin=({"kind": "subscription", "url": url,
+                     "manifest_url": url} if url and text is None
+                    else {"kind": "bundle", "name": "本地整包导入"}))
         _man = obj.get("manifest")
         return {"name": str(_man.get("name") or "")
                 if isinstance(_man, dict) else "",
@@ -746,11 +825,16 @@ def _import_subscription_inner(url: str, *, text: str | None = None) -> dict:
             _log.warning("idj 订阅项失败 name=%s err=%s", pname, exc)
             errors.append({"name": pname, "error": str(exc)[:120]})
             continue
-        _, pname, manifest, source, sub_type, sub_adult = res
+        _, pname, manifest, source, sub_type, sub_adult, manifest_url = res
         try:
-            out.append(_install(pname, manifest, source, reg, action="add",
-                                fallback_type=sub_type,
-                                fallback_adult=sub_adult))
+            out.append(_install(
+                pname, manifest, source, reg, action="add",
+                fallback_type=sub_type, fallback_adult=sub_adult,
+                origin={"kind": "subscription" if url and text is None
+                        else "text",
+                        "name": str(obj.get("name") or ""),
+                        "url": url if text is None else "",
+                        "manifest_url": manifest_url}))
         except (ValueError, OSError, RuntimeError, KeyError, TypeError,
                 AttributeError) as exc:
             # 单个插件 manifest 形态异常只记该条错误，不拖垮整批导入
@@ -834,34 +918,87 @@ def remote_sources() -> list[dict]:
     return out
 
 
+def _origin_status(origin: dict, engine: str,
+                   subs_by_url: dict) -> dict:
+    """来源与更新状态（严谨口径，无数据不编造）。
+
+    idj 无 24 小时自动检测（那是 guoapp 口径）：只能依据来源订阅
+    记录判定「已按来源订阅导入/更新」（imported）、上次更新失败
+    （check_failed）、手动导入无自动检测（manual）、来源未记录
+    （unknown）；绝不凭空标「有更新/已是最新」。guoapp 的有更新/
+    已是最新由 guoapp.status 按 24 小时检测目录判定，这里兜底
+    行（目录已删的已装模块）标 unknown。
+    """
+    origin = _normalize_origin(origin)
+    state, checked_at = "unknown", 0
+    if engine == "guoapp":
+        state = "unknown"
+    elif not origin:
+        state = "unknown"
+    elif origin.get("kind") == "subscription" and origin.get("url"):
+        sub = subs_by_url.get(origin["url"]) or {}
+        last_import = int(sub.get("last_import_at") or 0)
+        last_checked = int(sub.get("last_checked_at") or 0)
+        if sub.get("last_error") and last_checked > last_import:
+            state, checked_at = "check_failed", last_checked
+        elif last_import:
+            state, checked_at = "imported", last_import
+        else:
+            # 来源订阅记录已删/从未成功记录：来源可标，更新未检测。
+            state = "unchecked"
+    elif origin.get("kind") in ("bundle", "text", "restore"):
+        state = "manual"
+    return {
+        "source_kind": origin.get("kind") or "",
+        "source_name": origin.get("name") or "",
+        "source_url": origin.get("url") or "",
+        "manifest_url": origin.get("manifest_url") or "",
+        "installed_at": int(origin.get("installed_at") or 0),
+        "updated_at": int(origin.get("updated_at") or 0),
+        "update_state": state,
+        "update_checked_at": checked_at,
+    }
+
+
 def remote_status(include_all: bool = True) -> list[dict]:
     """插件列表（管理页「已安装插件」）。
 
     enabled 以 config.sources（资源站列表）为准——资源站行的启用/停用会
-    立即反映到这里，避免双入口状态分叉。
+    立即反映到这里，避免双入口状态分叉。每行带来源订阅/线路与
+    更新状态（见 _origin_status 口径）。
     """
     reg = _read_registry()
     cfg_rows = _config_idj_rows()
     health = health_snapshot()
+    subs_by_url = {str(s.get("url") or ""): s for s in subscriptions()}
     out = []
     for key, r in reg.items():
         spath = _script_path(key)
         site = r.get("site") or {}
         row = cfg_rows.get("idj-" + key) or {}
+        engine = str(site.get("engine") or "idj")
+        origin = r.get("origin") or site.get("origin") or {}
+        # guoapp 存量无 origin 记录时，site.guoapp_sub 是可核实来源。
+        if not origin and engine == "guoapp" and site.get("guoapp_sub"):
+            origin = {"kind": "guoapp", "url": str(site["guoapp_sub"])}
         out.append({
             "key": key,
             "id": "idj-" + key,
             "plugin_id": str(site.get("id") or ""),
+            # guoapp 兜底行（目录已删）靠 module_id 走 guoapp
+            # 启停/删除/测健康，不能拿 registry key 当模块 id。
+            "module_id": str(site.get("guoapp_module_id") or ""),
             "name": r.get("name", key),
             "version": str(site.get("version") or ""),
             "type": site.get("type", "video"),
             "adult": bool(site.get("adult")),
             "enabled": bool(row.get("enabled", r.get("enabled"))),
             "standalone": bool(row.get("standalone")),
-            "engine": str(site.get("engine") or "idj"),
+            "engine": engine,
             "script_ready": os.path.exists(spath) and os.path.getsize(spath) > 0,
             "script": r.get("script", ""),
             "health": health.get(key) or None,
+            **_origin_status(origin, engine, subs_by_url),
         })
     return out
 
@@ -885,6 +1022,13 @@ def set_remote_enabled(key: str, on: bool) -> bool:
 
 
 def remove_remote(key: str) -> bool:
+    """删除已装插件：registry + 脚本 + 健康记录 + config 源行一并清。
+
+    config 源行带 standalone 独立库标记，删行即同步移除独立库与
+    计数（standalone_count/源计数都按现存行现算）；guoapp 已装状态
+    按 registry 现算，删 registry 即回到未装。未装（不在 registry）
+    返回 False，调用方不得把未装当已删除。
+    """
     reg = _read_registry()
     if key not in reg:
         return False
@@ -895,6 +1039,7 @@ def remove_remote(key: str) -> bool:
     except OSError:
         _log.debug("remove_remote script unlink failed: %s", key,
                    exc_info=True)
+    _forget_health(key)
     # 同步移除 config.sources 里的 idj 源
     try:
         from config import config as _cfg
@@ -1008,25 +1153,49 @@ def _is_transient_sidecar_error(exc: BaseException | str) -> bool:
 def health_probe(keys: list[str] | None = None, *,
                  per_timeout: float = 5.0,
                  budget: float = 90.0, progress=None, stop=None) -> dict:
-    """逐个插件跑一次 search("a") 探活（sidecar 串行，只能逐个）。
+    """插件探活：4 路并行（sidecar 进程池默认 4，不同插件可并行）。
 
-    总预算内探不完的记 skipped，不让管理请求挂数分钟。
-    结果经 _call 记入 health.json，管理页列表直接显示；search 返回
-    0 条算不健康（与 guoapp home 0 条同口径，此前 idj 0 条记健康）。
+    旧实现串行逐个探，注释「sidecar 串行」已过时（进程池化后同插件
+    不竞速、不同插件并行）。结果/skipped 按入参顺序返回；progress
+    按完成数回调。预算到期/停止后未开始的记 skipped，不删除。
+    search 返回 0 条算不健康（与 guoapp home 0 条同口径）。
+    每条结果带 enabled/standalone/transient，skipped_details 带跳过
+    原因（未安装/预算到期或取消），供管理端健康失败自动删除判定：
+    只删已装+已启用+真失败，拥堵/超时、未启用、未装、跳过都不删。
+    本函数只探测不删除，删除由管理端统一执行并同步清理。
     """
+    from concurrent.futures import ThreadPoolExecutor, as_completed
     reg = _read_registry()
+    cfg_rows = _config_idj_rows()
     want = [str(k) for k in keys] if keys else list(reg.keys())
     deadline = time.monotonic() + budget
-    results, skipped = [], []
-    for index, key in enumerate(want):
-        if progress:
-            progress(index, len(want))
-        if time.monotonic() >= deadline or (stop and stop.is_set()):
-            skipped.extend(want[index:])
-            break
+    if not want:
+        return {"results": [], "skipped": [], "skipped_details": [],
+                "ok_count": 0, "fail_count": 0}
+
+    def _flags(key: str) -> dict:
+        row = cfg_rows.get("idj-" + key) or {}
+        return {"enabled": bool(row.get(
+                    "enabled", (reg.get(key) or {}).get("enabled"))),
+                "standalone": bool(row.get("standalone"))}
+    # 有序进入：保证探活启动顺序与入参一致（结果可预期），进入后并行执行。
+    gate = threading.Condition()
+    gate_state = {"next": 0}
+
+    def _one(index: int, key: str):
+        with gate:
+            while gate_state["next"] != index:
+                gate.wait()
+            gate_state["next"] += 1
+            gate.notify_all()
         if key not in reg:
-            skipped.append(key)
-            continue
+            return index, None, {"key": key, "name": key,
+                                 "reason": "未安装，未删除"}
+        if time.monotonic() >= deadline or (stop and stop.is_set()):
+            return index, None, {
+                "key": key,
+                "name": str((reg.get(key) or {}).get("name") or key),
+                "reason": "探测预算到期或已取消跳过，未删除"}
         source = {"id": "idj-" + key, "kind": "idj", "_script_key": key,
                   "name": reg[key].get("name") or key}
         # guoapp 模块同在 registry：用 home 判定（与 guoapp 健康检测
@@ -1043,31 +1212,53 @@ def health_probe(keys: list[str] | None = None, *,
                 else (res or [])
             ms = int((time.monotonic() - t0) * 1000)
             if rows:
-                results.append({"key": key, "name": source["name"],
-                                "ok": True, "ms": ms,
-                                "count": len(rows), "error": ""})
-            else:
-                # 0 条算不健康（与 guoapp 一致）：_call 已按调用成功
-                # 记了健康，这里覆盖为失败，ai_adult 冷却/一键停用
-                # 才能认出这种「能调通但没数据」的坏插件。
-                err = ("home" if engine == "guoapp" else "search") + " 无数据（0 条，源站可能拦截或暂无内容）"
-                _record_health(key, False, ms, err,
-                               "home" if engine == "guoapp" else "search")
-                results.append({"key": key, "name": source["name"],
-                                "ok": False, "ms": ms,
-                                "count": 0, "error": err})
+                return index, {"key": key, "name": source["name"],
+                               "ok": True, "ms": ms,
+                               "count": len(rows), "error": "",
+                               "transient": False, **_flags(key)}, None
+            # 0 条算不健康（与 guoapp 一致）：_call 已按调用成功
+            # 记了健康，这里覆盖为失败，ai_adult 冷却/一键停用
+            # 才能认出这种「能调通但没数据」的坏插件。
+            err = ("home" if engine == "guoapp" else "search") + " 无数据（0 条，源站可能拦截或暂无内容）"
+            _record_health(key, False, ms, err,
+                           "home" if engine == "guoapp" else "search")
+            return index, {"key": key, "name": source["name"],
+                           "ok": False, "ms": ms,
+                           "count": 0, "error": err,
+                           "transient": False, **_flags(key)}, None
         except (ValueError, OSError, RuntimeError, KeyError, TypeError) as exc:
             _log.debug("idj health probe failed: %s", key, exc_info=True)
-            results.append({"key": key, "name": source["name"], "ok": False,
-                            "ms": int((time.monotonic() - t0) * 1000),
-                            "count": 0, "error": str(exc)[:160],
-                            # 队列拥堵/超时是调度问题不是插件坏：
-                            # 一键测试自动删除时跳过这类，避免误删好源。
-                            "transient": _is_transient_sidecar_error(exc)})
+            return index, {"key": key, "name": source["name"], "ok": False,
+                           "ms": int((time.monotonic() - t0) * 1000),
+                           "count": 0, "error": str(exc)[:160],
+                           # 队列拥堵/超时是调度问题不是插件坏：
+                           # 健康失败自动删除时跳过这类，避免误删好源。
+                           "transient": _is_transient_sidecar_error(exc),
+                           **_flags(key)}, None
+
+    outcomes: dict[int, tuple] = {}
+    done = 0
+    with ThreadPoolExecutor(max_workers=min(2, len(want)),  # 修 bug「健康探测占满sidecar前台无余量」：4路=占满sidecar池，前台打开/播放无进程可用；2路留一半给前台
+                            thread_name_prefix="idj-probe") as ex:
+        futures = [ex.submit(_one, i, k) for i, k in enumerate(want)]
+        for fut in as_completed(futures):
+            index, result, skipped_key = fut.result()
+            outcomes[index] = (result, skipped_key)
+            done += 1
+            if progress:
+                progress(done, len(want))
+    results, skipped, skipped_details = [], [], []
+    for i in range(len(want)):
+        result, skipped_detail = outcomes[i]
+        if result is not None:
+            results.append(result)
+        if skipped_detail is not None:
+            skipped.append(skipped_detail["key"])
+            skipped_details.append(skipped_detail)
     return {"results": results, "skipped": skipped,
+            "skipped_details": skipped_details,
             "ok_count": sum(1 for r in results if r["ok"]),
             "fail_count": sum(1 for r in results if not r["ok"])}
-
 
 def _site(source: dict) -> dict:
     """providers source → sidecar site（脚本就绪性检查）。"""
@@ -1143,12 +1334,18 @@ def import_payload(rows: list[dict], scripts: dict[str, str]) -> int:
             "type": row.get("type") or site.get("type") or "video",
             "adult": bool(row.get("adult", site.get("adult", False))),
         })
+        # 来源随 site 导出/恢复；旧导出无来源记录时如实标恢复导入，
+        # 不编造原始订阅。
+        _origin = _normalize_origin(site.get("origin")) or {
+            "kind": "restore", "name": "配置导入恢复"}
+        site["origin"] = dict(_origin)
         reg[str(key)] = {
             "key": str(key),
             "name": row.get("name") or site["name"],
             "script": _script_path(str(key)),
             "enabled": bool(row.get("enabled", True)),
             "site": site,
+            "origin": _origin,
         }
         restored += 1
     if restored:

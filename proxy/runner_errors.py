@@ -59,7 +59,7 @@ def kind_of(exc: BaseException) -> str:
         import httpx
         if isinstance(exc, httpx.HTTPError):
             return "fatal"
-    except Exception:  # noqa: BLE001
+    except ImportError:
         pass
     import urllib.error
     if isinstance(exc, (urllib.error.URLError, ConnectionError, OSError)):

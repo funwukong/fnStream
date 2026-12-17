@@ -24,7 +24,7 @@ _FALLBACK = (
 def load_admin_html() -> str:
     try:
         return _ASSET.read_text(encoding="utf-8")
-    except Exception:  # noqa: BLE001
+    except (OSError, UnicodeDecodeError):
         return _FALLBACK
 
 

@@ -20,8 +20,8 @@ _log = logging.getLogger("fnmedia.segprefetch")
 
 _NEXT_TTL = 900.0
 _NEXT_MAX = 4000
-CACHE_TTL = 8.0
-CACHE_MAX = 6
+CACHE_TTL = 60.0  # 播放器缓冲/暂停常超20s，太短预取白下；字节上限兜底
+CACHE_MAX = 12
 
 # (mg, url) -> (写入时刻, 下一片 url, 下一片 dec 参数 dict|None)
 _next: "OrderedDict[tuple, tuple]" = OrderedDict()
@@ -31,6 +31,7 @@ _inflight: set = set()
 _hits = 0
 _misses = 0
 _prefetched = 0
+_joins = 0
 
 
 def enabled() -> bool:
@@ -108,6 +109,24 @@ def take(mg: str, url: str):
     return hit[1], hit[2], hit[3]
 
 
+def peek(mg: str, url: str):
+    """只读命中（不消费）：Range 播放器先探一段、再整片拉取时，
+    同一份验活/预取缓存要能服务两次；过期条目顺手清掉。"""
+    if not url:
+        return None
+    hit = _cache.get((mg, url))
+    if not hit:
+        return None
+    if time.time() - hit[0] > CACHE_TTL:
+        _cache.pop((mg, url), None)
+        return None
+    return hit[1], hit[2], hit[3]
+
+
+def discard(mg: str, url: str) -> None:
+    _cache.pop((mg, url), None)
+
+
 def try_begin(mg: str, url: str) -> bool:
     key = (mg, url)
     if not url or key in _inflight:
@@ -125,15 +144,35 @@ def mark_prefetched() -> None:
     _prefetched += 1
 
 
+def is_inflight(mg: str, url: str) -> bool:
+    return bool(url) and (mg, url) in _inflight
+
+
+def mark_join() -> None:
+    global _joins
+    _joins += 1
+
+
+def trim_cache(level: int = 1) -> dict:
+    """memguard 回调：清预取缓存（可重建），保留顺序表。"""
+    n = len(_cache)
+    _cache.clear()
+    if level >= 2:
+        _next.clear()
+    return {"seg_cached_dropped": n}
+
+
 def info() -> dict:
     return {"enabled": enabled(), "next": len(_next),
             "cached": len(_cache), "inflight": len(_inflight),
-            "hits": _hits, "misses": _misses, "prefetched": _prefetched}
+            "hits": _hits, "misses": _misses, "prefetched": _prefetched,
+            "joins": _joins}
 
 
 def clear() -> None:
-    global _hits, _misses, _prefetched
+    global _hits, _misses, _prefetched, _joins
     _next.clear()
     _cache.clear()
     _inflight.clear()
-    _hits = _misses = _prefetched = 0
+    _hits = _misses = _prefetched = _joins = 0
+_joins = 0

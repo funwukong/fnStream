@@ -39,9 +39,9 @@ def test_dedupe_titles():
     assert main["overview"] == "很长很长的简介"
 
 
-def test_source_health_dead_after_5_fails():
+def test_source_health_dead_after_3_fails():
     sourcehealth.reset("p2-test-src")
-    for _ in range(4):
+    for _ in range(2):
         sourcehealth.record("p2-test-src", False, 1.0)
     assert sourcehealth.usable("p2-test-src") is True
     sourcehealth.record("p2-test-src", False, 1.0)

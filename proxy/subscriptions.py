@@ -150,8 +150,9 @@ def start_scheduler(refresh_func) -> None:
         return
 
     async def loop():
-        # 首启延迟 30 秒，避免与库预热/搜索争抢；周期检查每 15 分钟。
-        await asyncio.sleep(30)
+        # 修 bug「打开影视卡死崩溃-启动任务扎堆」：首启延迟120秒，
+        # 避开启动预热/建库高峰（原30秒正撞预热轮次）；周期15分钟。
+        await asyncio.sleep(120)
         while True:
             try:
                 await refresh_due(refresh_func)

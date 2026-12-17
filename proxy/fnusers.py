@@ -99,12 +99,6 @@ def token_candidates_from_request(request) -> list[str]:
     return out
 
 
-def token_from_request(request) -> str:
-    """从 Starlette 请求里取登录 token（首选候选）。"""
-    cands = token_candidates_from_request(request)
-    return cands[0] if cands else ""
-
-
 def _lookup(token: str) -> dict | None:
     d = _db_dir()
     if not d or not token:

@@ -16,6 +16,8 @@ import re
 import time
 import urllib.parse
 
+import httpx
+
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
 
@@ -144,10 +146,12 @@ async def _stream_list_impl(guid: str, request: Request):
         sl["video_streams"][0]["bps"] = quals[0]["bitrate"]
         sl["qualities"] = quals
         sl["cloud_storage_info"] = None
-    # 真实时长（resume3-duration）：video_streams[0].duration 仍为 0 时
-    # （无 CMS 时长、无 T4 探针结果），用已取到的 playlist 探测：先同步读
-    # _PLAYLIST_CACHE，未命中则等同一单飞任务，上限 _DURATION_PROBE_TIMEOUT，
-    # 超时/失败回 0，不阻塞出线菜单。成功后缓存到集记录上。
+    # 真实时长（resume3-duration）：直播固定地址不探测（duration 保持 0）；
+    # 修 bug「播放菜单为时长同步等2秒」：只读已缓存时长（CMS/集记录/
+    # _PLAYLIST_CACHE），未命中立即回 0，绝不在菜单关键路径等 playlist
+    # 单飞任务；后台预热（函数末尾 _warm_playlist）抓到清单后由
+    # _get_playlist_cached 顺手把时长补进集记录，下次菜单/play/info 命中。
+    _duration_bg_target = None
     try:
         vs = sl.get("video_streams") or []
         if vs:
@@ -167,23 +171,13 @@ async def _stream_list_impl(guid: str, request: Request):
                 if _og:
                     probe_target = store.get_episode_target(
                         episode_guid(_og, "", _idx))
-            if not dur and probe_target and not probe_target.get("t4"):
-                mg = vs[0].get("media_guid") or ""
+            if not dur and probe_target and not probe_target.get("t4") \
+                    and not probe_target.get("zhibo"):
                 dur = _cached_playlist_seconds(probe_target)
                 if dur:
                     dur_from_probe = True
-                if not dur and mg:
-                    try:
-                        body = await asyncio.wait_for(
-                            _get_playlist_cached(mg, probe_target, request),
-                            timeout=_DURATION_PROBE_TIMEOUT)
-                    except Exception:
-                        _log.debug("_stream_list_impl failed: guid=%s", guid, exc_info=True)
-                        body = None
-                    if body and body is not _NOT_HLS:
-                        dur = _playlist_total_seconds(body)
-                        if dur:
-                            dur_from_probe = True
+                # 未命中不等待：dur 保持 0，后台补（见下方预热）。
+                _duration_bg_target = probe_target if not dur else None
             if dur and probe_target and probe_target.get("online_guid"):
                 # 集记录里存原始时长（探测值本身已是裁剪后时间线上的值，
                 # CMS 值则是原始时长；上报给客户端前再扣减，避免二次扣减）。
@@ -204,12 +198,15 @@ async def _stream_list_impl(guid: str, request: Request):
     # 打开详情/线路菜单即后台预热默认线路播放列表（单飞，真正取 main 时并入）。
     # PanSou 是虚拟手动线，只在用户真正播放时才搜索转存，菜单阶段绝不预热。
     # （抄上游 v1.1.0 app.py:3480-3482）
-    if target and not target.get("_pansou_manual") \
-            and not _is_pansou_line_name(target.get("line", "")):
+    _warm_target = target or _duration_bg_target
+    if _warm_target and not _warm_target.get("_pansou_manual") \
+            and not _is_pansou_line_name(_warm_target.get("line", "")):
         try:
             _mg = (sl.get("video_streams") or [{}])[0].get("media_guid")
             if _mg:
-                _warm_playlist(_mg, target, request)
+                # 时长未命中时这条预热同时是后台补时长：清单抓到后
+                # _get_playlist_cached 会 _remember_episode_duration。
+                _warm_playlist(_mg, _warm_target, request)
         except Exception as exc:
             _log.debug("stream list preheat failed: %s", type(exc).__name__)
     return JSONResponse({"code": 0, "msg": "", "data": sl})
@@ -1311,7 +1308,9 @@ def _guess_wrapper(target: dict) -> tuple[str, bool]:
     """不发起任何网络请求，预判该线路该用 HLS 还是 MP4 包装。
     返回 (wrapper, is_hls)。预判可能失误：main/direct 入口在真正解析后会做
     双向 302 兜底，所以这里宁可默认 HLS（绝大多数资源是 m3u8）。"""
-    from app import _DDUO_DECODE_CACHE, features  # noqa: E402 延迟导入：避免与 app.py 循环导入
+    # _DDUO_DECODE_CACHE 是私有符号，只在下方 PRIVATE:DDUO 块内导入
+    # （③）：无条件导入会让公开版 _guess_wrapper 直接 ImportError。
+    from app import features  # noqa: E402 延迟导入：避免与 app.py 循环导入
     url = (target.get("url") or "")
     path = url.split("?", 1)[0].lower()
     # 裸 mp4 直链（非跳转/解析页）才直接判 MP4
@@ -1320,6 +1319,7 @@ def _guess_wrapper(target: dict) -> tuple[str, bool]:
         return "MP4", False
     # >>> PRIVATE:DDUO
     if features.DDUO and target.get("xsrc"):
+        from app import _DDUO_DECODE_CACHE
         # 仅查已热的解码缓存（预热/之前播放产生），不联网；明确 mp4 才用 MP4
         key = f"{target.get('play_from', '')}|{target.get('url', '')}"
         hit = _DDUO_DECODE_CACHE.get(key)
@@ -1409,6 +1409,33 @@ async def play_play(request: Request):
                 target = base_target
     else:
         target = base_target
+    # 修 bug「idj慢线有实测吞吐却永不换线」：play/play 会 pin 默认线
+    # 进 preset?line=，只在 preset 重排不够，这里同步决策。
+    # 手切识别先行（chosen 与上次实际播线对比）；种子线/手切到
+    # 非默认线一律尊重；无选择或选的就是默认慢线时自动换同集其他线。
+    try:
+        import hls_race as _hr
+        if chosen_line and not _is_pansou_line_name(chosen_line):
+            _hr.idj_note_explicit_line(base_target, chosen_line)
+        if (not base_target.get("_line_seed")
+                and (chosen_line is None
+                     or chosen_line == base_target.get("line"))):
+            _auto = _hr.choose_idj_start_line(
+                base_target, store.target_lines(base_target))
+            if _auto is not None:
+                _alt = store.resolve_episode(
+                    base_target["online_guid"], _auto["line"],
+                    int(base_target.get("index", 0) or 0))
+                if _alt:
+                    target = dict(
+                        _alt, online_guid=base_target["online_guid"],
+                        ep_guid=base_target.get("ep_guid", ""),
+                        kind=base_target.get("kind", "title"))
+                    _hr.note_idj_served(
+                        base_target["online_guid"],
+                        base_target.get("index", 0), _auto["line"])
+    except (ImportError, AttributeError, TypeError, ValueError, KeyError):
+        _log.debug("idj slow auto switch in play failed", exc_info=True)
     # 手切 PanSou 网盘高清线（线路菜单 bitrate 或线路墙卡种子）：登记手切意图
     # 并 arm（带片名），播放地址直挂 PanSou 占位 preset；真正搜索+转存延迟
     # 到播放器拉占位分片时（placeholder kick），不预热、不参与测速。
@@ -1629,6 +1656,26 @@ async def direct_proxy(mg: str, request: Request):
                 return _direct_to_placeholder(mg, request)
         else:
             return _direct_to_placeholder(mg, request)
+    # 修 bug「preset副本resolve结果丢弃+main重复play」的 403 分支：
+    # idj resolved 地址签名失效（403）先失效缓存、重解一次再取流，
+    # 不直接判坏线换线（新签名多半就能播）。
+    if r.status_code == 403 and target.get("_idj_orig"):
+        await r.aclose()
+        invalidate_idj_resolved(target)
+        if restore_idj_unresolved(target):
+            await _resolve_if_needed(target, request)
+            src_url = _self_url(target.get("url") or "")
+            fwd = dict(target.get("headers") or {})
+            if request.headers.get("range"):
+                fwd["Range"] = request.headers["range"]
+            try:
+                req = ext_client(request).build_request(
+                    "GET", src_url, headers=fwd)
+                r = await ext_client(request).send(req, stream=True)
+            except (httpx.HTTPError, OSError, RuntimeError, ValueError):
+                _log.debug("direct 403 re-resolve fetch failed",
+                           exc_info=True)
+                return _direct_to_placeholder(mg, request)
     # 上游明确 4xx/5xx（文件被删/鉴权失败）：记忆坏线，换线重定向重试
     if r.status_code >= 400 and _autofail_on():
         await r.aclose()
@@ -2466,7 +2513,175 @@ def _idj_source_for(picked: dict) -> dict | None:
                  if s.get("kind") == "idj" and s.get("id") == sid), None)
 
 
+# 修 bug「preset副本resolve结果丢弃+main重复play」：preset 的
+# _filter_idj_playable 在副本上 resolve 后只保留原目标，main 重新
+# _pick_episode 又调一次插件 play()（串行 sidecar，最贵的一步做两遍）。
+# resolved 结果按「集+线路」缓存 + 单飞：preset 副本与 main 同集只
+# play 一次。只缓存带完整集身份（online_guid+index+line）的目标；
+# 无集身份的裸调用（单测/临时目标）不缓存，避免 vid 重名串话。
+# 正缓存 90s（签名地址时效内）；失败负缓存 15s 防菜单/重试风暴反复
+# 撞 sidecar；上游 403 时 invalidate_idj_resolved 失效后重解一次。
+_IDJ_RESOLVED_TTL = 90.0
+_IDJ_RESOLVED_NEG_TTL = 15.0
+_IDJ_RESOLVED_MAX = 512
+# key -> (写入时刻 monotonic, ok, 结果快照 dict)
+_IDJ_RESOLVED: dict[tuple, tuple[float, bool, dict]] = {}
+_IDJ_RESOLVED_FUT: dict[tuple, asyncio.Future] = {}
+_IDJ_RESOLVED_STATS = {"hits": 0, "neg_hits": 0, "joins": 0, "plays": 0}
+
+
+def _idj_cache_key(picked: dict) -> tuple | None:
+    """resolved 缓存键：集身份 + 线路 + 原始剧集标识，缺一不缓存。
+
+    已解析目标（url 已是 http 直链）靠 _idj_orig 还原原始标识，
+    保证 403 失效时能算出同一个键。"""
+    if not isinstance(picked, dict):
+        return None
+    orig = picked.get("_idj_orig") or {}
+    og = str(picked.get("online_guid") or "")
+    line = str(picked.get("line") or "")
+    vid = str(orig.get("url") or picked.get("url") or "")
+    if not og or not line or not vid or vid.startswith(("http://", "https://")):
+        return None
+    try:
+        idx = int(picked.get("index", 0) or 0)
+    except (TypeError, ValueError):
+        idx = 0
+    return (og, idx, line,
+            str(orig.get("play_from") or picked.get("play_from") or ""),
+            vid,
+            str(orig.get("series_id") or picked.get("series_id") or ""))
+
+
+def _idj_snapshot(picked: dict) -> dict:
+    return {"url": picked.get("url", ""), "idj": bool(picked.get("idj")),
+            "headers": dict(picked.get("headers") or {}),
+            "m3u8": bool(picked.get("m3u8")),
+            "resolve_error": picked.get("resolve_error"),
+            "resolve_error_code": picked.get("resolve_error_code"),
+            "resolve_error_msg": picked.get("resolve_error_msg")}
+
+
+def _idj_apply_snapshot(picked: dict, snap: dict, key: tuple) -> None:
+    # 先记原始标识：403 失效重解与缓存键还原都靠它。
+    if not picked.get("_idj_orig"):
+        picked["_idj_orig"] = {
+            "url": key[4], "play_from": key[3], "series_id": key[5]}
+    picked["url"] = snap.get("url", picked.get("url", ""))
+    picked["idj"] = bool(snap.get("idj"))
+    picked["headers"] = dict(snap.get("headers") or {})
+    picked["m3u8"] = bool(snap.get("m3u8"))
+    for k in ("resolve_error", "resolve_error_code", "resolve_error_msg"):
+        if snap.get(k):
+            picked[k] = snap[k]
+        else:
+            picked.pop(k, None)
+
+
+def invalidate_idj_resolved(picked: dict) -> bool:
+    """上游 403（签名失效）时失效该集 resolved 缓存，下次重解。
+
+    返回是否真的删掉了一条正缓存。负缓存不动（失败本就要等冷却）。"""
+    key = _idj_cache_key(picked)
+    if key is None:
+        return False
+    ent = _IDJ_RESOLVED.get(key)
+    if ent is not None and ent[1]:
+        _IDJ_RESOLVED.pop(key, None)
+        return True
+    return False
+
+
+def restore_idj_unresolved(picked: dict) -> bool:
+    """把已解析目标还原成未解析形态，供 403 后重新 play()。"""
+    orig = picked.get("_idj_orig") if isinstance(picked, dict) else None
+    if not orig:
+        return False
+    picked["url"] = orig.get("url", "")
+    picked["play_from"] = orig.get("play_from", picked.get("play_from", ""))
+    picked["series_id"] = orig.get("series_id", picked.get("series_id", ""))
+    picked["idj"] = True
+    picked.pop("resolve_error", None)
+    picked.pop("resolve_error_code", None)
+    picked.pop("resolve_error_msg", None)
+    return True
+
+
+def clear_idj_resolved_cache() -> None:
+    _IDJ_RESOLVED.clear()
+    _IDJ_RESOLVED_FUT.clear()
+    for k in _IDJ_RESOLVED_STATS:
+        _IDJ_RESOLVED_STATS[k] = 0
+
+
+def _idj_timeoutish(snap: dict) -> bool:
+    msg = str((snap or {}).get("resolve_error_msg") or "").lower()
+    return "timeout" in msg or "timed out" in msg
+
+
 async def _resolve_idj(picked: dict, timeout: float | None = None) -> bool:
+    key = _idj_cache_key(picked)
+    if key is None:
+        return await _resolve_idj_uncached(picked, timeout)
+    now = time.monotonic()
+    ent = _IDJ_RESOLVED.get(key)
+    if ent is not None:
+        ts, ok, snap = ent
+        # 超时类失败只短负缓存：preset 过滤的 8s 超时不该挡住 main
+        # 用默认（更长）超时真起播重试；其余失败负缓存 15s。
+        ttl = _IDJ_RESOLVED_TTL if ok else (
+            3.0 if _idj_timeoutish(snap) else _IDJ_RESOLVED_NEG_TTL)
+        if now - ts < ttl and (ok or timeout is not None
+                               or not _idj_timeoutish(snap)):
+            _IDJ_RESOLVED_STATS["hits" if ok else "neg_hits"] += 1
+            _idj_apply_snapshot(picked, snap, key)
+            return ok
+        _IDJ_RESOLVED.pop(key, None)
+    fut = _IDJ_RESOLVED_FUT.get(key)
+    if fut is not None:
+        # 单飞：同集并发 resolve（preset 过滤与 main 撞车）只 play 一次。
+        _IDJ_RESOLVED_STATS["joins"] += 1
+        ok, snap = await asyncio.shield(fut)
+        if not ok and timeout is None and _idj_timeoutish(snap):
+            # 领队是短超时过滤、我是真起播：超时失败不算定论，
+            # 失效负缓存后以默认超时重解一次（仍走单飞/缓存）。
+            _IDJ_RESOLVED.pop(key, None)
+            restore_idj_unresolved(picked) or _idj_apply_snapshot(
+                picked, {"url": key[4], "idj": True}, key)
+            picked["url"] = key[4]
+            picked["idj"] = True
+            return await _resolve_idj(picked, timeout)
+        _idj_apply_snapshot(picked, snap, key)
+        return ok
+    fut = asyncio.get_running_loop().create_future()
+    _IDJ_RESOLVED_FUT[key] = fut
+    try:
+        _IDJ_RESOLVED_STATS["plays"] += 1
+        ok = await _resolve_idj_uncached(picked, timeout)
+        snap = _idj_snapshot(picked)
+        if not picked.get("_idj_orig"):
+            picked["_idj_orig"] = {
+                "url": key[4], "play_from": key[3], "series_id": key[5]}
+        _IDJ_RESOLVED[key] = (time.monotonic(), bool(ok), snap)
+        while len(_IDJ_RESOLVED) > _IDJ_RESOLVED_MAX:
+            _IDJ_RESOLVED.pop(next(iter(_IDJ_RESOLVED)), None)
+        if not fut.done():
+            fut.set_result((bool(ok), snap))
+        return ok
+    except BaseException as exc:  # 取消/异常也要放行等待者，不留悬空单飞
+        if not fut.done():
+            if isinstance(exc, asyncio.CancelledError):
+                fut.cancel()
+            else:
+                fut.set_result((False, _idj_snapshot(picked)))
+        raise
+    finally:
+        if _IDJ_RESOLVED_FUT.get(key) is fut:
+            _IDJ_RESOLVED_FUT.pop(key, None)
+
+
+async def _resolve_idj_uncached(picked: dict,
+                                timeout: float | None = None) -> bool:
     vid = picked.get("url", "")
     source = _idj_source_for(picked)
     if not vid:

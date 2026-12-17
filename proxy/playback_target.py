@@ -32,14 +32,6 @@ def mode(target: dict | None) -> str:
     return "none"
 
 
-def needs_redirect(target: dict | None) -> bool:
-    return isinstance(target, dict) and bool(target.get("redirect"))
-
-
-def needs_resolve(target: dict | None) -> bool:
-    return isinstance(target, dict) and bool(target.get("resolve"))
-
-
 def needs_special_resolution(target: dict | None) -> bool:
     """Whether a target must enter a resolver before ordinary media probing."""
     if not isinstance(target, dict):

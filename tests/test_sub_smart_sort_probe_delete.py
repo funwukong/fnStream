@@ -46,16 +46,24 @@ def test_probe_delete_failed_only_real_failures(monkeypatch):
 
     removed = []
     monkeypatch.setattr(idj, "health_probe", fake_probe)
+    monkeypatch.setattr(idj, "remote_status", lambda: [
+        {"key": "ok1", "enabled": True},
+        {"key": "bad1", "enabled": True},
+        {"key": "busy1", "enabled": True}])
     monkeypatch.setattr(idj, "remove_remote",
                         lambda k: removed.append(k) or True)
-    monkeypatch.setattr(admin_api, "_sync_guoapp_live_source",
-                        lambda: None)
+    monkeypatch.setattr(admin_api, "_forget_deleted_idj_sources",
+                        lambda keys: None)
     status = {"state": "running", "done": 0, "total": 0}
     result = asyncio.run(admin_api._run_idj_probe(None, status, True))
     # 只删实测失败的已装源；拥堵/跳过/正常都不删
     assert removed == ["bad1"]
     assert result["deleted"] == ["坏源"]
     assert status["deleted_count"] == 1
+    # 保留原因明示：拥堵不删、跳过不删
+    reasons = {x["name"]: x["reason"] for x in result["retained"]}
+    assert reasons["拥堵源"] == "拥堵或超时，未删除"
+    assert reasons["skip1"] == "跳过，未删除"
     assert status["state"] == "completed"
 
 

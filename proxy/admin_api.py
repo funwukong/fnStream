@@ -291,8 +291,9 @@ def _memory_cache_status() -> dict:
             _hls._PLAYLIST_BYTES / (1024 * 1024), 2)
         out["usage"]["hls_reg_cache_mb"] = round(
             _hls._HLS_REG_BYTES / (1024 * 1024), 2)
+        import poster_proxy as _pp_bytes
         out["usage"]["poster_cache_mb"] = round(
-            _app._POSTER_OK_BYTES / (1024 * 1024), 2)
+            _pp_bytes._POSTER_OK_BYTES / (1024 * 1024), 2)
     except Exception:
         _log.debug("_memory_cache_status failed", exc_info=True)
     # 进程 RSS（Linux）：给用户一个"整机现在吃了多少"的参照
@@ -798,6 +799,16 @@ async def ext_acceptance_report(request: Request):
             "steps": ["首页加载", "搜索", "详情/选集", "起播", "拖动进度", "续播"]}
 
 
+def _sidecar_stats() -> dict:
+    """drpy sidecar 状态；公开构建已剥离 drpy.py，import 不到时返回
+    不可用标记而不是让 status 接口 500（2026-12-16 公开版修复）。"""
+    try:
+        return __import__("drpy").sidecar_stats()
+    except (ImportError, AttributeError):
+        _log.debug("drpy sidecar unavailable (public build?)", exc_info=True)
+        return {"available": False}
+
+
 @admin_router.get("/v/api/ext/status")
 async def ext_status(request: Request, catalog_only: bool = False):
     from app import BUILD_LABEL, _background_task_history, _background_task_snapshot, _catalog_poster_metrics, app, chart_cache, config, store  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
@@ -858,12 +869,15 @@ async def ext_status(request: Request, catalog_only: bool = False):
                      "api_key_configured": bool(os.environ.get("TMDB_API_KEY") or config.read("tmdb_api_key", "")),
                      "language": config.read("tmdb_language", "zh-CN"),
                      "timeout": config.read("tmdb_timeout", 5)},
-            "sidecar": __import__("drpy").sidecar_stats(),
+            "sidecar": _sidecar_stats(),
             "memguard": __import__("memguard").describe(),
+            # 海报计数器（命中/排队/熔断/占位原因）+ 搜索长驻池计数
+            "poster": __import__("poster_proxy").poster_counters(),
+            "source_pools": netutil.pooled_stats(),
             "seg_prefetch": __import__("segprefetch").info(),
-            "hgdj": {"enabled": hgdjmod.enabled(),
-                     "embedded": hgdjmod.embedded_mode(),
-                     "library_total": hgdjmod.total(),
+            # 红果已移除：状态只报 disabled，不探引擎/不报旧库数。
+            "hgdj": {"enabled": False, "disabled": True,
+                     "embedded": False, "library_total": 0,
                      "engine": hongguo_engine.status()}}
 
 
@@ -1082,7 +1096,7 @@ async def ext_source_priority(request: Request):
 
 def _virtual_lib_list() -> list[dict]:
     """供管理台展示的虚拟媒体库清单（全部注入库），含显隐与排序。"""
-    from app import CATALOG_LIB_GUIDS, CHART_LIB_GUIDS, catalog_enabled, chart_cache, charts_enabled, config, hgdj_enabled, standalone_lib_guid, standalone_lib_name, standalone_sources_active, t4_browser  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
+    from app import CATALOG_LIB_GUIDS, CHART_LIB_GUIDS, catalog_enabled, chart_cache, charts_enabled, config, standalone_lib_guid, standalone_lib_name, standalone_sources_active, t4_browser  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
     out = []
     out.append({"guid": T4_LIB_GUID, "key": vlibsmod.K_T4, "title": T4_LIB_TITLE,
                 "kind": "t4", "group": "t4", "enabled": bool(t4_browser.sources()),
@@ -1126,11 +1140,7 @@ def _virtual_lib_list() -> list[dict]:
         _log.debug("_virtual_lib_list failed", exc_info=True)
         pass
     # <<< PRIVATE:CATVOD
-    if hgdj_enabled():
-        out.append({"guid": hgdjmod.lib_guid(), "key": vlibsmod.K_HGDJ,
-                    "title": hgdjmod.HGDJ_LIB_NAME, "kind": "hgdj",
-                    "group": "hgdj", "enabled": hgdjmod.total() > 0,
-                    "count": hgdjmod.total()})
+    # 红果已移除：虚拟库清单不再含红果卡。
     hidden = vlibsmod.hidden_libs()
     pinned = config.pinned_lib_guids()
     order = vlibsmod.lib_order()
@@ -1255,7 +1265,7 @@ async def ext_hot_refresh(request: Request):
     try:
         if catalog.routes_stale():
             await asyncio.wait_for(
-                catalog.refresh_routes(config.enabled_sources()), timeout=90)
+                catalog.refresh_routes(config.enabled_sources()), timeout=catalogmod.REFRESH_WAIT_TIMEOUT)
     except Exception:
         _log.debug("ext_hot_refresh failed", exc_info=True)
         pass
@@ -1264,20 +1274,20 @@ async def ext_hot_refresh(request: Request):
 
 @admin_router.get("/v/api/ext/stats/library-checkup")
 async def ext_library_checkup():
-    """媒体库体检：各库可用/总量/子类、源启用与熔断、红果状态。"""
-    import hongguo_engine
+    """媒体库体检：各库可用/总量/子类、源启用与熔断。红果已移除。"""
     libs = []
     for cat, title, _mdb in catalogmod.CATALOG_CATEGORIES:
         libs.append({"cat": cat, "title": title,
                      "available": bool(catalog.available(cat)),
                      "total": catalog.total(cat),
-                     "genres": len(catalog.subcat_genres(cat))})
-    srcs = cfgmod.all_sources()
+                     "genres": len(catalog.subgenres(cat))})
+    srcs = cfgmod.config.all_sources()
     return {"code": 0, "msg": "", "data": {
         "libraries": libs,
         "sources_total": len(srcs),
         "sources_enabled": sum(1 for x in srcs if x.get("enabled")),
-        "hongguo": hongguo_engine.status(),
+        "hongguo": {"disabled": True, "enabled": False,
+                    "running": False},
         "hgdj_refresh": hgdjmod.refresh_status()}}
 
 
@@ -1287,30 +1297,28 @@ async def ext_viewing_stats(days: int = 30):
     return {"code": 0, "msg": "", "data": historymod.viewing_stats(max(1, min(days, 365)))}
 
 
+def _hgdj_removed() -> dict:
+    """红果已移除的统一响应（旧前端/脚本调用时明确告知，不启动引擎）。"""
+    return {"code": 400, "msg": "红果模块已移除",
+            "data": {"disabled": True, "enabled": False}}
+
+
 @admin_router.post("/v/api/ext/hgdj/diagnose")
 async def ext_hgdj_diagnose(request: Request):
-    """红果环境全通检测：开关/Node/引擎/上游列表/剧集/取流逐项实测。"""
-    await hongguo_engine.ensure_running()
-    checks = await hgdjmod.diagnose()
-    return {"code": 0, "msg": "", "data": {"checks": checks,
-                                           "engine": hongguo_engine.status()}}
+    """红果已移除：不再做环境检测、不启动引擎。"""
+    return _hgdj_removed()
 
 
 @admin_router.post("/v/api/ext/hgdj/install-node")
 async def ext_hgdj_install_node(request: Request):
-    """一键补装 Node（下载官方 LTS 到 state，不依赖应用中心）。"""
-    state = await hongguo_engine.install_node()
-    return {"code": 0, "msg": "", "data": state}
+    """红果已移除：不再补装 Node。"""
+    return _hgdj_removed()
 
 
 @admin_router.post("/v/api/ext/hgdj/refresh")
 async def ext_hgdj_refresh(request: Request):
-    """强制重新建库（片单扩容后手动触发，不等 TTL）。"""
-    hgdjmod.invalidate_config_cache()
-    if not hgdjmod.enabled():
-        return {"code": 400, "msg": "请先启用红果短剧"}
-    hgdjmod.kick_refresh(force=True)
-    return {"code": 0, "msg": "", "data": hgdjmod.refresh_status()}
+    """红果已移除：不再建库。"""
+    return _hgdj_removed()
 
 
 def _sync_guoapp_live_source() -> None:
@@ -1356,7 +1364,10 @@ async def ext_zhibo_config(request: Request):
     if isinstance(body, dict) and "auto_refresh" in body:
         patch["zhibo_auto_refresh"] = bool(body["auto_refresh"])
     if isinstance(body, dict) and isinstance(body.get("categories"), list):
-        picked = {str(x) for x in body["categories"]}
+        # 显示名（测试频道）映射回内部键（18频道）再存，防勾选丢失。
+        _label_to_key = {v: k for k, v in _zb.CATEGORY_LABELS.items()}
+        picked = {_label_to_key.get(str(x), str(x))
+                  for x in body["categories"]}
         patch["zhibo_categories"] = [c for c in _zb.CATEGORIES
                                      if c in picked]
         # 用户显式保存类别即完成迁移，取消勾选 4K/国外不再补回。
@@ -1455,7 +1466,7 @@ async def ext_config_restore_preview(request: Request):
     from config_export import preview_restore
     try:
         body = await request.json()
-    except Exception:
+    except ValueError:  # JSONDecodeError/UnicodeDecodeError 均为 ValueError 子类
         return JSONResponse({"code": 400, "msg": "无效JSON"}, status_code=400)
     return {"code": 0, "msg": "", "data": preview_restore(config, body)}
 
@@ -1467,7 +1478,7 @@ async def ext_config_restore(request: Request):
     from config_export import apply_restore
     try:
         body = await request.json()
-    except Exception:
+    except ValueError:  # JSONDecodeError/UnicodeDecodeError 均为 ValueError 子类
         return JSONResponse({"code": 400, "msg": "无效JSON"}, status_code=400)
     data = apply_restore(config, body.get("document") or body,
                          confirm=body.get("confirm") is True)
@@ -1527,7 +1538,7 @@ async def ext_set_config(request: Request):
         "catalog_library_enabled",
         "t4_library_enabled",
         "welfare_library_enabled",
-        "hgdj_enabled", "hgdj_url", "hgdj_cache_max_mb",  # 红果剧场
+        # 红果已移除：hgdj_* 不在白名单，旧前端提交时进 ignored_keys。
         "prefer_quality_source",
         "line_fastest", "line_fastest_max", "line_fastest_timeout",
         "line_fastest_prefer", "line_autofail", "fixed_line_direct",
@@ -1727,17 +1738,6 @@ async def ext_set_config(request: Request):
         patch["t4_library_enabled"] = bool(patch["t4_library_enabled"])
     if "welfare_library_enabled" in patch:
         patch["welfare_library_enabled"] = bool(patch["welfare_library_enabled"])
-    if "hgdj_enabled" in patch:
-        patch["hgdj_enabled"] = bool(patch["hgdj_enabled"])
-    if "hgdj_url" in patch:
-        patch["hgdj_url"] = str(patch["hgdj_url"] or "").strip()[:200]
-    if "hgdj_cache_max_mb" in patch:
-        try:
-            patch["hgdj_cache_max_mb"] = max(
-                0, min(102400, int(patch["hgdj_cache_max_mb"])))
-        except (TypeError, ValueError):
-            _dropped.append("hgdj_cache_max_mb")
-            patch.pop("hgdj_cache_max_mb", None)
     if "extension_enabled" in patch:
         patch["extension_enabled"] = bool(patch["extension_enabled"])
     if "prefer_quality_source" in patch:
@@ -1807,7 +1807,7 @@ async def ext_set_config(request: Request):
         async def _reload_extension_data() -> None:
             try:
                 await asyncio.wait_for(
-                    catalog.refresh_routes(config.enabled_sources()), timeout=90)
+                    catalog.refresh_routes(config.enabled_sources()), timeout=catalogmod.REFRESH_WAIT_TIMEOUT)
             except Exception:
                 _log.info("extension routes reload incomplete", exc_info=True)
             try:
@@ -1833,13 +1833,6 @@ async def ext_set_config(request: Request):
         # 扩展库独立开关切换 → 立即重建分类路由（开=补建 ADULT 池，关=清掉），
         # 否则打开开关后扩展库卡要等下次路由过期才出现。
         _schedule_routes_refresh()
-    if {"hgdj_enabled", "hgdj_url", "hgdj_cache_max_mb"} & patch.keys():
-        # 红果剧场：开=拉起内嵌引擎并后台建库；关=停引擎；
-        # 改缓存上限需重启引擎才生效（环境变量注入）。
-        hgdjmod.invalidate_config_cache()
-        if "hgdj_cache_max_mb" in patch and hgdjmod.embedded_mode():
-            hongguo_engine.stop()
-        hgdjmod.kick_refresh(force=bool(patch.get("hgdj_enabled")))
     return {"code": 0, "msg": "saved", "ignored_keys": _ignored}
 
 
@@ -1910,6 +1903,9 @@ async def ext_set_source_proxy(request: Request):
     mode = config.source_proxy_mode()
     # 切换模式或改代理时，清空 auto 学习到的"需代理主机"，避免旧判断残留
     netutil.clear_proxy_hosts()
+    # 长驻池按模式+代理地址分键，新配置走新池；旧池立即失效关闭，
+    # 不等淘汰，避免旧代理连接被误复用。
+    await netutil.invalidate_pooled_clients()
     test_ok, test_msg = False, ""
     if px:
         try:
@@ -1934,8 +1930,34 @@ async def ext_set_source_proxy(request: Request):
                      "test_msg": ("直连（未设置代理）" if not px else test_msg)}}
 
 
+_ROUTES_REFRESH_PENDING = False
+_ROUTES_REFRESH_RUNNING = False
+
+
 def _schedule_routes_refresh():
-    from app import config  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
+    """防抖合并建库调度：连续 install/toggle/import 只置 pending，
+    单 runner 尾随防抖 3s（上限 15s）后跑一轮，跑完仍 pending
+    且签名不符再补一轮。旧实现每次调用各起任务，轮内再有变化
+    必然整轮重跑（真机 9 次 install → 3 轮全量建库）。"""
+    global _ROUTES_REFRESH_PENDING, _ROUTES_REFRESH_RUNNING
+    _ROUTES_REFRESH_PENDING = True
+    if _ROUTES_REFRESH_RUNNING:
+        return
+    _ROUTES_REFRESH_RUNNING = True
+    async def _runner():
+        global _ROUTES_REFRESH_PENDING, _ROUTES_REFRESH_RUNNING
+        try:
+            waited = 0.0
+            while _ROUTES_REFRESH_PENDING and waited < 15.0:
+                _ROUTES_REFRESH_PENDING = False
+                await asyncio.sleep(3.0)
+                waited += 3.0
+            await _run_after_current()
+            while _ROUTES_REFRESH_PENDING:
+                _ROUTES_REFRESH_PENDING = False
+                await _run_after_current()
+        finally:
+            _ROUTES_REFRESH_RUNNING = False
     async def _run_after_current():
         # 刷新进行中时不能丢事件：连续“关→开”切换若把“开”丢掉，
         # 关状态的重建会先落地且再无重建，扩展库卡永远回不来。
@@ -1957,8 +1979,9 @@ def _schedule_routes_refresh():
                      "next refresh will retry")
 
     try:
-        asyncio.create_task(_run_after_current())
+        asyncio.create_task(_runner())
     except Exception:
+        _ROUTES_REFRESH_RUNNING = False
         _log.debug("_schedule_routes_refresh failed", exc_info=True)
         pass
 
@@ -2102,7 +2125,7 @@ async def ext_source_refresh(request: Request):
     t0 = time.perf_counter()
     try:
         body = await request.json()
-    except Exception:  # noqa: BLE001
+    except ValueError:  # 无效/空 JSON 体按空 dict 处理
         body = {}
     if not isinstance(body, dict):
         body = {}
@@ -2321,10 +2344,12 @@ async def ext_source_health_check(request: Request):
                     and r.get("alive") is not None:
                 sourcehealth.record(sk, bool(r.get("alive")),
                                     (r.get("elapsed_ms") or 0) / 1000.0)
+            # 公开构建剥离 AUTOHEAL/RISK 块后恒为 False，初始化必须在块外，
+            # 否则下方 return 引用未定义变量（2026-12-16 公开版修复）。
+            auto_disabled = False
             # >>> PRIVATE:AUTOHEAL 探活失败自动禁用（2026-11-13）
             # 只有在【明确判定失效】（alive is False，接口可达但搜不到任何结果）
             # 时才自动禁用；alive=None（不可达/无运行时）不动，避免误禁。
-            auto_disabled = False
             if body.get("auto_disable", True) and r.get("alive") is False:
                 try:
                     if config.set_source_enabled(str(s.get("id")), False):
@@ -2594,6 +2619,112 @@ async def ext_idj_bulk_toggle(request: Request):
     return {"code": 0, "msg": "", "data": data}
 
 
+def _forget_deleted_idj_sources(keys) -> None:
+    """已删 idj/guoapp 源的缓存/计数同步清理（自动删与手动删共用）。"""
+    keys = [str(k) for k in keys if str(k or "")]
+    if not keys:
+        return
+    _sync_guoapp_live_source()
+    for key in keys:
+        providers.forget_idj_source(f"idj-{key}")
+        catalog.forget_source(f"idj-{key}")
+        sourcehealth.reset(f"idj:{key}")
+    try:
+        from play_proxy import clear_idj_resolved_cache
+        clear_idj_resolved_cache()
+    except ImportError:
+        _log.debug("deleted source play cache clear failed", exc_info=True)
+    try:
+        from app import _agg_cache_clear, _schedule_routes_refresh
+        _agg_cache_clear(); _schedule_routes_refresh()
+    except (ImportError, RuntimeError):
+        _log.debug("deleted source refresh failed", exc_info=True)
+
+
+async def _delete_failed_probe_results(result: dict) -> dict:
+    """健康探测后自动删除真失败源（idj 单独/一键、guoapp 同口径）。
+
+    修 bug「idj健康检查失败插件残留难管理」：判定严谨区分——
+    只删本次实测真失败（异常非拥堵/超时、或 search/home 0 条）
+    且删除时复核仍已装+已启用的源；健康正常、sidecar 拥堵/超时
+    （transient）、未启用、未安装、预算跳过一律保留并给出原因，
+    管理台可见删了哪些/保留原因。删除同步清理：registry/脚本/
+    健康记录/config 源行（含独立库标记）由 remove_remote 清，
+    这里再清独立库 home/深翻缓存、catalog 合并/分类缓存、搜索
+    聚合缓存、播放解析缓存、源健康画像，并同步 zhibo 托管直播
+    订阅与分类路由刷新（独立库卡/计数随之消失）。
+    """
+    import idj as idjmod
+    results = [dict(r) for r in (result.get("results") or [])]
+    candidates = [r for r in results
+                  if not r.get("ok") and not r.get("transient")
+                  and str(r.get("key") or "")]
+    status_map: dict = {}
+    status_error = False
+    if candidates:
+        try:
+            rows = await asyncio.to_thread(idjmod.remote_status)
+            status_map = {str(row.get("key") or ""): row for row in rows}
+        except (OSError, RuntimeError, ValueError, TypeError):
+            _log.debug("probe delete status read failed", exc_info=True)
+            status_error = True
+    deleted: list[str] = []
+    deleted_keys: list[str] = []
+    retained: list[dict] = []
+    for r in results:
+        key = str(r.get("key") or "")
+        name = str(r.get("name") or key)
+        r["deleted"] = False
+        if r.get("ok"):
+            r["retain_reason"] = "健康正常"
+            continue
+        if r.get("transient"):
+            reason = "拥堵或超时，未删除"
+        elif not key:
+            reason = "未安装，未删除"
+        elif status_error:
+            reason = "状态读取失败，未删除"
+        elif key not in status_map:
+            reason = "未安装，未删除"
+        elif not status_map[key].get("enabled"):
+            reason = "未启用，未删除"
+        elif await asyncio.to_thread(idjmod.remove_remote, key):
+            r["deleted"] = True
+            r["retain_reason"] = ""
+            deleted.append(name)
+            deleted_keys.append(key)
+            continue
+        else:
+            reason = "删除失败（可能已被删除）"
+        r["retain_reason"] = reason
+        retained.append({"key": key, "name": name, "reason": reason,
+                         "error": str(r.get("error") or "")})
+    skipped_details = result.get("skipped_details")
+    if isinstance(skipped_details, list) and skipped_details:
+        for d in skipped_details:
+            if isinstance(d, dict):
+                retained.append({
+                    "key": str(d.get("key") or d.get("id") or ""),
+                    "name": str(d.get("name") or d.get("key")
+                                or d.get("id") or ""),
+                    "reason": str(d.get("reason") or "跳过，未删除"),
+                    "error": ""})
+    else:
+        for skipped_key in result.get("skipped") or []:
+            retained.append({"key": str(skipped_key),
+                             "name": str(skipped_key),
+                             "reason": "跳过，未删除", "error": ""})
+    if deleted_keys:
+        _forget_deleted_idj_sources(deleted_keys)
+    _log.info("健康测试自动删除失败源 %d 个: %s；保留 %d 个: %s",
+              len(deleted), "、".join(deleted), len(retained),
+              "、".join(f"{x['name']}（{x['reason']}）" for x in retained))
+    return dict(result, results=results, deleted=deleted,
+                deleted_keys=deleted_keys,
+                deleted_count=len(deleted), retained=retained,
+                retained_count=len(retained))
+
+
 async def _run_idj_probe(keys, status, delete_failed: bool = False):
     import idj as idjmod
     loop = asyncio.get_running_loop()
@@ -2608,8 +2739,9 @@ async def _run_idj_probe(keys, status, delete_failed: bool = False):
             loop.call_soon_threadsafe(update, done, total)
 
     try:
-        # 一键测试（delete_failed）给足预算探完全部已装源；普通
-        # 探测保持 90s。跳过（预算/取消）的源不删除。
+        # 健康测试默认删真失败（delete_failed）：给足预算探完全部
+        # 已装源；显式 delete_failed=false 的诊断探测保持 90s 且
+        # 不删除。跳过（预算/取消）的源不删除。
         result = await asyncio.to_thread(
             idjmod.health_probe, keys, progress=progress, stop=stop,
             budget=600.0 if delete_failed else 90.0)
@@ -2619,30 +2751,11 @@ async def _run_idj_probe(keys, status, delete_failed: bool = False):
                       ok_count=result["ok_count"], fail_count=result["fail_count"],
                       skipped_count=skipped)
         if delete_failed:
-            # 一键测试后失败源自动删除：只删本次实测失败的已装源；
-            # sidecar 拥堵/超时（transient）是调度问题不删、跳过
-            # 的不删、未装的 guoapp 目录项不在 registry 不受影响。
-            # remove_remote 同步清 registry/脚本/config 源行，
-            # zhibo 托管直播源随后同步移除。
-            deleted = []
-            for r in result.get("results") or []:
-                if r.get("ok") or r.get("transient"):
-                    continue
-                if await asyncio.to_thread(idjmod.remove_remote,
-                                           str(r.get("key") or "")):
-                    deleted.append(str(r.get("name") or r.get("key") or ""))
-            if deleted:
-                _sync_guoapp_live_source()
-                try:
-                    from app import _agg_cache_clear, _schedule_routes_refresh
-                    _agg_cache_clear(); _schedule_routes_refresh()
-                except (ImportError, RuntimeError):
-                    _log.debug("probe delete refresh failed", exc_info=True)
-            _log.info("一键健康测试自动删除失败源 %d 个: %s",
-                      len(deleted), "、".join(deleted))
-            result = dict(result, deleted=deleted,
-                          deleted_count=len(deleted))
-            status.update(deleted_count=len(deleted), deleted=deleted)
+            result = await _delete_failed_probe_results(result)
+            status.update(deleted_count=result["deleted_count"],
+                          deleted=result["deleted"],
+                          retained=result["retained"],
+                          retained_count=result["retained_count"])
         return result
     except asyncio.CancelledError:
         status["state"] = "cancelled"
@@ -2655,11 +2768,16 @@ async def _run_idj_probe(keys, status, delete_failed: bool = False):
 
 @admin_router.post("/v/api/ext/idj/health-probe")
 async def ext_idj_health_probe(request: Request):
-    """管理页异步探测，旧调用方默认等待同一批结果。"""
+    """健康探测：单独测与一键测试同口径，真失败自动删除。
+
+    默认 delete_failed=True（拥堵/超时、未启用、未装、跳过不删，
+    见 _delete_failed_probe_results）；显式传 false 只探测不删除
+    （诊断逃生口）。background=true 异步跑并轮询 status。
+    """
     from app import app, _managed_task
     body = await request.json() or {}
     keys = [str(k) for k in (body.get("keys") or []) if str(k or "")] or None
-    delete_failed = bool(body.get("delete_failed"))
+    delete_failed = body.get("delete_failed") is not False
     task = getattr(app.state, "idj_probe_task", None)
     if task is None or task.done():
         status = {"state": "running", "done": 0, "total": 0}
@@ -2712,11 +2830,10 @@ async def ext_idj_remote_toggle(request: Request):
 async def ext_idj_remote_remove(request: Request):
     body = await request.json() or {}
     import idj as _idjmod
-    if not _idjmod.remove_remote(str(body.get("key") or "")):
+    key = str(body.get("key") or "")
+    if not _idjmod.remove_remote(key):
         return JSONResponse({"code": 400, "msg": "未知插件"}, status_code=400)
-    _sync_guoapp_live_source()
-    from app import _schedule_routes_refresh  # noqa: E402
-    _schedule_routes_refresh()
+    _forget_deleted_idj_sources([key])
     return {"code": 0, "msg": "", "data": {"ok": True}}
 
 
@@ -2781,11 +2898,12 @@ async def ext_guoapp_toggle(request: Request):
 async def ext_guoapp_remove(request: Request):
     body = await request.json() or {}
     import guoapp as _guo
-    if not _guo.uninstall(str(body.get("id") or "")):
+    mid = str(body.get("id") or "")
+    key = str((_guo._installed().get(mid) or {}).get("key") or "")
+    if not _guo.uninstall(mid):
         return JSONResponse({"code": 400, "msg": "模块未安装"},
                             status_code=400)
-    from app import _schedule_routes_refresh  # noqa: E402
-    _schedule_routes_refresh()
+    _forget_deleted_idj_sources([key])
     return {"code": 0, "msg": "", "data": {"ok": True}}
 
 
@@ -2805,18 +2923,43 @@ async def ext_guoapp_check_updates():
     return {"code": 0, "msg": "", "data": data}
 
 
+async def _run_guoapp_probe(ids, delete_failed: bool = True):
+    import guoapp as _guo
+    result = await asyncio.to_thread(_guo.health_probe, ids)
+    if delete_failed:
+        result = await _delete_failed_probe_results(result)
+    return result
+
+
 @admin_router.post("/v/api/ext/guoapp/health-probe")
 async def ext_guoapp_health_probe(request: Request):
     """已装 guoapp 模块健康检测（逐个跑 home；结果与 idj 健康探测同存）。
 
     body.ids 可指定模块，空则检测全部已装。同步等待返回逐个结果
     （ok/耗时/home 条数/失败原因），模块多时较慢，前端有进度文案。
+    与 idj 同口径默认删真失败（拥堵/超时、未启用、未装、跳过不删）；
+    显式 delete_failed=false 只探测不删除。
     """
     body = await request.json() or {}
     ids = [str(x) for x in (body.get("ids") or []) if str(x or "")] or None
-    import guoapp as _guo
+    delete_failed = body.get("delete_failed") is not False
+    from app import app, _managed_task
+    # 单飞：同批 ids+删除口径并发请求合并到同一探测任务（日志中
+    # 重复点击叠加多轮全量探测）；不同批次在跑时回 409。
+    task = getattr(app.state, "guoapp_probe_task", None)
+    if task is None or task.done():
+        app.state.guoapp_probe_ids = ids
+        app.state.guoapp_probe_delete = delete_failed
+        task = _managed_task(_run_guoapp_probe(ids, delete_failed),
+                             name="guoapp-health-probe")
+        app.state.guoapp_probe_task = task
+    elif getattr(app.state, "guoapp_probe_ids", None) != ids or \
+            bool(getattr(app.state, "guoapp_probe_delete", True)) \
+            != delete_failed:
+        return JSONResponse({"code": 409, "msg": "另一批模块正在检测"},
+                            status_code=409)
     try:
-        data = await asyncio.to_thread(_guo.health_probe, ids)
+        data = await asyncio.shield(task)
     except Exception as exc:  # noqa: BLE001 失败明确回给前端
         _log.debug("ext_guoapp_health_probe failed", exc_info=True)
         return JSONResponse(
@@ -3629,22 +3772,19 @@ async def _json_body(request: Request) -> dict:
 # ================= 网盘（夸克 / UC 等）登录/转存/直链 =================
 try:
     import pan as _pan
-except Exception:  # noqa: BLE001  # 公开构建已删除 pan.py
+except ImportError:  # 公开构建已删除 pan.py
     _pan = None  # type: ignore
 try:
     import panuc as _panuc
-except Exception:  # noqa: BLE001  # 公开构建已删除 panuc.py
+except ImportError:  # 公开构建已删除 panuc.py
     _panuc = None  # type: ignore
 try:
     import panali as _panali
-except Exception:  # noqa: BLE001  # 公开构建已删除 panali.py
+except ImportError:  # 公开构建已删除 panali.py
     _panali = None  # type: ignore
 
 # provider key -> 实现模块（前端按 key 调 /pan/<key>/...，quark 走无前缀旧路径）
 _PAN_MODS = {"quark": _pan, "uc": _panuc, "ali": _panali}
-
-def _pan_ok(key: str = "quark"):
-    return _PAN_MODS.get(key) is not None
 
 def _pan_mod(key: str):
     from app import _PanUnsupported  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入

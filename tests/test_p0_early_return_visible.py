@@ -128,7 +128,7 @@ class EarlyReturnVisibleTests(unittest.IsolatedAsyncioTestCase):
         """3 快源各回 10 条同名“快片”（原始 30 条、归并后 10 组）；
         慢源回 slow_titles 条“慢片”。快片属隐藏库（电视剧→catalog:tv），
         慢片属可见库（电影→catalog:movie）。"""
-        async def fake_dispatch(client, source, keyword):
+        async def fake_dispatch(client, source, keyword, **kwargs):
             sid = source["id"]
             if sid == "slow-src":
                 try:

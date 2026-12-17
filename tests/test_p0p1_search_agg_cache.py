@@ -198,7 +198,7 @@ class AggCacheTests(unittest.IsolatedAsyncioTestCase):
         cms2 = {"id": "cms-2", "api": "https://b.test/x", "enabled": True}
         seen = []
 
-        async def fake_dispatch(client, source, keyword):
+        async def fake_dispatch(client, source, keyword, **kwargs):
             seen.append(source["id"])
             await asyncio.sleep(0.01)
             return []
@@ -244,7 +244,7 @@ class AggCacheTests(unittest.IsolatedAsyncioTestCase):
                          "正片$https://f.test/%d.m3u8" % i)
                   for i in range(30)]
 
-        async def fake_dispatch(client, source, keyword):
+        async def fake_dispatch(client, source, keyword, **kwargs):
             if source["id"] == "slow-src":
                 await asyncio.sleep(0.05)
             return list(titles)
@@ -277,7 +277,7 @@ class AggCacheTests(unittest.IsolatedAsyncioTestCase):
         slow_src = {"id": "slow-src", "api": "https://s.test/x",
                     "enabled": True}
 
-        async def fake_dispatch(client, source, keyword):
+        async def fake_dispatch(client, source, keyword, **kwargs):
             if source["id"] == "slow-src":
                 await asyncio.sleep(0.05)
                 return [_title("s1", "慢片", slow_src,

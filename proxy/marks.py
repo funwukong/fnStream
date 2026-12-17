@@ -338,11 +338,6 @@ class Marks:
                 r = wat.get(canon) if canon else None
             return int(r.get("ts", 0)) if r else 0
 
-    def watched_guids(self, user: str | None = None) -> set[str]:
-        with _LOCK:
-            return {k for k in self._bucket(user)["watched"]
-                    if not k.startswith("canon:")}
-
     def remember_meta(self, guid: str, meta: dict, user: str | None = None):
         """列表渲染时顺手补充元信息，供收藏夹在条目未被 store 记住时兜底。"""
         if not guid or not meta:

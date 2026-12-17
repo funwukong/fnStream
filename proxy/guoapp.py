@@ -313,11 +313,46 @@ def status() -> dict:
         row["update_available"] = bool(inst) and _is_newer(m, inst)
         row["live_library"] = bool(
             m["id"] == LIVE_MODULE_ID and live_source.get("registered"))
+        # 来源与更新状态（修 bug「idj来源与更新状态无法识别」）：
+        # 来源订阅按目录条目 sub_url 对应订阅记录；更新状态与现有
+        # 24 小时检测同口径——目录是检测/拉取时落盘的快照，有更新
+        # 按 _is_newer（sha/版本），已是最新只在检测过且无错误时标，
+        # 检测失败/从未检测如实标未知/未检测，不编造。
+        sub = (cat.get("subs") or {}).get(m.get("sub_url") or "") or {}
+        row["source_kind"] = "guoapp"
+        row["source_name"] = str(sub.get("name") or "")
+        row["source_url"] = str(m.get("sub_url") or "")
+        row["catalog_version"] = str(m.get("version") or "")
+        row["update_checked_at"] = int(sub.get("last_check") or 0)
+        if not inst:
+            row["update_state"] = "not_installed"
+        elif row["update_available"]:
+            row["update_state"] = "available"
+        elif sub.get("error"):
+            row["update_state"] = "check_failed"
+        elif row["update_checked_at"]:
+            row["update_state"] = "current"
+        else:
+            row["update_state"] = "unchecked"
         modules.append(row)
+    _state_by_id = {r["id"]: r for r in modules}
+    for mid, inst in installed.items():
+        row = _state_by_id.get(mid)
+        inst["source_kind"] = "guoapp"
+        inst["source_url"] = str(inst.get("sub_url") or "")
+        inst["source_name"] = str((row or {}).get("source_name") or "")
+        # 已装但目录里没有（订阅已删/目录未拉）：更新状态未知。
+        inst["update_state"] = (row or {}).get("update_state") or "unknown"
+        inst["update_checked_at"] = int(
+            (row or {}).get("update_checked_at") or 0)
+        inst["catalog_version"] = str(
+            (row or {}).get("catalog_version") or "")
     subs = []
-    for sub in cat["subs"].values():
+    for sub_url, sub in cat["subs"].items():
         subs.append({
-            "url": sub.get("url"), "name": sub.get("name"),
+            # 订阅记录落盘时 url 只在 dict key 里，旧版 status 回
+            # None 导致前端无法按线路对应来源，这里兜底回填。
+            "url": sub.get("url") or sub_url, "name": sub.get("name"),
             "count": len(sub.get("modules") or []),
             "last_check": sub.get("last_check") or 0,
             "last_result": sub.get("last_result") or "",
@@ -409,11 +444,16 @@ def _install_entry(entry: dict) -> dict:
         "entry": "main.js",
         "permissions": {"http": hosts},
     }
+    _sub_name = str((_read_catalog().get("subs") or {}).get(
+        entry["sub_url"], {}).get("name") or "")
     with _LOCK:
         reg = _idj._read_registry()
         item = _idj._install(
             entry["name"], adapted, source, reg,
             engine="guoapp", default_enabled=True,
+            origin={"kind": "guoapp", "name": _sub_name,
+                    "url": entry["sub_url"],
+                    "manifest_url": entry.get("manifest_url") or ""},
             extra_site={
                 "guoapp_manifest": manifest,
                 "guoapp_module_id": entry["id"],
@@ -472,28 +512,46 @@ def uninstall(module_id: str) -> bool:
 
 def health_probe(module_ids: list[str] | None = None, *,
                  per_timeout: float = 30.0, budget: float = 300.0) -> dict:
-    """已装 guoapp 模块健康检测：逐个跑 home，看能否出数据。
+    """已装 guoapp 模块健康检测：4 路并行跑 home，看能否出数据。
 
-    与 idj 健康探测同一入口同一结果存储（_call 自动记 health.json，
-    idj 列表与 guoapp 卡片显示同一份结果）；区别是这里只探已装
-    guoapp 模块、用 home（categories+catalogPage 首屏）判定，
-    home 返回 0 条也算不健康。sidecar 串行，只能逐个探。
+    与 idj 健康探测同一结果存储（_call 自动记 health.json）；
+    home 返回 0 条也算不健康。旧注释「sidecar 串行」已过时
+    （进程池默认 4，不同模块可并行）；真机日志 14 次探测
+    p50≈10.7s、max 30s，串行是主因。结果按入参顺序返回。
+    每条带 key/enabled/standalone/transient 与 skipped_details，
+    与 idj 探测同口径供管理端自动删除判定（拥堵/超时不误删）；
+    本函数只探测不删除。
     """
+    from concurrent.futures import ThreadPoolExecutor, as_completed
     installed = _installed()
     want = ([str(x) for x in module_ids] if module_ids
             else list(installed.keys()))
     deadline = time.monotonic() + budget
-    results, skipped = [], []
-    for mid in want:
+    if not want:
+        return {"results": [], "skipped": [], "skipped_details": [],
+                "ok_count": 0, "fail_count": 0}
+    gate = threading.Condition()
+    gate_state = {"next": 0}
+
+    def _one(index: int, mid: str):
+        with gate:
+            while gate_state["next"] != index:
+                gate.wait()
+            gate_state["next"] += 1
+            gate.notify_all()
         inst = installed.get(mid)
         if not inst:
-            skipped.append(mid)
-            continue
+            return index, None, {"key": mid, "id": mid, "name": mid,
+                                 "reason": "未安装，未删除"}
         if time.monotonic() >= deadline:
-            skipped.append(mid)
-            continue
+            return index, None, {"key": inst["key"], "id": mid,
+                                 "name": inst["name"],
+                                 "reason": "探测预算到期跳过，未删除"}
         source = {"id": "idj-" + inst["key"], "kind": "idj",
                   "_script_key": inst["key"], "name": inst["name"]}
+        flags = {"key": inst["key"],
+                 "enabled": bool(inst.get("enabled")),
+                 "standalone": bool(inst.get("standalone"))}
         t0 = time.monotonic()
         try:
             res = _idj.home(source, timeout=per_timeout)
@@ -501,24 +559,45 @@ def health_probe(module_ids: list[str] | None = None, *,
                 else (res or [])
             ms = int((time.monotonic() - t0) * 1000)
             if rows:
-                results.append({"id": mid, "name": inst["name"], "ok": True,
-                                "ms": ms, "count": len(rows), "error": ""})
-            else:
-                _idj._record_health(inst["key"], False, ms,
-                                    "home 无数据（0 条，源站可能拦截或暂无内容）", "home")
-                results.append({"id": mid, "name": inst["name"], "ok": False,
-                                "ms": ms, "count": 0,
-                                "error": "home 无数据（0 条，源站可能拦截或暂无内容）"})
+                return index, {"id": mid, "name": inst["name"], "ok": True,
+                               "ms": ms, "count": len(rows), "error": "",
+                               "transient": False, **flags}, None
+            _idj._record_health(inst["key"], False, ms,
+                                "home 无数据（0 条，源站可能拦截或暂无内容）", "home")
+            return index, {"id": mid, "name": inst["name"], "ok": False,
+                           "ms": ms, "count": 0, "transient": False,
+                           "error": "home 无数据（0 条，源站可能拦截或暂无内容）",
+                           **flags}, None
         except (ValueError, OSError, RuntimeError, KeyError, TypeError,
                 httpx.HTTPError) as exc:
             _log.debug("guoapp health probe failed: %s", mid, exc_info=True)
-            results.append({"id": mid, "name": inst["name"], "ok": False,
-                            "ms": int((time.monotonic() - t0) * 1000),
-                            "count": 0, "error": str(exc)[:200]})
+            return index, {"id": mid, "name": inst["name"], "ok": False,
+                           "ms": int((time.monotonic() - t0) * 1000),
+                           "count": 0, "error": str(exc)[:200],
+                           # 此前 guoapp 探测不标 transient，超时会被
+                           # 当真失败误删；与 idj 同判定。
+                           "transient": _idj._is_transient_sidecar_error(exc),
+                           **flags}, None
+
+    outcomes: dict[int, tuple] = {}
+    with ThreadPoolExecutor(max_workers=min(2, len(want)),  # 修 bug「健康探测占满sidecar前台无余量」：4路=占满sidecar池，前台打开/播放无进程可用；2路留一半给前台
+                            thread_name_prefix="guoapp-probe") as ex:
+        futures = [ex.submit(_one, i, m) for i, m in enumerate(want)]
+        for fut in as_completed(futures):
+            index, result, skipped_id = fut.result()
+            outcomes[index] = (result, skipped_id)
+    results, skipped, skipped_details = [], [], []
+    for i in range(len(want)):
+        result, skipped_detail = outcomes[i]
+        if result is not None:
+            results.append(result)
+        if skipped_detail is not None:
+            skipped.append(skipped_detail["id"])
+            skipped_details.append(skipped_detail)
     return {"results": results, "skipped": skipped,
+            "skipped_details": skipped_details,
             "ok_count": sum(1 for r in results if r["ok"]),
             "fail_count": sum(1 for r in results if not r["ok"])}
-
 
 def set_enabled(module_id: str, on: bool) -> bool:
     inst = _installed().get(str(module_id))

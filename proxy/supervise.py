@@ -115,7 +115,7 @@ def _peer_alive(path):
             return True
         finally:
             s.close()
-    except Exception:
+    except OSError:
         return False
 
 
@@ -346,9 +346,28 @@ def main():
                     _health_fail += 1
                     log(f"代理探活失败（连续 {_health_fail}/"
                         f"{PROBE_FAIL_LIMIT}）：{_reason}")
+                    if _health_fail == 3:
+                        # 修 bug「事件循环卡死恢复后无堆栈无法定责」：
+                        # 连续 3 次探活失败（约 45s）先发 SIGUSR1 转储
+                        # 各线程堆栈到日志，不杀进程；多数卡死在 90s
+                        # 自行恢复，杀前转储永远等不到。
+                        try:
+                            child.send_signal(signal.SIGUSR1)
+                            log("已请求子进程转储线程堆栈（诊断，不重启）")
+                        except (OSError, ValueError):
+                            _log.debug("stack dump signal failed",
+                                       exc_info=True)
                     if _health_fail >= PROBE_FAIL_LIMIT:
                         log("代理疑似卡死，终止并回滚，由 systemd 重启")
                         abnormal = True
+                        # 修 bug「卡死无堆栈无法定位」：杀前发SIGUSR1
+                        # 让子进程把各线程堆栈打进日志再终止。
+                        try:
+                            child.send_signal(signal.SIGUSR1)
+                            time.sleep(2)
+                        except (OSError, ValueError):
+                            _log.debug("stack dump signal failed",
+                                       exc_info=True)
                         child.kill()
                         break
             if gw.poll() is not None and time.time() >= _gw_next:

@@ -46,8 +46,11 @@ def test_packager_rejects_host_temp_paths():
 
 def _build_fpk(tmp_path):
     output = tmp_path / "dist"
+    # 测试包显式放行 dirty 门禁：本地开发树常有未提交改动，正式打包
+    # 拦截不应让包内容冒烟在 dirty 树上必红（2026-12-16 dirty 门禁）。
     proc = subprocess.run(
-        ["bash", "packaging/fpk/build.sh", "--out", str(output)],
+        ["bash", "packaging/fpk/build.sh", "--allow-dirty",
+         "--out", str(output)],
         cwd=REPO, check=True, capture_output=True, text=True, timeout=120,
     )
     packages = list(output.glob("*.fpk"))

@@ -115,3 +115,39 @@ def test_folder_shows_loading_hint_when_detail_pending():
     assert payload["data"]["total"] == 0
     assert "加载中" in payload["data"]["mdb_name"]
     assert "加载中" in payload["msg"]
+
+
+def test_standalone_idj_library_detail_opens():
+    """点入独立库先请求 item/<库guid>：此前误用 body 变量 NameError，
+    code=-1 显「无效的参数」，idj/guoapp 六个库全打不开。"""
+    async def go():
+        async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=appmod.app),
+                base_url="http://fnmedia.test") as client:
+            return await client.get(
+                f"/v/api/v1/item/{appmod.standalone_lib_guid(SRC['id'])}",
+                headers={"User-Agent": "Mozilla/5.0"})
+
+    with patch.object(appmod, "_viewer_can_open_lib",
+                      lambda request, guid: True), \
+            patch.object(appmod, "standalone_sources_active",
+                         return_value=[SRC]), \
+            patch.object(appmod.config, "all_sources", return_value=[SRC]), \
+            patch.object(appmod, "_load_t4_detail",
+                         new=AsyncMock(return_value=None)), \
+            patch.object(appmod.providers, "idj_home_cached_count",
+                         return_value=96):
+        resp = asyncio.run(go())
+    payload = resp.json()
+    assert payload["code"] == 0
+    assert payload["data"]["type"] == "MediaDB"
+    assert payload["data"]["number_of_episodes"] == 96
+
+
+def test_hongguo_count_never_placeholder_10000():
+    """红果已移除：计数恒 0（不报占位 10000），且不再 kick_refresh。"""
+    with patch.object(appmod.hgdjmod, "total", return_value=727), \
+            patch.object(appmod.hgdjmod, "kick_refresh") as kick, \
+            patch.object(appmod.catalog, "dense_count", return_value=3):
+        assert appmod._hongguo_standalone_count() == 0
+    kick.assert_not_called()

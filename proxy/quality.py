@@ -198,7 +198,7 @@ def _coerce_hls_key(raw: bytes) -> bytes | None:
         out = base64.b64decode(text, validate=False)
         if len(out) == 16:
             return out
-    except Exception:  # noqa: BLE001
+    except (TypeError, ValueError):  # binascii.Error 为 ValueError 子类
         pass
     # hex 前缀写法
     if text[:2].lower() == b"0x" and len(text) == 34:
@@ -353,7 +353,3 @@ async def resolve(client: httpx.AsyncClient, media_url: str, *,
     return label
 
 
-def cached_label(title_guid: str, line: str) -> str:
-    """不触发探测，只取已有缓存（用于先快速出菜单、后台探测后刷新）。"""
-    hit = _CACHE.get(cache_key(title_guid, line))
-    return hit[1] if hit else ""

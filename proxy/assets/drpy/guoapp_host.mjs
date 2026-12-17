@@ -491,12 +491,26 @@ export async function handleGuoappRequest(req) {
         throw new Error("guoapp 模块未实现 catalogPage");
       }
       result = mapItems(mod.catalogPage(1, cat, {}));
+      // 带回分类表：独立库深翻要按分类逐页 category，此前丢弃导致
+      // 深翻只能用空分类（模块可能返空/错分类）。
+      if (typeof mod.categories === "function") {
+        const cats = mod.categories() || [];
+        result.categories = cats.map((c) => ({
+          id: String(c && c.id != null ? c.id : ""),
+          name: String((c && (c.name || c.title)) || (c && c.id) || ""),
+        })).filter((c) => c.id !== "");
+      }
     } else if (method === "category") {
       if (typeof mod.catalogPage !== "function") {
         throw new Error("guoapp 模块未实现 catalogPage");
       }
+      let catId = String(arg.id || "");
+      if (!catId && typeof mod.categories === "function") {
+        const cats = mod.categories() || [];
+        if (cats.length) catId = String(cats[0].id != null ? cats[0].id : "");
+      }
       result = mapItems(mod.catalogPage(
-        Number(arg.page || 1), String(arg.id || ""), arg.filters || {}));
+        Number(arg.page || 1), catId, arg.filters || {}));
     } else if (method === "search") {
       if (typeof mod.search !== "function") {
         throw new Error("guoapp 模块未实现 search");

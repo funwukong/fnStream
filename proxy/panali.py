@@ -39,7 +39,7 @@ if os.path.isdir(_VENDOR) and _VENDOR not in sys.path:
     sys.path.insert(0, _VENDOR)
 try:
     import segno  # type: ignore
-except Exception:  # noqa: BLE001
+except ImportError:
     segno = None  # type: ignore
 
 _API = "https://openapi.alipan.com"
@@ -352,9 +352,6 @@ def resolve_share(url: str, passcode_hint: str = "") -> dict:
             share_token = stok.get("share_token")
         if not share_token:
             raise PanError("无法获取分享 token（链接失效或需要提取码）")
-
-        def slist(parent="root"):
-            return _share_list(cli, share_id, share_token, parent)
 
         vids, folder_title = _collect_videos(cli, share_id, share_token)
         if not vids:

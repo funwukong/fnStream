@@ -32,6 +32,7 @@ from typing import Any, Optional
 
 import httpx
 
+import features
 import hongguo_engine
 from config import config
 
@@ -152,7 +153,9 @@ def lib_guid() -> str:
 
 
 def enabled() -> bool:
-    return bool(config.read("hgdj_enabled",False))
+    # 修 bug「红果模块很卡」：红果已移除（features.HONGGUO=False），
+    # 存量配置 hgdj_enabled=true 也不再启用。
+    return bool(features.HONGGUO and config.read("hgdj_enabled", False))
 
 
 def _cfg() -> tuple[bool, str, bool]:
@@ -175,7 +178,7 @@ def _cfg() -> tuple[bool, str, bool]:
 
 
 def embedded_mode() -> bool:
-    return _cfg()[2]
+    return bool(features.HONGGUO and _cfg()[2])
 
 
 def invalidate_config_cache() -> None:
@@ -341,11 +344,15 @@ def _covers() -> list[str]:
 
 
 def cached_posters(n: int = 6) -> list[str]:
+    if not features.HONGGUO:
+        return []
     _ensure_disk_loaded()
     return _covers()[:n]
 
 
 def total() -> int:
+    if not features.HONGGUO:
+        return 0  # 红果已移除：不读盘、不报旧缓存数
     _ensure_disk_loaded()
     return len(_cache.get("order", []))
 
@@ -360,6 +367,8 @@ def series_guids() -> list[str]:
 
 
 def browse_guids(page: int, size: int) -> tuple[list[str], int, int]:
+    if not features.HONGGUO:
+        return [], 0, 1
     order = _cache.get("order", [])
     total_n = len(order)
     pages = max(1, (total_n + size - 1) // size) if size > 0 else 1
@@ -369,6 +378,8 @@ def browse_guids(page: int, size: int) -> tuple[list[str], int, int]:
 
 
 async def series_detail(guid: str) -> Optional[dict]:
+    if not features.HONGGUO:
+        return None
     await ensure_resolved(guid)
     with _cache_lock:
         rec = _cache["items"].get(guid)
@@ -458,6 +469,8 @@ async def ensure_resolved(guid: str) -> None:
 # 库刷新（引擎 /latest 最新上架 + 每分类 /browse 分页）
 # --------------------------------------------------------------------------- #
 async def fetch_library(force: bool = False) -> bool:
+    if not features.HONGGUO:
+        return False  # 红果已移除：不拉引擎、不建库
     on, base, embedded = _cfg()
     if not on:
         return False
@@ -582,6 +595,10 @@ async def fetch_library(force: bool = False) -> bool:
 
 
 def refresh_status() -> dict:
+    if not features.HONGGUO:
+        return {"refreshing": False, "stage": "disabled", "done": 0,
+                "total": 0, "elapsed_seconds": 0, "library_total": 0,
+                "all_loaded": False, "error": "", "disabled": True}
     end = _refresh_status["finished_at"] or time.monotonic()
     elapsed = (max(0, end - _refresh_status["started_at"])
                if _refresh_status["started_at"] else 0)
@@ -599,6 +616,16 @@ def kick_refresh(force: bool = False) -> None:
     无运行中事件循环时静默跳过（下次请求再触发）。
     """
     global _refreshing, _next_check, _refresh_task
+    if not features.HONGGUO:
+        # 红果已移除：kick 不建库/不启动引擎（no-op）。唯一动作是
+        # 停掉旧版升级后残留的引擎孤儿进程——它 start_new_session
+        # 独立存活，不停会继续占 CPU，正是「很卡」的残留来源。
+        if _refresh_task and not _refresh_task.done():
+            _refresh_task.cancel()
+        _refreshing = False
+        _next_check = 0.0
+        hongguo_engine.stop()
+        return
     on, _base, embedded = _cfg()
     if not on:
         if _refresh_task and not _refresh_task.done():
@@ -904,6 +931,8 @@ async def proxy_media(guid: str, ep: int, req_headers: dict[str, str]):
     引擎 /stream 支持 Range（用于拖拽），这里透传 Range 头；首次播放
     需等引擎下载+解密落盘，超时给足 240 秒。
     """
+    if not features.HONGGUO:
+        return 404, {}, None  # 红果已移除：旧 guid 不再代理取流
     _ensure_disk_loaded()
     if guid.startswith("hgdj-ep:"):
         guid = guid[len("hgdj-ep:"):].rsplit(":", 1)[0]
@@ -961,6 +990,8 @@ async def proxy_media(guid: str, ep: int, req_headers: dict[str, str]):
 # --------------------------------------------------------------------------- #
 def search_items(kw: str, limit: int = 20) -> list[dict]:
     """仅查本地已缓存标题（不再额外打 upstream）。返回 series_card 列表。"""
+    if not features.HONGGUO:
+        return []
     _ensure_disk_loaded()
     kw = (kw or "").strip().lower()
     if not kw:
@@ -1005,6 +1036,9 @@ def _prewarm_first_ep(eps: list, base: str, headers: dict) -> None:
 
 async def diagnose() -> list[dict]:
     """红果环境全通检测：引擎层 + 上游列表/剧集/取流三段实测。"""
+    if not features.HONGGUO:
+        return [{"name": "红果模块", "ok": False,
+                 "detail": "已移除（disabled）"}]
     checks = await hongguo_engine.diagnose()
     on, base, embedded = _cfg()
     checks.insert(0, {"name": "红果开关", "ok": on,

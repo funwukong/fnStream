@@ -59,9 +59,6 @@ def save_credentials(server: str | None = None, username: str | None = None,
 def available() -> bool:
     return bool(str(XIAOYA.get("server") or "").strip())
 
-def xiaoya_ext(server: str | None = None) -> list[dict]:
-    return XIAOYA.get("ext") or XIAOYA.get("drives") or []
-
 _token_cache: dict[str, tuple[float, str]] = {}
 _TOKEN_TTL = 90 * 60
 

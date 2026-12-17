@@ -43,11 +43,11 @@ EPG = {"live_cctv1": [
 CHANNELS = dict(CHANNELS, epg=EPG)
 
 
-_ZHIBO_CFG_KEYS = ("zhibo_enabled", "zhibo_sections", "zhibo_hide_dead",
+_ZHIBO_CFG_KEYS = ("zhibo_enabled", "zhibo_hide_dead",
                    "zhibo_direct", "zhibo_subscriptions",
                    "zhibo_categories", "zhibo_categories_v2",
                    "zhibo_ua", "zhibo_ua_auto_proxy",
-                   "zhibo_auto_refresh", "zhibo_refresh_hours")
+                   "zhibo_auto_refresh")
 
 
 @pytest.fixture(autouse=True)
@@ -1183,3 +1183,254 @@ def test_managed_subscription_due_15min_vs_normal_10h():
     # fetched_at 是真实当前时间，14 分钟后未到期时上面已断言；
     # 这里直接验证 due_only 在刚刷完时不重复拉。
     assert calls == []
+
+
+# ---------------- P0 缓存：版本同源失效/不重算/退避 ----------------
+
+def _p0_config():
+    config.save({"zhibo_enabled": True, "zhibo_hide_dead": True,
+                 "zhibo_direct": True, "zhibo_ua": "",
+                 "zhibo_ua_auto_proxy": True,
+                 "zhibo_categories": list(zhibo.DEFAULT_CATEGORIES),
+                 "zhibo_categories_v2": True})
+
+
+def _p0_payload(epg_title="节目一", extra=False):
+    channels = [
+        {"id": "live_cctv1", "name": "CCTV-1", "section": "央卫视",
+         "logo": "", "lines": [{"url": "https://a.example/cctv1.m3u8",
+                                "alive": 1, "kbs": 100}]},
+        {"id": "live_hunan", "name": "湖南卫视", "section": "央卫视",
+         "logo": "", "lines": [{"url": "https://a.example/hunan.m3u8",
+                                "alive": 0, "kbs": 100}]},
+        {"id": "live_adult", "name": "成人台", "section": "自定义",
+         "logo": "", "lines": [{"url": "https://a.example/adult.m3u8",
+                                "alive": 1, "kbs": 100}]},
+    ]
+    if extra:
+        channels.append(
+            {"id": "live_guangdong", "name": "广东卫视", "section": "央卫视",
+             "logo": "", "lines": [{"url": "https://a.example/gd.m3u8",
+                                    "alive": 1, "kbs": 100}]})
+    return {"generated": "2026-12-17T00:00:00Z", "channels": channels,
+            "epg": {"live_cctv1": [[NOW_MS - 30 * 60000, 60, epg_title],
+                                   [NOW_MS + 30 * 60000, 60, "下一个"]]}}
+
+
+def test_pool_channels_total_status_share_version_cache(monkeypatch):
+    """修 bug「直播每次请求全量重算」：同版本只 merge 一次，
+    channels/total/status/channel 同源命中；配置变化只重过滤不重 merge；
+    返回 dict 隔离拷贝，污染不回写缓存。"""
+    _p0_config()
+    _seed(_p0_payload())
+    zhibo._reset_for_test()          # 模拟重启：落盘载入后首建池
+    calls = []
+    orig_merge = zhibo.merge_channels
+    monkeypatch.setattr(
+        zhibo, "merge_channels",
+        lambda groups: calls.append(1) or orig_merge(groups))
+    rows = zhibo.channels()
+    assert [r["name"] for r in rows] == ["CCTV-1"]   # 死台+测试频道隐藏
+    assert len(calls) == 1
+    rows[0]["name"] = "污染"
+    rows[0]["lines"][0]["url"] = "污染"
+    rows[0]["lines"].append({"url": "污染"})
+    rows[0]["_ids"].append("污染")
+    again = zhibo.channels()
+    assert again[0]["name"] == "CCTV-1"
+    assert again[0]["lines"][0]["url"] == "https://a.example/cctv1.m3u8"
+    assert len(again[0]["lines"]) == 1 and "污染" not in again[0]["_ids"]
+    assert zhibo.total() == 1
+    st = zhibo.status()
+    assert st["channels_total"] == 3 and st["channels_visible"] == 1
+    assert st["channels_dead"] == 1
+    assert zhibo.channel("live_cctv1")["name"] == "CCTV-1"
+    assert len(calls) == 1           # 第二次起不重算 merge
+    # 配置失效面：hide_dead/categories/enabled 只重过滤，池不重 merge。
+    config.save({"zhibo_hide_dead": False})
+    assert zhibo.total() == 2
+    config.save({"zhibo_categories": list(zhibo.CATEGORIES)})
+    assert zhibo.total() == 3
+    config.save({"zhibo_enabled": False})
+    assert zhibo.channels() == [] and zhibo.total() == 0
+    config.save({"zhibo_enabled": True})
+    assert zhibo.total() == 3
+    assert len(calls) == 1
+
+
+def test_subscription_data_and_epg_change_invalidate_cache(monkeypatch):
+    """订阅数据/EPG 变更 bump 版本：池与 titles overview 一并换新；
+    订阅停用后频道与 EPG 同步消失，启用恢复。"""
+    _p0_config()
+    _seed(_p0_payload("节目一"))
+    assert "节目一" in providers.zhibo_titles()[0].overview
+    calls = []
+    orig_merge = zhibo.merge_channels
+    monkeypatch.setattr(
+        zhibo, "merge_channels",
+        lambda groups: calls.append(1) or orig_merge(groups))
+    assert [r["name"] for r in zhibo.channels()] == ["CCTV-1"]
+    assert calls == []
+    zhibo.refresh_subscriptions(
+        lambda url: _p0_payload("节目二", extra=True))
+    calls.clear()                    # 解析期 merge 不计，只看建池
+    names = [r["name"] for r in zhibo.channels()]
+    assert names == ["CCTV-1", "广东卫视"]
+    assert len(calls) == 1
+    assert [r["name"] for r in zhibo.channels()] == names
+    assert len(calls) == 1
+    assert "节目二" in providers.zhibo_titles()[0].overview
+    sid = zhibo.subscriptions()[0]["id"]
+    zhibo.set_subscription_enabled(sid, False)
+    assert zhibo.channels() == []
+    assert zhibo.epg_now_next("live_cctv1", NOW_MS) == (None, None)
+    zhibo.set_subscription_enabled(sid, True)
+    assert "CCTV-1" in [r["name"] for r in zhibo.channels()]
+    cur, _nxt = zhibo.epg_now_next("live_cctv1", NOW_MS)
+    assert cur["title"] == "节目二"
+
+
+def test_titles_briefs_cache_no_rebuild_and_config_invalidation(monkeypatch):
+    """briefs 缓存：第二次不建 Episode、不 remember_titles 深比较；
+    全局 UA/direct/ua_auto_proxy/categories/hide_dead/enabled
+    任一变化都失效重建；返回 titles/briefs 隔离拷贝。"""
+    _p0_config()
+    _seed(_p0_payload())
+    monkeypatch.setattr(zhibo.time, "time", lambda: NOW_MS / 1000)
+    import app as appmod
+    ep_calls = []
+    orig_episode = providers.Episode
+
+    class CountingEpisode(orig_episode):
+        def __init__(self, *args, **kwargs):
+            ep_calls.append(1)
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(providers, "Episode", CountingEpisode)
+    titles = providers.zhibo_titles()
+    assert ep_calls
+    ep_calls.clear()
+    titles[0].title = "污染"
+    titles[0].sources["直播线路"][0].url = "污染"
+    titles[0].sources["直播线路"][0].headers["User-Agent"] = "污染"
+    titles[0].locator["origins"].append("污染")
+    titles2 = providers.zhibo_titles()
+    assert ep_calls == []            # 第二次不重建 Episode
+    assert titles2[0].title == "CCTV-1"
+    assert titles2[0].sources["直播线路"][0].url == \
+        "https://a.example/cctv1.m3u8"
+    assert titles2[0].sources["直播线路"][0].headers == {}
+    assert "污染" not in titles2[0].locator["origins"]
+
+    remember_calls = []
+    orig_remember = appmod.store.remember_titles
+
+    def counting_remember(titles_arg):
+        remember_calls.append(1)
+        return orig_remember(titles_arg)
+
+    monkeypatch.setattr(appmod.store, "remember_titles", counting_remember)
+    briefs = appmod._zhibo_briefs()
+    assert remember_calls == [1] and ep_calls == []
+    briefs[0]["title"] = "污染"
+    briefs[0]["lines"]["直播线路"][0]["url"] = "污染"
+    briefs[0]["locator"]["origins"].append("污染")
+    briefs2 = appmod._zhibo_briefs()
+    assert remember_calls == [1]     # 第二次不 remember 深比较
+    assert briefs2[0]["title"] == "CCTV-1"
+    assert briefs2[0]["lines"]["直播线路"][0]["url"] == \
+        "https://a.example/cctv1.m3u8"
+    assert "污染" not in briefs2[0]["locator"]["origins"]
+
+    config.save({"zhibo_ua": "GlobalUA/9"})
+    titles3 = providers.zhibo_titles()
+    assert ep_calls                  # 全局 UA 变化重建 titles
+    assert titles3[0].sources["直播线路"][0].headers == \
+        {"User-Agent": "GlobalUA/9"}
+    ep_calls.clear()
+    briefs3 = appmod._zhibo_briefs()
+    assert len(remember_calls) == 2
+    assert briefs3[0]["lines"]["直播线路"][0]["headers"] == \
+        {"User-Agent": "GlobalUA/9"}
+    config.save({"zhibo_direct": False})
+    appmod._zhibo_briefs()
+    assert len(remember_calls) == 3  # direct 变化失效
+    config.save({"zhibo_ua_auto_proxy": False})
+    appmod._zhibo_briefs()
+    assert len(remember_calls) == 4  # ua_auto_proxy 变化失效
+    config.save({"zhibo_categories": list(zhibo.CATEGORIES)})
+    assert len(appmod._zhibo_briefs()) == 2   # 成人台放出，死台仍隐藏
+    assert len(remember_calls) == 5
+    config.save({"zhibo_hide_dead": False})
+    assert len(appmod._zhibo_briefs()) == 3   # 死台放出
+    assert len(remember_calls) == 6
+    config.save({"zhibo_enabled": False})
+    assert providers.zhibo_titles() == []
+    assert appmod._zhibo_briefs() == []
+
+
+def test_titles_cache_key_overview_minute_dimension(monkeypatch):
+    """overview 分钟维度：同分钟命中，跨分钟重建换节目。"""
+    _p0_config()
+    now_ms = int(time.time() * 1000)
+    payload = _p0_payload()
+    payload["epg"] = {"live_cctv1": [
+        [now_ms - 59 * 60000, 60, "当前节目"],
+        [now_ms + 60000, 60, "下一个节目"]]}
+    _seed(payload)
+    assert zhibo.titles_cache_key(now=60000.0) == \
+        zhibo.titles_cache_key(now=60059.0)
+    assert zhibo.titles_cache_key(now=60000.0) != \
+        zhibo.titles_cache_key(now=60060.0)
+    monkeypatch.setattr(zhibo.time, "time", lambda: now_ms / 1000)
+    assert "当前节目" in providers.zhibo_titles()[0].overview
+    monkeypatch.setattr(zhibo.time, "time", lambda: now_ms / 1000 + 61)
+    assert "下一个节目" in providers.zhibo_titles()[0].overview
+
+
+def test_refresh_failure_with_old_data_backs_off():
+    """退避洞：有旧数据刷新失败后按 attempted 退避一个间隔，
+    不因 fetched_at 旧而每请求重试；失败不 bump 数据版本。"""
+    _p0_config()
+    _seed(_p0_payload())
+    sid = zhibo.subscriptions()[0]["id"]
+    rec = zhibo._cache["subs"][sid]
+    rec["fetched_at"] = time.time() - 11 * 3600
+    assert zhibo.subscriptions_due() is True
+    version = zhibo.data_version()
+
+    def boom(url):
+        raise OSError("network down")
+
+    zhibo.refresh_subscriptions(boom)
+    assert [r["name"] for r in zhibo.channels()] == ["CCTV-1"]  # 旧数据保留
+    assert zhibo.data_version() == version   # 失败不失效缓存
+    attempted = zhibo._cache["subs"][sid]["last_attempt_at"]
+    assert zhibo.subscriptions_due(now=attempted + 3600) is False
+    assert zhibo.subscriptions_due(now=attempted + 10 * 3600 - 1) is False
+    assert zhibo.subscriptions_due(now=attempted + 10 * 3600) is True
+    calls = []
+    zhibo.refresh_subscriptions(
+        lambda url: calls.append(url), due_only=True)
+    assert calls == []               # 退避期内 due_only 不打源站
+    # 托管订阅 15 分钟口径同理；成功过的旧数据仍按 fetched_at 到期。
+    sub = {"refresh_minutes": 15}
+    failed = {"channels": [{}], "fetched_at": 0, "last_ok": False,
+              "last_attempt_at": 1000.0}
+    assert zhibo._sub_due(sub, failed, 1000 + 14 * 60) is False
+    assert zhibo._sub_due(sub, failed, 1000 + 15 * 60) is True
+    ok_old = {"channels": [{}], "fetched_at": 0, "last_ok": True,
+              "last_attempt_at": 1000.0}
+    assert zhibo._sub_due(sub, ok_old, 1000.0) is True
+
+
+def test_canonical_name_bounded_memo():
+    zhibo._canonical_name_cached.cache_clear()
+    assert zhibo.canonical_name("中央1台") == "CCTV-1"
+    hits = zhibo._canonical_name_cached.cache_info().hits
+    assert zhibo.canonical_name("中央1台") == "CCTV-1"
+    assert zhibo._canonical_name_cached.cache_info().hits == hits + 1
+    for i in range(9000):
+        zhibo.canonical_name(f"测试台{i}")
+    info = zhibo._canonical_name_cached.cache_info()
+    assert info.maxsize == 8192 and info.currsize <= 8192

@@ -42,6 +42,103 @@ def _now() -> float:
     return time.monotonic()
 
 
+# ---- 修 bug「起播无阶段耗时无法验收」----
+# 每条 main/preset/首分片 seg 都打一条 play_stage info（不采样）：
+# placeholder 标记 + resolve/抓清单/验活/首字节分段毫秒。阶段耗时
+# 累计在 request.state._play_stages（竞速多候选的 resolve 也计入，
+# 那是起播真实成本）；access log 侧 main/seg 同样不采样（app.py）。
+def _set_state(request, **kw) -> None:
+    try:
+        for k, v in kw.items():
+            setattr(request.state, k, v)
+    except (AttributeError, TypeError):
+        _log.debug("_set_state failed", exc_info=True)
+
+
+def _get_state(request, name: str, default=None):
+    try:
+        return getattr(request.state, name, default)
+    except (AttributeError, TypeError):
+        return default
+
+
+def _stage_mark(request, stage: str, ms: float) -> None:
+    try:
+        state = getattr(request, "state", None)
+        if state is None:
+            return
+        stages = getattr(state, "_play_stages", None)
+        if stages is None:
+            stages = state._play_stages = {}
+        stages[stage] = stages.get(stage, 0.0) + max(0.0, float(ms))
+        stages[stage + "_n"] = stages.get(stage + "_n", 0) + 1
+    except (AttributeError, TypeError, ValueError):
+        _log.debug("_stage_mark failed", exc_info=True)
+
+
+def _stage_snapshot(request) -> dict:
+    try:
+        return dict(getattr(getattr(request, "state", None),
+                            "_play_stages", {}) or {})
+    except (AttributeError, TypeError, ValueError):
+        return {}
+
+
+def _log_play_stage(kind: str, mg: str, picked, request, *,
+                    placeholder: bool, total_ms: float,
+                    first_byte_ms: float | None = None,
+                    outcome: str = "") -> None:
+    st = _stage_snapshot(request)
+    def _ms(name):
+        return int(st[name]) if name in st else -1
+    _log.info(
+        "play_stage kind=%s mg=%s line=%s index=%s placeholder=%d "
+        "resolve_ms=%d resolve_n=%d playlist_ms=%d playlist_n=%d "
+        "verify_ms=%d verify_n=%d first_byte_ms=%d total_ms=%d outcome=%s",
+        kind, mg or "-",
+        (picked or {}).get("line") or "-",
+        (picked or {}).get("index", "-"),
+        1 if placeholder else 0,
+        _ms("resolve"), int(st.get("resolve_n", 0)),
+        _ms("playlist"), int(st.get("playlist_n", 0)),
+        _ms("verify"), int(st.get("verify_n", 0)),
+        int(first_byte_ms) if first_byte_ms is not None else -1,
+        int(total_ms), outcome or "-")
+
+
+# 首分片首字节验收：main 出正片时登记首分片 URL，seg 命中时打
+# play_stage kind=seg 并消费（只记起播首片，不刷屏；其余 seg 的
+# access log 在 app.py 不采样）。
+_FIRST_SEG_EXPECT: dict[tuple, float] = {}
+
+
+def _first_seg_url_of(body: str) -> str:
+    try:
+        from app import b64d
+        first = next((ln.strip() for ln in (body or "").splitlines()
+                      if ln.strip() and not ln.lstrip().startswith("#")), "")
+        if not first or "/seg?" not in first:
+            return ""
+        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(first).query)
+        return b64d(qs["u"][0]) if qs.get("u") else ""
+    except (ValueError, UnicodeDecodeError, AttributeError, KeyError,
+            IndexError, ImportError):
+        return ""
+
+
+def _mark_first_seg(mg: str, body: str) -> None:
+    url = _first_seg_url_of(body)
+    if mg and url:
+        _FIRST_SEG_EXPECT[(mg, url)] = _now()
+        while len(_FIRST_SEG_EXPECT) > 512:
+            _FIRST_SEG_EXPECT.pop(next(iter(_FIRST_SEG_EXPECT)), None)
+
+
+def _consume_first_seg(mg: str, url: str) -> bool:
+    ts = _FIRST_SEG_EXPECT.pop((mg, url), None)
+    return ts is not None and _now() - ts < 300.0
+
+
 def _cache_budget_bytes(key: str, fallback: int) -> int:
     """缓存字节预算：实时读配置（管理页切档位立即生效）。
 
@@ -322,33 +419,190 @@ async def _probe_target(cand: dict, request: Request) -> bool:
 # 首分片验活的短期正缓存：真实分片 URL -> 验活时间。签名 URL 会变，自然按新
 # URL 重新验活。避免正常播放每次取清单都探测上游。
 _SEG_OK_CACHE: dict[str, float] = {}
-_SEG_OK_TTL = 180.0
+_SEG_OK_TTL = 600.0  # 与点播清单TTL对齐，防播放中周期整片验活抢带宽
+
+
+# 修 bug「首分片验活与预取各抓一遍」：旧验活 Range 抓 2KB 丢弃，
+# 播放器紧接着整片重抓。现在验活改整片流式下载：首块到达即判活
+# 并返回（main 不等整片），余下后台续下进 segprefetch 缓存；
+# 播放器首分片请求 tee 接力同一下载（边下边播）或命中完整缓存，
+# Range 播放器按字节切片命中。净流量：整片只抓一遍。
+_SEG_TEE_MAX_BYTES = 12 * 1024 * 1024
+
+
+class _SegTee:
+    """验活整片下载的共享缓冲：pump 写、播放器 seg 请求读。"""
+
+    def __init__(self, mg, url, status, headers, total, dec, picked,
+                 first_extinf):
+        self.mg, self.url = mg, url
+        self.status, self.headers, self.total = status, headers, total
+        self.dec = dec
+        self.picked = dict(picked or {})
+        self.first_extinf = first_extinf or 0.0
+        self.buf = bytearray()
+        self.done = False
+        self.error = False
+        self.final_body = None      # dec/PNG 变换后的完整体
+        self.needs_transform = bool(dec)
+        self.cond = asyncio.Condition()
+        self.task = None
+        self.t0 = time.monotonic()
+
+    async def _notify(self):
+        async with self.cond:
+            self.cond.notify_all()
+
+
+_SEG_TEE: dict[tuple, _SegTee] = {}
+
+
+async def _seg_tee_pump(tee: _SegTee, resp, it) -> None:
+    try:
+        async for chunk in it:
+            if not chunk:
+                continue
+            tee.buf += chunk
+            if len(tee.buf) > _SEG_TEE_MAX_BYTES:
+                tee.error = True
+                break
+            await tee._notify()
+        if not tee.error:
+            body = bytes(tee.buf)
+            if tee.dec:
+                from app import b64d
+                key = bytes.fromhex(b64d(tee.dec.get("k", "")))
+                iv = bytes.fromhex(b64d(tee.dec.get("iv", "")))
+                if len(key) != 16 or len(iv) != 16:
+                    raise ValueError("bad dec params")
+                import quality as _quality
+                plain = await _quality._aes_cbc_decrypt(body, key, iv)
+                if not plain or len(plain) < 188 or plain[0] != 0x47:
+                    raise ValueError("decrypt failed")
+                body = plain
+                tee.headers = {"content-type": "video/mp2t",
+                               "cache-control": "public, max-age=3600"}
+            elif body[:8] == b"\x89PNG\r\n\x1a\n":
+                import quality as _quality
+                body, _suffix = _quality._unwrap_segment(body)
+                tee.headers = {**tee.headers,
+                               "content-type": "video/mp2t"}
+            tee.final_body = body
+            tee.total = len(body)
+            if body and segprefetch.put(tee.mg, tee.url, 200,
+                                        tee.headers, body):
+                segprefetch.mark_prefetched()
+            _SEG_OK_CACHE[tee.url] = _now()
+            _dt = time.monotonic() - tee.t0
+            if body and _dt > 0.05:
+                # 验活整片下载也是真实吞吐样本（播放器命中缓存时
+                # seg 端点量不到速度，idj 慢线判定靠这份实测）
+                _remember_speed(tee.picked, len(body) / 1024.0 / _dt)
+            if tee.first_extinf > 0 and body:
+                _remember_ep_bitrate(
+                    tee.picked, len(body) / 1024.0 / tee.first_extinf)
+    except Exception:
+        tee.error = True
+        _log.debug("seg tee pump failed", exc_info=True)
+    finally:
+        tee.done = True
+        try:
+            await resp.aclose()
+        except (httpx.HTTPError, OSError, RuntimeError):
+            _log.debug("seg tee resp close failed", exc_info=True)
+        await tee._notify()
+        if _SEG_TEE.get((tee.mg, tee.url)) is tee:
+            _SEG_TEE.pop((tee.mg, tee.url), None)
+        segprefetch.end(tee.mg, tee.url)
+
+
+def _parse_range_header(value: str, total: int | None):
+    """解析单段 Range。返回 (start, end_inclusive) / None（忽略，
+    按整片 200）/ 'unsatisfiable'。total 未知时后缀段返回
+    ('suffix', n)，有界段返回 (start, end) 待 total 确认。"""
+    if not value:
+        return None
+    m = re.fullmatch(r"bytes=(\d*)-(\d*)", value.strip())
+    if not m or (not m.group(1) and not m.group(2)):
+        return None
+    if not m.group(1):  # 后缀段 bytes=-N
+        n = int(m.group(2))
+        if n <= 0:
+            return None
+        if total is None:
+            return ("suffix", n)
+        if total <= 0:
+            return "unsatisfiable"
+        return (max(0, total - n), total - 1)
+    start = int(m.group(1))
+    if total is not None and start >= total:
+        return "unsatisfiable"
+    if not m.group(2):
+        return (start, total - 1 if total is not None else None)
+    end = int(m.group(2))
+    if end < start:
+        return None
+    if total is not None:
+        end = min(end, total - 1)
+    return (start, end)
 
 
 async def _verify_rewritten_first_seg(body: str, request: Request,
                                       picked: dict | None = None) -> bool:
-    """对已改写的清单做首分片验活：解码 /seg?u= 里的真实上游地址，直接 Range 探测。
-    识别“清单活、分片 404/错误页”的死链（如某源 yximgs CDN 删流）。不在进程内
-    回环请求自身（会受 worker 并发影响而误判）。探测异常不轻易判死，避免误伤。"""
-    from app import _self_url, b64d, ext_client  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
+    """对已改写的清单做首分片验活，并把整片下载入预取缓存。
+
+    首块到达判活即返回，后台续下（见 _SegTee）；无 mg/网盘线/
+    超大分片时退回旧 Range 2KB 探活。探测异常不轻易判死。
+    结果状态记 picked['_verify_status']，403 时失效 idj resolved
+    缓存供调用方重解。"""
+    t0 = time.monotonic()
+    try:
+        return await _verify_first_seg_inner(body, request, picked)
+    finally:
+        _stage_mark(request, "verify", (time.monotonic() - t0) * 1000)
+
+
+async def _verify_first_seg_inner(body: str, request: Request,
+                                  picked: dict | None = None) -> bool:
+    from app import _safe_response_headers, _self_url, b64d, ext_client
     try:
         first = next((ln.strip() for ln in body.splitlines()
                       if ln.strip() and not ln.lstrip().startswith("#")), "")
         if not first or first.startswith("hls?"):
-            return True  # 紧凑分片/无分片信息：交由实际分片端点处理，不预判
-        qs = urllib.parse.urlparse(first if first.startswith("http")
-                                   else _self_url(first)).query
-        u = urllib.parse.parse_qs(qs).get("u", [""])[0]
+            return True  # 紧凑分片/无分片信息：交由实际分片端点处理
+        qs = urllib.parse.parse_qs(
+            urllib.parse.urlparse(
+                first if first.startswith("http")
+                else _self_url(first)).query)
+        u = qs.get("u", [""])[0]
         if not u:
             return True
         real = b64d(u)
+        mg = ""
+        try:
+            mg = getattr(request.state, "_play_mg", "") or ""
+        except (AttributeError, TypeError):
+            mg = ""
+        mg = mg or str((picked or {}).get("media_guid") or "")
+        if mg:
+            _mark_first_seg(mg, body)
+            if segprefetch.peek(mg, real) is not None:
+                if picked is not None:
+                    picked["_verify_status"] = 200
+                return True  # 已有完整缓存：验活与播放共用，不再抓
+            tee = _SEG_TEE.get((mg, real))
+            if tee is not None:
+                if picked is not None:
+                    picked["_verify_status"] = tee.status
+                return tee.status < 400 and not tee.error
         now = _now()
         if _SEG_OK_CACHE.get(real) and now - _SEG_OK_CACHE[real] < _SEG_OK_TTL:
+            if picked is not None:
+                picked["_verify_status"] = 200
             return True
         headers = dict((picked or {}).get("headers") or
                        {"User-Agent": "Mozilla/5.0"})
         # >>> PRIVATE:PAN
-        # 网盘分片需登录 Cookie
         try:
             host = urllib.parse.urlsplit(real).netloc.lower()
             if host.endswith(".quark.cn"):
@@ -361,29 +615,76 @@ async def _verify_rewritten_first_seg(body: str, request: Request,
                 headers.setdefault("Referer", "https://drive.uc.cn/")
         except Exception:
             _log.debug("_verify_rewritten_first_seg failed", exc_info=True)
-            pass
         # <<< PRIVATE:PAN
-        headers["Range"] = _PROBE_RANGE
+        dec = None
+        if qs.get("dec") == ["1"]:
+            dec = {"k": (qs.get("k") or [""])[0],
+                   "iv": (qs.get("iv") or [""])[0]}
+        # 能入缓存才整片抓；否则旧 Range 探活（网盘线播放器不命中
+        # 预取缓存，整片抓纯浪费）。
+        cacheable = bool(mg and segprefetch.enabled()
+                         and not (picked or {}).get("pan"))
+        if not cacheable:
+            headers["Range"] = _PROBE_RANGE
         cli = ext_client(request)
         req = cli.build_request("GET", real, headers=headers)
-        r = await cli.send(req, follow_redirects=True)
+        r = await cli.send(req, stream=True, follow_redirects=True)
+        if picked is not None:
+            picked["_verify_status"] = r.status_code
+        if r.status_code >= 400:
+            await r.aclose()
+            if r.status_code == 403 and picked is not None:
+                try:
+                    from play_proxy import invalidate_idj_resolved
+                    invalidate_idj_resolved(picked)
+                except (ImportError, AttributeError, TypeError, ValueError):
+                    _log.debug("invalidate idj on verify 403 failed",
+                               exc_info=True)
+            return False
+        enc = (r.headers.get("content-encoding") or "identity").lower()
+        total = None
+        cl = r.headers.get("content-length")
+        if cl and str(cl).isdigit():
+            total = int(cl)
+        it = r.aiter_raw(chunk_size=16 * 1024)
         try:
-            if r.status_code >= 400:
-                return False
-            b = b""
-            try:
-                b = await r.aread()
-            except Exception:
-                _log.debug("_verify_rewritten_first_seg failed", exc_info=True)
-                return True  # 读体失败不判死
-            if not b or b[:1] in (b"<", b"{", b"["):
-                return False
-        finally:
-            try:
-                await r.aclose()
-            except Exception:
-                _log.debug("_verify_rewritten_first_seg failed", exc_info=True)
-                pass
+            first_chunk = await it.__anext__()
+        except StopAsyncIteration:
+            first_chunk = b""
+        except (httpx.HTTPError, OSError, RuntimeError):
+            _log.debug("_verify_rewritten_first_seg read failed",
+                       exc_info=True)
+            await r.aclose()
+            return True  # 读体失败不判死（旧语义）
+        if not first_chunk or first_chunk[:1] in (b"<", b"{", b"["):
+            await r.aclose()
+            return False
+        if (not cacheable or enc not in ("", "identity")
+                or (total is not None and total > _SEG_TEE_MAX_BYTES)):
+            await r.aclose()
+            _SEG_OK_CACHE[real] = now
+            return True
+        # 首块已判活：余下后台续下入缓存，main 立即返回。
+        m_ext = _EXTINF_RE.search(body)
+        first_extinf = float(m_ext.group(1)) if m_ext else 0.0
+        hdrs = _safe_response_headers(r.headers,
+                                      {"content-security-policy"})
+        tee = _SegTee(mg, real, r.status_code, hdrs, total, dec,
+                      picked, first_extinf)
+        tee.buf += first_chunk
+        if first_chunk[:8] == b"\x89PNG\r\n\x1a\n":
+            tee.needs_transform = True
+        if total and first_extinf > 0 and not tee.needs_transform:
+            _remember_ep_bitrate(picked, total / 1024.0 / first_extinf)
+        _SEG_TEE[(mg, real)] = tee
+        segprefetch.try_begin(mg, real)
+        try:
+            from app import _managed_task
+            tee.task = _managed_task(_seg_tee_pump(tee, r, it),
+                                     name="seg-verify-tee")
+        except (ImportError, AttributeError, RuntimeError):
+            _log.debug("managed tee task failed", exc_info=True)
+            tee.task = asyncio.create_task(_seg_tee_pump(tee, r, it))
         _SEG_OK_CACHE[real] = now
         if len(_SEG_OK_CACHE) > 1500:
             for old in list(_SEG_OK_CACHE)[:700]:
@@ -392,7 +693,6 @@ async def _verify_rewritten_first_seg(body: str, request: Request,
     except Exception:
         _log.debug("_verify_rewritten_first_seg failed", exc_info=True)
         return True  # 探测本身异常：保守放行，避免误伤好线
-
 
 async def _find_playable(picked: dict, request: Request,
                          skip_current: bool = False) -> dict | None:
@@ -694,6 +994,187 @@ def _line_score(cand: dict) -> float:
     return s if s > 0 else _SPEED_PRIOR
 
 
+# ---- 修 bug「idj慢线有实测吞吐却永不换线」----
+# idj 不竞速（串行 sidecar，判定不动）：默认线实测吞吐（_LINE_SPEED，
+# 真实播放记的）低于该集该线码率一半时，下次起播自动换同集其他线。
+# 码率来源：master BANDWIDTH（_fetch_playlist 捕获）或首分片
+# 字节/EXTINF（验活下载/分片播放实测），按 集+线路 记 1 小时。
+# 手切尊重：手切记录 30 分钟内不自动换走；自动选择记录复用，
+# 换过去的线也慢时冷却 10 分钟内不横跳（留在自动线，不弹回默认）。
+_EP_BITRATE: dict[str, tuple[float, float]] = {}  # og|idx|line -> (ts, KB/s)
+_EP_BITRATE_TTL = 3600.0
+_IDJ_AUTO_LINE: dict[str, tuple[float, str, str]] = {}  # ep -> (ts, from, to)
+_IDJ_HAND_PICK: dict[str, tuple[float, str]] = {}       # ep -> (ts, line)
+_IDJ_LAST_SERVED: dict[str, tuple[float, str]] = {}     # ep -> (ts, line)
+_IDJ_SWITCH_COOLDOWN = 600.0
+_IDJ_HAND_TTL = 1800.0
+
+
+def _ep_line_key(og: str, idx, line: str) -> str:
+    try:
+        idx = int(idx or 0)
+    except (TypeError, ValueError):
+        idx = 0
+    return f"{og}|{idx}|{line}"
+
+
+def _remember_ep_bitrate(picked: dict | None, kbps: float) -> None:
+    if not picked or not picked.get("online_guid") or not picked.get("line"):
+        return
+    try:
+        kbps = float(kbps)
+    except (TypeError, ValueError):
+        return
+    if not (0 < kbps < 102400):
+        return
+    _EP_BITRATE[_ep_line_key(picked["online_guid"],
+                             picked.get("index", 0), picked["line"])] = \
+        (_now(), kbps)
+    while len(_EP_BITRATE) > 2000:
+        _EP_BITRATE.pop(next(iter(_EP_BITRATE)), None)
+
+
+def _ep_bitrate(og: str, idx, line: str) -> float:
+    rec = _EP_BITRATE.get(_ep_line_key(og, idx, line))
+    if not rec:
+        return 0.0
+    if _now() - rec[0] > _EP_BITRATE_TTL:
+        _EP_BITRATE.pop(_ep_line_key(og, idx, line), None)
+        return 0.0
+    return rec[1]
+
+
+def _line_known_slow(og: str, idx, line: str) -> bool:
+    """实测吞吐 < 码率一半（两者都有新鲜实测才判定，不猜）。"""
+    speed = _line_speed({"line": line})
+    bitrate = _ep_bitrate(og, idx, line)
+    return bool(speed > 0 and bitrate > 0 and speed < bitrate / 2.0)
+
+
+def clear_idj_slow_state() -> None:
+    _EP_BITRATE.clear()
+    _IDJ_AUTO_LINE.clear()
+    _IDJ_HAND_PICK.clear()
+    _IDJ_LAST_SERVED.clear()
+
+
+def _idj_hand_line(og: str, idx) -> str:
+    rec = _IDJ_HAND_PICK.get(_episode_key(
+        {"online_guid": og, "index": idx}))
+    if not rec or _now() - rec[0] > _IDJ_HAND_TTL:
+        return ""
+    return rec[1]
+
+
+def note_idj_hand_pick(og: str, idx, line: str) -> None:
+    if og and line:
+        _IDJ_HAND_PICK[_episode_key(
+            {"online_guid": og, "index": idx})] = (_now(), line)
+        while len(_IDJ_HAND_PICK) > 1000:
+            _IDJ_HAND_PICK.pop(next(iter(_IDJ_HAND_PICK)), None)
+
+
+def note_idj_served(og: str, idx, line: str) -> None:
+    if og and line:
+        _IDJ_LAST_SERVED[_episode_key(
+            {"online_guid": og, "index": idx})] = (_now(), line)
+        while len(_IDJ_LAST_SERVED) > 1000:
+            _IDJ_LAST_SERVED.pop(next(iter(_IDJ_LAST_SERVED)), None)
+
+
+def idj_note_explicit_line(picked: dict, explicit_line: str) -> None:
+    """显式带 line 的起播里识别手切（与自动首变体区分）。
+
+    - 选非默认线且不是上次自动换过去的线 -> 手切；
+    - 选默认线、而上一集次实际播的是别的线且那不是自动线
+      -> 用户手切回默认线，记手切（自动换线不许再换走）；
+    - 选默认线且上次播的是自动线 -> 只是新一次起播的默认，
+      不是手切，自动选择继续生效。"""
+    if not picked or not explicit_line or not picked.get("online_guid"):
+        return
+    og = picked["online_guid"]
+    idx = picked.get("index", 0)
+    try:
+        cands = _episode_candidates(picked)
+    except (AttributeError, TypeError, ValueError, KeyError):
+        cands = []
+    if not (picked.get("idj") or picked.get("_idj_orig")
+            or any(c.get("idj") for c in cands)):
+        return
+    default = cands[0].get("line") if cands else picked.get("line")
+    ep = _episode_key(picked)
+    auto = _IDJ_AUTO_LINE.get(ep)
+    last = _IDJ_LAST_SERVED.get(ep)
+    if explicit_line != default:
+        if not (auto and explicit_line == auto[2]):
+            note_idj_hand_pick(og, idx, explicit_line)
+    elif last and last[1] != default \
+            and not (auto and last[1] == auto[2]):
+        note_idj_hand_pick(og, idx, explicit_line)
+    note_idj_served(og, idx, explicit_line)
+
+
+def choose_idj_start_line(picked: dict, targets: list[dict],
+                          explicit_line: str = "") -> dict | None:
+    """下次起播自动换线决策（纯内存，不竞速不探测）。
+
+    返回应排到首位的同集目标，或 None（保持默认）。explicit_line
+    非空（手切/已 pin 线）一律不换。"""
+    if explicit_line or not picked or not picked.get("online_guid"):
+        return None
+    real = [t for t in (targets or [])
+            if t.get("line") and not t.get("_pansou_manual")]
+    if len(real) < 2:
+        return None
+    if not (picked.get("idj") or any(t.get("idj") for t in real)):
+        return None
+    og, idx = picked["online_guid"], picked.get("index", 0)
+    default = real[0]
+    if _idj_hand_line(og, idx) == default["line"]:
+        return None  # 手切尊重：用户刚亲手选了这条慢线
+    ep = _episode_key(picked)
+    auto = _IDJ_AUTO_LINE.get(ep)
+    if auto and auto[1] == default["line"]:
+        chosen = next((t for t in real if t["line"] == auto[2]), None)
+        if chosen is not None:
+            if not _line_known_slow(og, idx, chosen["line"]):
+                return chosen  # 自动选择复用，不重置冷却
+            if _now() - auto[0] < _IDJ_SWITCH_COOLDOWN:
+                return chosen  # 冷却防抖：不横跳、不弹回默认慢线
+            # 冷却已过且自动线也慢：下面再挑第三条（排除已知慢线）
+    if not _line_known_slow(og, idx, default["line"]):
+        return None
+    cands = []
+    for order, t in enumerate(real[1:], 1):
+        if _line_is_bad({**t, "online_guid": og, "index": idx}):
+            continue
+        if _line_known_slow(og, idx, t["line"]):
+            continue
+        # 已测吞吐高的优先；都没测过保持菜单原序（不赌、不竞速）
+        cands.append((-_line_speed(t), order, t))
+    if not cands:
+        return None
+    cands.sort(key=lambda x: (x[0], x[1]))
+    chosen = cands[0][2]
+    _IDJ_AUTO_LINE[ep] = (_now(), default["line"], chosen["line"])
+    while len(_IDJ_AUTO_LINE) > 1000:
+        _IDJ_AUTO_LINE.pop(next(iter(_IDJ_AUTO_LINE)), None)
+    _log.info("idj慢线自动换线: 《%s》%s -> %s (实测%.0fKB/s < 码率%.0fKB/s一半)",
+              picked.get("title"), default["line"], chosen["line"],
+              _line_speed(default), _ep_bitrate(og, idx, default["line"]))
+    return chosen
+
+
+def reorder_idj_start_targets(picked: dict, targets: list[dict],
+                              explicit_line: str = "") -> list[dict]:
+    chosen = choose_idj_start_line(picked, targets, explicit_line)
+    if chosen is None:
+        return targets
+    note_idj_served(picked.get("online_guid", ""),
+                    picked.get("index", 0), chosen["line"])
+    return [chosen] + [t for t in targets if t is not chosen]
+
+
 # ---- 播放中静默换线（解冻第 3 项）----
 # 触发点：播放器重取 main.m3u8 时（seek/分片报错后恢复/清单刷新），_serve_normal
 # 在 _ensure_playable 之后调用 _maybe_mid_switch。首播不换线：无分片历史时
@@ -944,6 +1425,9 @@ _IDJ_FILTER_TOTAL = 15.0
 _IDJ_PROBE_TIMEOUT = 5.0
 
 
+_PROBE_LAST_STATUS: dict[str, int] = {}
+
+
 async def _probe_playable_url(url: str, headers: dict) -> bool:
     """解出的媒体地址是否真能取到流：Range 取 1KB，2xx 且非 HTML
     报错页即算可播。Range 被拒（403/405/416）时退一次不带 Range 的
@@ -955,6 +1439,9 @@ async def _probe_playable_url(url: str, headers: dict) -> bool:
             r = await client.get(url, headers={**hdrs, "Range": "bytes=0-1023"})
             if r.status_code in (403, 405, 416):
                 r = await client.get(url, headers=hdrs)
+            _PROBE_LAST_STATUS[url] = r.status_code
+            if len(_PROBE_LAST_STATUS) > 512:
+                _PROBE_LAST_STATUS.pop(next(iter(_PROBE_LAST_STATUS)), None)
             if r.status_code not in (200, 206):
                 return False
             ctype = str(r.headers.get("content-type") or "").lower()
@@ -997,7 +1484,30 @@ async def _filter_idj_playable(targets: list[dict]) -> list[dict]:
                 and cand["url"].startswith(("http://", "https://"))):
             # 只解出地址不够：地址本身可能是 403/过期/错误页，探活
             # 一次再留线，否则菜单上留一条点进去转圈的死线。
-            if await _probe_playable_url(cand["url"], cand.get("headers") or {}):
+            # resolved 结果进缓存（_resolve_idj），main 同集复用，
+            # 不再重复 play()；探活 403 多为签名失效，失效重解一次。
+            probe_ok = await _probe_playable_url(
+                cand["url"], cand.get("headers") or {})
+            if (not probe_ok
+                    and _PROBE_LAST_STATUS.get(cand["url"]) == 403
+                    and cand.get("_idj_orig")
+                    and time.monotonic() < deadline):
+                try:
+                    from play_proxy import (invalidate_idj_resolved,
+                                            restore_idj_unresolved)
+                    invalidate_idj_resolved(cand)
+                    if restore_idj_unresolved(cand):
+                        ok = await _resolve_idj(
+                            cand, timeout=_IDJ_FILTER_PER_LINE)
+                        if ok and str(cand.get("url") or "").startswith(
+                                ("http://", "https://")):
+                            probe_ok = await _probe_playable_url(
+                                cand["url"], cand.get("headers") or {})
+                except (ImportError, AttributeError, TypeError, ValueError,
+                        httpx.HTTPError, OSError):
+                    _log.debug("idj filter 403 re-resolve failed",
+                               exc_info=True)
+            if probe_ok:
                 kept.append(t)
             else:
                 _log.info("idj line filtered out as unplayable (probe failed): line=%s",
@@ -1112,9 +1622,20 @@ async def _pansou_fallback_target(picked: dict):
 
 
 async def _resolve_if_needed(picked: dict, request: Request) -> dict:
+    t0 = time.monotonic()
+    try:
+        return await _resolve_if_needed_inner(picked, request)
+    finally:
+        _stage_mark(request, "resolve", (time.monotonic() - t0) * 1000)
+
+
+async def _resolve_if_needed_inner(picked: dict, request: Request) -> dict:
     """把播放页(/share/<id>)或 302 跳转地址解析成真实媒体地址（原地更新）。"""
 
-    from app import _resolve_dduo_with_fallback, _resolve_drpy, _resolve_idj, ext_client
+    # 私有解析函数不在此无条件导入（③）：公开剥离后 app 无此符号，
+    # 无条件导入会让公开版任何播放解析都 ImportError；改在下方各
+    # PRIVATE 块内就地导入，剥离时导入与使用同删。
+    from app import _resolve_idj, ext_client
     # 红果线（官方同款）：整库 HEVC，Web/App 播放器直链 MP4 会转圈报错；
     # 默认给 resolver 地址补 mode=hls，内核转码 H.264 HLS 分片。
     _hg_url = str(picked.get("url") or "")
@@ -1146,10 +1667,12 @@ async def _resolve_if_needed(picked: dict, request: Request) -> dict:
             return picked
     # >>> PRIVATE:DRPY
     if features.DRPY and target_mode == "drpy":
+        from app import _resolve_drpy
         await _resolve_drpy(picked)
     # <<< PRIVATE:DRPY
     # >>> PRIVATE:DDUO
     elif target_mode == "xsrc" and features.DDUO:
+        from app import _resolve_dduo_with_fallback
         await _resolve_dduo_with_fallback(picked, request)
     # <<< PRIVATE:DDUO
     if playback_mode(picked) == "redirect":
@@ -1219,6 +1742,23 @@ _PLAYLIST_SIZE: dict[str, int] = {}     # key -> 该条字节数（len(body)）
 _PLAYLIST_BYTES = 0                     # 当前总量（运行值）
 # 单飞：同一「集+线路」只允许一次在途抓取，预热与真正取 main 共用同一个 Future
 _PLAYLIST_FUT: dict[str, asyncio.Future] = {}
+# playlist 负缓存：失败 key 30s 内直接回 None 不重抓（播放器 3s
+# 重试全量重抓死清单是日志同 URL 反复 502 的主因）。红果冷启动
+# 不入负缓存（保留退避重试语义）。
+_PLAYLIST_NEG: dict[str, float] = {}
+_PLAYLIST_NEG_TTL = 8.0  # 瞬时失败(403签名/ConnectError)不锁30s，8s仍挡住3s重试风暴
+
+
+def trim_playlist_caches(level: int = 1) -> dict:
+    """memguard 回调：裁 playlist 缓存一半+清负缓存（可重建）。"""
+    neg = len(_PLAYLIST_NEG)
+    _PLAYLIST_NEG.clear()
+    target = len(_PLAYLIST_CACHE) // 2
+    dropped = 0
+    while len(_PLAYLIST_CACHE) > target:
+        _playlist_cache_drop(next(iter(_PLAYLIST_CACHE)))
+        dropped += 1
+    return {"playlist_neg": neg, "playlist_dropped": dropped}
 
 
 def _playlist_ttl_cfg(key: str, fallback: float) -> float:
@@ -1471,6 +2011,33 @@ def _inject_hls_start(body: str, picked: dict) -> str:
         return body
 
 
+# 分片时长登记（mg,url)->EXTINF 秒：分片播放实测字节/时长估码率，
+# 供 idj 慢线判定；与 segprefetch 顺序表同生命周期量级，有界淘汰。
+_SEG_DUR: dict[tuple, float] = {}
+
+
+def _register_seg_durations(mg: str, lines) -> None:
+    from app import b64d
+    dur = 0.0
+    for raw in lines or ():
+        ln = raw.strip()
+        if ln.startswith("#EXTINF:"):
+            try:
+                dur = float(ln.split(":", 1)[1].split(",", 1)[0])
+            except (ValueError, IndexError):
+                dur = 0.0
+        elif ln and not ln.startswith("#") and "/seg?" in ln and dur > 0:
+            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(ln).query)
+            if qs.get("u"):
+                try:
+                    _SEG_DUR[(mg, b64d(qs["u"][0]))] = dur
+                except (ValueError, UnicodeDecodeError):
+                    pass
+            dur = 0.0
+    while len(_SEG_DUR) > 8000:
+        _SEG_DUR.pop(next(iter(_SEG_DUR)), None)
+
+
 async def _build_playlist_body(mg: str, picked: dict, request: Request):
     """抓取该线路的上游媒体列表，并把分片改写为经本代理的绝对地址。
     返回 (body_text, base_url)；失败返回 (None, None)。"""
@@ -1493,6 +2060,21 @@ async def _build_playlist_body(mg: str, picked: dict, request: Request):
         if await _probe_direct_media(request, src_url, headers):
             return _NOT_HLS, None
     text, cur = await _fetch_playlist(request, src_url, headers, picked=picked)
+    if (text is None and picked.get("_fetch_fail_reason") == "HTTP 403"
+            and picked.get("_idj_orig")):
+        # idj resolved 签名失效：失效缓存已在 _fetch_playlist 做，
+        # 这里还原未解析形态重解一次再抓清单，不直接判死换线。
+        try:
+            from play_proxy import restore_idj_unresolved
+            if restore_idj_unresolved(picked):
+                await _resolve_if_needed(picked, request)
+                headers = dict(picked.get("headers") or {})
+                src_url = _self_url(picked["url"])
+                text, cur = await _fetch_playlist(
+                    request, src_url, headers, picked=picked)
+        except (ImportError, AttributeError, TypeError, ValueError,
+                KeyError, httpx.HTTPError, OSError):
+            _log.debug("playlist 403 idj re-resolve failed", exc_info=True)
     # 网盘播放代理：原画直出 mp4 时回包不是清单（content-type video、二进制），
     # 判为非 HLS 交调用方 302 到 direct；转码档则返回正常清单。
     if text is not None and picked.get("pan") and not _is_media_playlist(text):
@@ -1640,9 +2222,12 @@ async def _build_playlist_body(mg: str, picked: dict, request: Request):
     if not picked.get("pan"):
         try:
             segprefetch.register_chain(mg, _seg_chain_entries(out_lines))
+            _register_seg_durations(mg, out_lines)
         except (ValueError, UnicodeDecodeError, RuntimeError):
             _log.debug("seg chain register failed", exc_info=True)
-    return _inject_hls_start("\n".join(out_lines) + "\n", picked), cur
+    body_out = _inject_hls_start("\n".join(out_lines) + "\n", picked)
+    _mark_first_seg(mg, body_out)
+    return body_out, cur
 
 
 async def _get_playlist_cached(mg: str, picked: dict, request: Request):
@@ -1654,8 +2239,15 @@ async def _get_playlist_cached(mg: str, picked: dict, request: Request):
     hit = _PLAYLIST_CACHE.get(key)
     if hit:
         if now - hit[0] < _playlist_ttl_for(hit[1]):
+            # LRU 续命：热点清单不被 FIFO 淘汰。
+            _PLAYLIST_CACHE[key] = _PLAYLIST_CACHE.pop(key)
             return hit[1]
         _playlist_cache_drop(key)
+    _neg_until = _PLAYLIST_NEG.get(key, 0.0)
+    if _neg_until > now:
+        return None
+    if _neg_until:
+        _PLAYLIST_NEG.pop(key, None)
     fut = _PLAYLIST_FUT.get(key)
     if fut is None:
         fut = asyncio.get_running_loop().create_future()
@@ -1676,6 +2268,23 @@ async def _get_playlist_cached(mg: str, picked: dict, request: Request):
                             break
                 if body is not None and body is not _NOT_HLS:
                     _playlist_cache_put(key, body)
+                    _PLAYLIST_NEG.pop(key, None)
+                    # 后台补时长（修 bug「播放菜单为时长同步等2秒」）：
+                    # 菜单预热抓到清单即把 EXTINF 总时长补进集记录，
+                    # 下次 stream/list/play/info 只读缓存命中。
+                    try:
+                        _remember_episode_duration(
+                            picked.get("online_guid", ""),
+                            picked.get("index", 0),
+                            _playlist_total_seconds(body))
+                    except (AttributeError, TypeError, ValueError):
+                        _log.debug("remember duration on playlist failed",
+                                   exc_info=True)
+                elif body is None and "hongguo_web" not in str(
+                        picked.get("url") or ""):
+                    if len(_PLAYLIST_NEG) > 512:
+                        _PLAYLIST_NEG.clear()
+                    _PLAYLIST_NEG[key] = _now() + _PLAYLIST_NEG_TTL
                 if not fut.done():
                     fut.set_result(body)
             except Exception as exc:
@@ -1692,7 +2301,8 @@ async def _get_playlist_cached(mg: str, picked: dict, request: Request):
 def _warm_playlist(mg: str, picked: dict, request: Request) -> None:
     """点击播放时后台预热默认线路播放列表（单飞，真正取 main 时并入同一任务）。"""
     from app import _get_playlist_cached  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
-    if picked.get("t4"):
+    if picked.get("t4") or picked.get("zhibo"):
+        # 直播地址固定、点哪条播哪条：不预热、不检测，播放时直连原地址。
         return
     key = _playlist_cache_key(picked)
     hit = _PLAYLIST_CACHE.get(key)
@@ -2126,6 +2736,22 @@ def _is_slow_line(p: dict) -> bool:
 
 @hls_router.get(f"{ONLINE_PREFIX}/{{mg}}/preset.m3u8")
 async def hls_preset(mg: str, request: Request):
+    _t0 = time.monotonic()
+    _set_state(request, _play_stages={})
+    resp = await _hls_preset_inner(mg, request)
+    _total = (time.monotonic() - _t0) * 1000
+    _picked = _get_state(request, "_failover_picked") \
+        or _get_state(request, "_stage_picked")
+    _src = _get_state(request, "_seg_source", "") or ""
+    _log_play_stage(
+        "preset", mg, _picked, request,
+        placeholder=bool(resp.headers.get("X-fnmedia-Placeholder")),
+        total_ms=_total, first_byte_ms=_total,
+        outcome=f"{resp.status_code}" + (f":{_src}" if _src else ""))
+    return resp
+
+
+async def _hls_preset_inner(mg: str, request: Request):
     from app import _await_pending_chart, _chart_key_open, _denied_lib_response, _dodge_known_bad, _fastest_on, _online_target_viewable, _pan_match, _pick_episode, _viewer_ctx, app, chart_guid_by_media, remembered_fast_line, store  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
     from app import PANSOU_LABEL, PANSOU_LINE, _pansou_available, _pansou_manual_target, _pansou_mark_real_play, _pansou_mark_user_pick, _pansou_reset  # noqa: E402,F401 PanSou 手动线
     idx0 = int(request.query_params.get("index", 0) or 0)
@@ -2162,6 +2788,9 @@ async def hls_preset(mg: str, request: Request):
         return _denied_lib_response(status_code=403)
     # 起播即跳过已知坏线（用户显式选线除外）
     picked = _dodge_known_bad(picked, request)
+    _set_state(request, _stage_picked=picked)
+    if request.query_params.get("line"):
+        idj_note_explicit_line(picked, request.query_params.get("line"))
     # 注意：此处不 await _resolve_if_needed —— preset 只输出线路变体菜单，
     # 播放页/跳转/专有解码延迟到该线路被选中取 main 时再做，避免拖慢首屏。
     # play/play 选定线路后会带 line/index；此时只输出该线路，避免与清晰度菜单重复
@@ -2227,6 +2856,12 @@ async def hls_preset(mg: str, request: Request):
         hls_targets.sort(key=lambda t: (
             bool(t.get("_pansou_manual")),
             0 if _pan_match(str(t.get("url") or "")) else 1))
+
+    # 修 bug「idj慢线有实测吞吐却永不换线」：idj 不竞速，默认线
+    # 实测吞吐 < 码率一半时把同集其他线排到首变体（下次起播自动
+    # 换线）；显式选线/种子线（手切）不动，冷却/手切在 helper 内。
+    if not explicit_line and not seed_line and not auto_mode:
+        hls_targets = reorder_idj_start_targets(picked, hls_targets)
 
     def variant_uri(t: dict, is_auto_first: bool = False) -> str:
         q = {"index": idx, "line": t["line"]}
@@ -2315,6 +2950,21 @@ def _is_media_playlist(text: str) -> bool:
     return "#EXTINF" in text or "#EXT-X-TARGETDURATION" in text
 
 
+def _variant_bandwidth_bps(text: str) -> int:
+    """master 首变体的 BANDWIDTH（bps），无则 0。"""
+    lines = (text or "").splitlines()
+    for i, raw in enumerate(lines):
+        ln = raw.strip()
+        if ln.startswith("#EXT-X-STREAM-INF"):
+            m = re.search(r"BANDWIDTH=(\d+)", ln)
+            # 只认紧跟变体 URI 的那条（首变体，与 _first_variant 一致）
+            if m and any(x.strip() and not x.strip().startswith("#")
+                         for x in lines[i + 1:]):
+                return int(m.group(1))
+            return 0
+    return 0
+
+
 def _first_variant(text: str, base: str) -> str | None:
     """从 master 播放列表里取第一个变体（子 m3u8）的绝对地址。"""
     uri = None
@@ -2338,6 +2988,19 @@ async def _fetch_playlist(request: Request, url: str, headers: dict,
                           tries: int = 3, timeout: float = 15.0,
                           picked: dict | None = None,
                           deadline: float | None = None):
+    t0 = time.monotonic()
+    try:
+        return await _fetch_playlist_inner(
+            request, url, headers, tries=tries, timeout=timeout,
+            picked=picked, deadline=deadline)
+    finally:
+        _stage_mark(request, "playlist", (time.monotonic() - t0) * 1000)
+
+
+async def _fetch_playlist_inner(request: Request, url: str, headers: dict,
+                                tries: int = 3, timeout: float = 15.0,
+                                picked: dict | None = None,
+                                deadline: float | None = None):
     """抓取并跟随嵌套 master，返回最终媒体列表文本与其基准 URL。失败返回 (None,url)。
 
     失败原因记到 picked["_fetch_fail_reason"]（异常类型名或 HTTP <状态码>），
@@ -2373,10 +3036,26 @@ async def _fetch_playlist(request: Request, url: str, headers: dict,
                          bool(picked.get("m3u8")) if picked else None)
             if isinstance(picked, dict):
                 picked["_fetch_fail_reason"] = f"HTTP {r.status_code}"
+                if r.status_code == 403:
+                    # idj resolved 签名失效：失效缓存，调用方重解
+                    try:
+                        from play_proxy import invalidate_idj_resolved
+                        invalidate_idj_resolved(picked)
+                    except (ImportError, AttributeError, TypeError,
+                            ValueError):
+                        _log.debug("invalidate idj on playlist 403 failed",
+                                   exc_info=True)
             return None, cur
         text = r.text
         if _is_media_playlist(text):
             break
+        # master 变体码率捕获（idj 慢线判定用）：跟随首变体前记下
+        # 其 BANDWIDTH，不改选变体逻辑（竞速/选线判定不动）。
+        if isinstance(picked, dict):
+            _bw = _variant_bandwidth_bps(text)
+            if _bw:
+                picked["_bandwidth_bps"] = _bw
+                _remember_ep_bitrate(picked, _bw / 8.0 / 1024.0)
         nxt = _first_variant(text, cur)
         if not nxt or nxt == cur:
             break
@@ -2404,6 +3083,22 @@ def _err_response(body: str, status: int, code: str,
 
 @hls_router.get(f"{ONLINE_PREFIX}/{{mg}}/main.m3u8")
 async def hls_main(mg: str, request: Request):
+    _t0 = time.monotonic()
+    _set_state(request, _play_stages={})
+    resp = await _hls_main_inner(mg, request)
+    _total = (time.monotonic() - _t0) * 1000
+    _picked = _get_state(request, "_failover_picked") \
+        or _get_state(request, "_stage_picked")
+    _src = _get_state(request, "_seg_source", "") or ""
+    _log_play_stage(
+        "main", mg, _picked, request,
+        placeholder=bool(resp.headers.get("X-fnmedia-Placeholder")),
+        total_ms=_total, first_byte_ms=_total,
+        outcome=f"{resp.status_code}" + (f":{_src}" if _src else ""))
+    return resp
+
+
+async def _hls_main_inner(mg: str, request: Request):
     from app import _autofail_on, _await_pending_chart, _chart_key_open, _denied_lib_response, _dodge_known_bad, _ensure_playable, _get_playlist_cached, _main_slow_budget, _online_target_viewable, _pick_episode, _verify_rewritten_first_seg, _viewer_ctx, app, chart_guid_by_media  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
     from app import (_PANSOU_MAN_SNAP, _pansou_manual_arm,  # noqa
                      _pansou_manual_state, _pansou_reset, store)
@@ -2443,6 +3138,9 @@ async def hls_main(mg: str, request: Request):
     # 起播即跳过已知坏线（用户显式选线除外），避免无谓探测延迟
     # （与上游一致：dodge 在分发前，不在 _serve_normal 内。）
     picked = _dodge_known_bad(picked, request)
+    _set_state(request, _stage_picked=picked, _main_timed_out=False)
+    if explicit_line:
+        idj_note_explicit_line(picked, explicit_line)
 
     async def _serve_normal(picked: dict):
         # 整条“解析+换线+建清单”服务逻辑（上游 v1.0.0 _serve_normal）。
@@ -2524,7 +3222,31 @@ async def hls_main(mg: str, request: Request):
         # 标记坏线，并启动「按片名全网回源」后台任务。回源较慢，首个请求不阻塞到
         # 网关超时，而是让客户端（本就每 3 秒重试）在后台找到可播源后的下一次请求
         # 经 _MEDIA_REDIRECT 命中新记录。
-        if _autofail_on() and not await _verify_rewritten_first_seg(body, request, picked):
+        _verify_ok = True
+        if _autofail_on():
+            _verify_ok = await _verify_rewritten_first_seg(
+                body, request, picked)
+            if (not _verify_ok
+                    and picked.get("_verify_status") == 403
+                    and picked.get("_idj_orig")):
+                # 首分片 403 = idj 签名失效：失效已做，重解+重建
+                # 清单+再验活一次，不直接判坏线全网回源。
+                try:
+                    from play_proxy import restore_idj_unresolved
+                    _playlist_cache_drop(_playlist_cache_key(picked))
+                    if restore_idj_unresolved(picked):
+                        body2 = await _get_playlist_cached(
+                            mg, picked, request)
+                        if body2 and body2 is not _NOT_HLS and \
+                                await _verify_rewritten_first_seg(
+                                    body2, request, picked):
+                            body = body2
+                            _verify_ok = True
+                except (ImportError, AttributeError, TypeError, ValueError,
+                        KeyError, httpx.HTTPError, OSError):
+                    _log.debug("verify 403 idj re-resolve failed",
+                               exc_info=True)
+        if _autofail_on() and not _verify_ok:
             _mark_line_bad(picked)
             status = await _resurrect_start(picked, mg)
             if status == "ok":
@@ -2608,14 +3330,40 @@ async def hls_main(mg: str, request: Request):
     # 仅慢源保留单飞与短预算自愈，避免后台重复启动昂贵转存/爬虫任务。
     bk = f"{mg}|{picked.get('line')}|{picked.get('index', 0)}"
     fut = _MAIN_SERVE_FUT.get(bk)
+    _existed = fut is not None
     if fut is None:
         fut = asyncio.ensure_future(_serve_normal(picked))
         _MAIN_SERVE_FUT[bk] = fut
         fut.add_done_callback(_main_serve_fut_done(bk, fut))
+
+        def _bg_stage_log(_f, _mg=mg, _picked=picked, _req=request,
+                          _t0=_req_t0):
+            # 外层已超时回占位时，后台完成再打一条正片分段，
+            # 与占位那条 placeholder=1 对照验收。
+            try:
+                if getattr(_req.state, "_main_timed_out", False):
+                    _resp = _f.result() if not _f.cancelled() else None
+                    _log_play_stage(
+                        "main", _mg,
+                        getattr(_req.state, "_failover_picked", _picked),
+                        _req,
+                        placeholder=bool(_resp is not None and _resp.headers.get(
+                            "X-fnmedia-Placeholder")),
+                        total_ms=(time.time() - _t0) * 1000,
+                        first_byte_ms=(time.time() - _t0) * 1000,
+                        outcome=f"bg_done:{getattr(_resp, 'status_code', '-')}")
+            except (AttributeError, TypeError, ValueError,
+                    asyncio.CancelledError):
+                _log.debug("bg stage log failed", exc_info=True)
+        fut.add_done_callback(_bg_stage_log)
     try:
-        return await asyncio.wait_for(asyncio.shield(fut),
-                                      timeout=_budget_left(floor=0.2))
+        # 后续轮询不等满2.4s预算：后台未完成时立即回占位，
+        # 完成即下一次轮询转正片（日志同mg连续8次2403ms）。
+        return await asyncio.wait_for(
+            asyncio.shield(fut),
+            timeout=0.3 if _existed else _budget_left(floor=0.2))
     except asyncio.TimeoutError:
+        _set_state(request, _main_timed_out=True)
         # 解析已失败（picked 上已有原因）时不再给占位：解析失败没有自愈可能。
         if picked.get("resolve_error"):
             return Response(picked.get("resolve_error_msg") or "规则解析失败",
@@ -2649,6 +3397,55 @@ async def hls_cors_preflight(rest: str):
 # 有界并发（默认 2，FNM_SEG_PREFETCH_CONCURRENCY 夹 1..4）防打爆源站，
 # 失败只记日志。Range/网盘线不预取不命中；竞速选线路径不触碰。
 _SEG_PREFETCH_SEM = None
+_SEG_PREFETCH_TASKS: dict = {}
+# 修 bug「慢线预取抢带宽反复缓冲」：源站吞吐低于码率时，70% 踢预取
+# 仍与当前片尾段双倍抢带宽；预取整片 12s deadline 到点丢弃、播放器
+# 再重下，周期性浪费。准入：实测吞吐须 >=1.4 倍码率（计时不含首块等待，留余量）（无码率时
+# >=_SPEED_GOOD）；预取超时/失败后该线熔断 10 分钟不再预取。
+_SEG_PREFETCH_SUPPRESS: dict[str, float] = {}
+_SEG_PREFETCH_SUPPRESS_TTL = 600.0
+
+
+def _prefetch_suppress_key(picked, url: str) -> str:
+    line = str((picked or {}).get("line") or "")
+    host = urllib.parse.urlsplit(url or "").netloc.lower()
+    return f"{line}|{host}"
+
+
+def _seg_prefetch_admitted(picked, mg: str, cur_url: str,
+                           speed_kbps: float = 0.0,
+                           total_bytes: int = 0) -> bool:
+    key = _prefetch_suppress_key(picked, cur_url)
+    until = _SEG_PREFETCH_SUPPRESS.get(key, 0.0)
+    if until and _now() < until:
+        return False
+    if until:
+        _SEG_PREFETCH_SUPPRESS.pop(key, None)
+    og = str((picked or {}).get("online_guid") or "")
+    line = str((picked or {}).get("line") or "")
+    if og and line and _line_known_slow(
+            og, (picked or {}).get("index", 0), line):
+        return False
+    speed = float(speed_kbps or 0.0) or _line_speed(picked or {})
+    bitrate = _ep_bitrate(og, (picked or {}).get("index", 0), line) \
+        if og and line else 0.0
+    if not bitrate and total_bytes:
+        dur = _SEG_DUR.get((mg, cur_url), 0.0)
+        if dur > 0:
+            bitrate = total_bytes / 1024.0 / dur
+    if speed > 0 and bitrate > 0:
+        return speed >= bitrate * 1.4
+    if speed > 0:
+        return speed >= _SPEED_GOOD
+    return True  # 无实测：允许一次，失败熔断兜底
+
+
+def _seg_prefetch_suppress(picked, url: str) -> None:
+    _SEG_PREFETCH_SUPPRESS[_prefetch_suppress_key(picked, url)] = \
+        _now() + _SEG_PREFETCH_SUPPRESS_TTL
+    while len(_SEG_PREFETCH_SUPPRESS) > 1000:
+        _SEG_PREFETCH_SUPPRESS.pop(
+            next(iter(_SEG_PREFETCH_SUPPRESS)), None)
 
 
 def _seg_prefetch_slots():
@@ -2688,18 +3485,22 @@ def _seg_chain_entries(lines):
     return out
 
 
-async def _seg_prefetch_task(request, mg, url, dec, headers):
+async def _seg_prefetch_task(request, mg, url, dec, headers,
+                             picked=None):
     from app import _safe_response_headers, b64d, ext_get_retry
     try:
         async with _seg_prefetch_slots():
-            r = await ext_get_retry(request, url, dict(headers or {}),
-                                    tries=2, timeout=15.0)
+            r = await ext_get_retry(
+                request, url, dict(headers or {}), tries=1, timeout=15.0,
+                deadline=asyncio.get_running_loop().time() + 12.0)
             try:
                 if r.status_code != 200:
+                    _seg_prefetch_suppress(picked, url)
                     return
                 enc = (r.headers.get("content-encoding")
                        or "identity").lower()
                 if enc not in ("", "identity"):
+                    _seg_prefetch_suppress(picked, url)
                     return
                 body = r.content
                 src_headers = r.headers
@@ -2717,6 +3518,7 @@ async def _seg_prefetch_task(request, mg, url, dec, headers):
                 except (ValueError, UnicodeDecodeError, ImportError,
                         AttributeError):
                     _log.debug("seg prefetch decrypt failed", exc_info=True)
+                    _seg_prefetch_suppress(picked, url)
                     return
                 if not plain or len(plain) < 188 or plain[0] != 0x47:
                     return
@@ -2733,20 +3535,33 @@ async def _seg_prefetch_task(request, mg, url, dec, headers):
                     except (ImportError, AttributeError, ValueError):
                         _log.debug("seg prefetch unwrap failed",
                                    exc_info=True)
+                        _seg_prefetch_suppress(picked, url)
                         return
                     hdrs["content-type"] = "video/mp2t"
             if body and segprefetch.put(mg, url, 200, hdrs, body):
                 segprefetch.mark_prefetched()
     except (httpx.HTTPError, asyncio.TimeoutError, OSError, RuntimeError) \
             as exc:
-        _log.debug("seg prefetch skip %s %s", type(exc).__name__, url[:80])
+        # 超时丢弃已消耗带宽：熔断该线预取，避免每片重复浪费
+        _seg_prefetch_suppress(picked, url)
+        _log.info("seg prefetch suppressed line=%s host=%s err=%s",
+                  (picked or {}).get("line"),
+                  urllib.parse.urlsplit(url).netloc,
+                  type(exc).__name__)
     finally:
         segprefetch.end(mg, url)
+        _SEG_PREFETCH_TASKS.pop((mg, url), None)
 
 
-def _seg_kick_prefetch(request, mg, cur_url, headers):
-    """登记并以 _managed_task 启动下一片预取；同片只允许一次在飞。"""
+def _seg_kick_prefetch(request, mg, cur_url, headers, picked=None,
+                       speed_kbps: float = 0.0, total_bytes: int = 0):
+    """登记并以 _managed_task 启动下一片预取；同片只允许一次在飞。
+
+    慢线准入不通过直接不踢（见 _seg_prefetch_admitted）。"""
     if not segprefetch.enabled():
+        return
+    if not _seg_prefetch_admitted(picked, mg, cur_url,
+                                  speed_kbps, total_bytes):
         return
     nxt = segprefetch.next_of(mg, cur_url)
     if not nxt:
@@ -2758,18 +3573,24 @@ def _seg_kick_prefetch(request, mg, cur_url, headers):
            if str(k).lower() != "range"}
     try:
         from app import _managed_task
-        _managed_task(_seg_prefetch_task(request, mg, url, dec, fwd),
-                      name="seg-prefetch")
+        _SEG_PREFETCH_TASKS[(mg, url)] = _managed_task(
+            _seg_prefetch_task(request, mg, url, dec, fwd, picked),
+            name="seg-prefetch")
     except (ImportError, RuntimeError):
         _log.debug("seg prefetch kick failed", exc_info=True)
         segprefetch.end(mg, url)
 
 
 def _seg_prefetch_want(request, picked) -> bool:
-    return bool(segprefetch.enabled() and request is not None
-                and request.method == "GET"
-                and "range" not in request.headers
-                and not (picked or {}).get("pan"))
+    # 修 bug「Range播放器永不预取」：整片 Range（bytes=0-）与普通 GET
+    # 同为顺序播放，允许踢预取（慢线由准入判定拦截，不抢带宽）；
+    # 中段 seek Range 不踢，避免白下。
+    if not (segprefetch.enabled() and request is not None
+            and request.method == "GET"
+            and not (picked or {}).get("pan")):
+        return False
+    rng = request.headers.get("range", "")
+    return not rng or rng.strip().lower().startswith("bytes=0-")
 
 
 async def _try_stream_segment(request: Request, src_url: str, fwd: dict,
@@ -2804,7 +3625,12 @@ async def _try_stream_segment(request: Request, src_url: str, fwd: dict,
     if enc not in ("", "identity"):
         await rs.aclose()
         return None
-    it = rs.aiter_raw()
+    # 显式 16KB 块：httpx aiter_raw 攒满 chunk_size 才交付，64KB
+    # 在 57KB/s 慢源上首块要等 1.1s；16KB 降到约 0.3s 且块大小可控，
+    # 让 pump/uvicorn 高频小写。流式内不另加重试：开流失败/>=400/
+    # 首块失败已回退整段路径 tries=4 带退避重试，流式内再重试只会
+    # 重复回源并延迟坏线记忆，首字节前也无收益。
+    it = rs.aiter_raw(chunk_size=16 * 1024)
     try:
         first = await it.__anext__()
     except StopAsyncIteration:
@@ -2817,36 +3643,64 @@ async def _try_stream_segment(request: Request, src_url: str, fwd: dict,
         # PNG 外壳分片必须整段还原，交回老路径处理
         await rs.aclose()
         return None
-    # 当前片回源已成功（首块到手）才踢下一片预取：起播首字节路径零改动。
+    # 预取下一片不在首块就踢：慢 CDN 上预取与当前片双倍抢带宽，
+    # 当前片吞吐腰斩，表现为播 1-2 秒转圈（日志真分片 16~89s）。
+    # 等当前片流到 70%（无 Content-Length 则下完）再踢，播放器
+    # 缓冲已基本建立，预取只用剩余带宽。
+    _kick_mg = ""
     if _seg_prefetch_want(request, picked):
         _parts = [x for x in request.url.path.split("/") if x]
-        _mg = _parts[-2] if len(_parts) >= 2 and _parts[-1] == "seg" else ""
-        if _mg:
-            _seg_kick_prefetch(request, _mg, src_url, fwd)
+        _kick_mg = _parts[-2] if len(_parts) >= 2 and _parts[-1] == "seg" else ""
+    _kick_done = [False]
+    _pump_t0 = [0.0]
+
+    def _maybe_kick(nbytes: int, total: int, force: bool = False):
+        if _kick_done[0] or not _kick_mg:
+            return
+        if force or (total > 0 and nbytes >= total * 0.7):
+            _kick_done[0] = True
+            _dt = time.time() - _pump_t0[0] if _pump_t0[0] else 0.0
+            _speed = nbytes / 1024.0 / _dt if _dt > 0.05 else 0.0
+            _seg_kick_prefetch(request, _kick_mg, src_url, fwd,
+                               picked, _speed, total or nbytes)
     h = _safe_response_headers(rs.headers, {"content-security-policy"})
     h["Access-Control-Allow-Origin"] = "*"
     cl = rs.headers.get("content-length")
     if cl:
         h["Content-Length"] = cl
 
+    _total_len = int(cl) if cl and str(cl).isdigit() else 0
+
     async def pump():
         nbytes = 0
         t0 = time.time()
+        _pump_t0[0] = t0
         completed = False
         try:
             if first:
                 nbytes += len(first)
+                _maybe_kick(nbytes, _total_len)
                 yield first
             async for chunk in it:
                 nbytes += len(chunk)
+                _maybe_kick(nbytes, _total_len)
                 yield chunk
             completed = True
+            _maybe_kick(nbytes, _total_len, force=True)
         finally:
             # 边下边播的同时把这条线的真实吞吐记下来（零额外流量）
             try:
                 dt = time.time() - t0
                 if nbytes and dt > 0.05:
                     _remember_speed(picked, nbytes / 1024.0 / dt)
+                if completed and nbytes:
+                    _parts = [x for x in request.url.path.split("/") if x]
+                    _mg = _parts[-2] if len(_parts) >= 2 \
+                        and _parts[-1] == "seg" else ""
+                    _dur = _SEG_DUR.get((_mg, src_url), 0.0)
+                    if _dur > 0:
+                        _remember_ep_bitrate(
+                            picked, nbytes / 1024.0 / _dur)
             except Exception:
                 _log.debug("pump failed", exc_info=True)
                 pass
@@ -2855,6 +3709,20 @@ async def _try_stream_segment(request: Request, src_url: str, fwd: dict,
             if completed:
                 try:
                     dt = time.time() - t0
+                    if dt > 8 and nbytes:
+                        _parts2 = [x for x in request.url.path.split("/") if x]
+                        _mg2 = _parts2[-2] if len(_parts2) >= 2 \
+                            and _parts2[-1] == "seg" else ""
+                        _dur2 = _SEG_DUR.get((_mg2, src_url), 0.0)
+                        _sp2 = nbytes / 1024.0 / dt
+                        _br2 = nbytes / 1024.0 / _dur2 if _dur2 > 0 else 0.0
+                        _log.info("seg slow: line=%s host=%s bytes=%s "
+                                  "dt=%.1fs KB/s=%.0f dur=%.1fs "
+                                  "bitrateKB/s=%.0f ratio=%.2f",
+                                  (picked or {}).get("line"),
+                                  urllib.parse.urlsplit(src_url).netloc,
+                                  nbytes, dt, _sp2, _dur2, _br2,
+                                  _sp2 / _br2 if _br2 > 0 else 0.0)
                     # （抄上游 v1.1.0 app.py:7404：PanSou 手动线不计入线路测速统计。）
                     if picked and picked.get("line") and nbytes and dt > 0 \
                             and not _is_pansou_line_name(picked["line"]):
@@ -2995,12 +3863,14 @@ def _placeholder_ts_response() -> Response:
 
 @hls_router.get(f"{ONLINE_PREFIX}/{{mg}}/_placeholder/placeholder.ts")
 async def placeholder_ts(mg: str, request: Request):
-    from app import _pansou_login_qr_png, _pansou_manual_kick, _pansou_manual_state, app  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
-    import panqr  # noqa: E402 2026-11-12 上游同步第 3 批移植：二维码烧 TS
     # 占位分片被播放器拉取：只有该 mg 已为【网盘线待命/进行中】时才触发搜索+转存。
     # 普通慢线/未绑定也用同一个占位分片，但它们从不 arm 网盘状态，故不会误触发。
     # PanSou 变体 BANDWIDTH=1，自适应码率不会选它，能走到这里拉分片即用户手切网盘线。
+    # 导入必须在 try 内、panqr 用法在 PRIVATE:PAN 块内：公开构建剥离
+    # panqr.py，try 外 import 会让占位分片直接 500 而不是回退普通占位
+    # （2026-12-16 公开版修复）。
     try:
+        from app import _pansou_login_qr_png, _pansou_manual_kick, _pansou_manual_state, app  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
         _st = _pansou_manual_state(mg)
         if _st == "need_login":
             # 网盘未登录：直接在播放画面里出登录二维码（烧进 TS 分片）。
@@ -3009,6 +3879,8 @@ async def placeholder_ts(mg: str, request: Request):
             qr = await _pansou_login_qr_png(mg)
             if qr is not None:
                 _png, _name = qr
+                # >>> PRIVATE:PAN
+                import panqr  # noqa: E402 二维码烧 TS（公开构建剥离）
                 ts_bytes = await panqr.build_login_ts_async(
                     _png, f"{_name}登录", "请用对应网盘 App 扫码，登录后自动播放")
                 if ts_bytes:
@@ -3016,6 +3888,7 @@ async def placeholder_ts(mg: str, request: Request):
                                     headers={"Cache-Control": "no-store",
                                              "Access-Control-Allow-Origin": "*",
                                              "X-fnmedia-PanLogin": "1"})
+                # <<< PRIVATE:PAN
         elif _st in ("armed", "pending", "ready", "dead"):
             _pansou_manual_kick(mg)
     except Exception:
@@ -3115,8 +3988,168 @@ def _seg_direct_ok(src_url: str, picked_headers: dict, request: Request) -> bool
         return False
 
 
+def _seg_cache_want(request, picked) -> bool:
+    """验活/预取缓存命中资格：Range 播放器也可命中（切片应答）；
+    与 _seg_prefetch_want 的区别是后者管「踢下一片预取」，仍排除
+    Range 且保留 70% 让路。"""
+    return bool(segprefetch.enabled() and request is not None
+                and request.method == "GET"
+                and not (picked or {}).get("pan"))
+
+
+def _range_416(hdrs, total: int):
+    h = {k: v for k, v in (hdrs or {}).items()
+         if str(k).lower() not in ("content-length", "content-range")}
+    h["Access-Control-Allow-Origin"] = "*"
+    h["Accept-Ranges"] = "bytes"
+    h["Content-Range"] = f"bytes */{int(total or 0)}"
+    h["Content-Length"] = "0"
+    return Response(content=b"", status_code=416, headers=h)
+
+
+def _cached_seg_response(request, hdrs, body: bytes):
+    """完整缓存体应答：Range 切片 206 / 不可满足 416 / 整片 200。
+    dec=1 时缓存已是明文，忽略 Range 整片回（旧语义）。"""
+    h = {k: v for k, v in (hdrs or {}).items()
+         if str(k).lower() not in ("content-length", "content-range")}
+    h["Access-Control-Allow-Origin"] = "*"
+    h["Accept-Ranges"] = "bytes"
+    if "content-type" not in {k.lower() for k in h}:
+        h["Content-Type"] = "video/mp2t"
+    total = len(body)
+    parsed = None
+    if request.query_params.get("dec") != "1":
+        parsed = _parse_range_header(request.headers.get("range", ""), total)
+    if parsed == "unsatisfiable":
+        return _range_416(h, total)
+    if isinstance(parsed, tuple):
+        start, end = parsed
+        chunk = body[start:end + 1]
+        h["Content-Range"] = f"bytes {start}-{end}/{total}"
+        h["Content-Length"] = str(len(chunk))
+        return Response(content=chunk, status_code=206, headers=h)
+    h["Content-Length"] = str(total)
+    return Response(content=body, status_code=200, headers=h)
+
+
+async def _serve_seg_tee(tee: _SegTee, request, mg, src_url, picked, fwd):
+    """播放器接力验活下载：边下边播，不重复回源。失败回 None
+    交回正常取流（仅失败时才可能重复流量）。"""
+    if tee.error and tee.done:
+        return None
+    if tee.needs_transform:
+        # dec/PNG 必须整片变换后才能给播放器：等下载完成命中缓存，
+        # 与旧 dec 整段缓冲同延迟，但流量只抓一遍。
+        try:
+            async with tee.cond:
+                await asyncio.wait_for(
+                    tee.cond.wait_for(lambda: tee.done), timeout=90.0)
+        except asyncio.TimeoutError:
+            return None
+        if tee.error or tee.final_body is None:
+            return None
+        return _cached_seg_response(request, tee.headers, tee.final_body)
+    parsed = None
+    if request.query_params.get("dec") != "1":
+        parsed = _parse_range_header(request.headers.get("range", ""),
+                                     tee.total)
+    if parsed == "unsatisfiable":
+        return _range_416(tee.headers, tee.total or 0)
+    if isinstance(parsed, tuple) and parsed[0] == "suffix":
+        # 后缀段需知总长：等完成再切片
+        try:
+            async with tee.cond:
+                await asyncio.wait_for(
+                    tee.cond.wait_for(lambda: tee.done), timeout=90.0)
+        except asyncio.TimeoutError:
+            return None
+        if tee.error or tee.final_body is None:
+            return None
+        return _cached_seg_response(request, tee.headers, tee.final_body)
+    start, end = parsed if isinstance(parsed, tuple) else (0, None)
+    if end is None and tee.total is not None:
+        end = tee.total - 1
+    h = {k: v for k, v in (tee.headers or {}).items()
+         if str(k).lower() not in ("content-length", "content-range")}
+    h["Access-Control-Allow-Origin"] = "*"
+    h["Accept-Ranges"] = "bytes"
+    if "content-type" not in {k.lower() for k in h}:
+        h["Content-Type"] = "video/mp2t"
+    status = 200
+    if isinstance(parsed, tuple) and tee.total is not None:
+        status = 206
+        h["Content-Range"] = f"bytes {start}-{end}/{tee.total}"
+        h["Content-Length"] = str(end - start + 1)
+    elif tee.total is not None and start == 0:
+        h["Content-Length"] = str(tee.total)
+
+    async def gen():
+        offset = start
+        kicked = False
+        while True:
+            avail = len(tee.buf)
+            limit = avail if end is None else min(avail, end + 1)
+            if offset < limit:
+                chunk = bytes(tee.buf[offset:limit])
+                offset += len(chunk)
+                # 预取下一片仍守 70% 让路：当前片下到 70% 才踢
+                if (not kicked and _seg_prefetch_want(request, picked)
+                        and tee.total and offset >= tee.total * 0.7):
+                    kicked = True
+                    _dt = time.monotonic() - tee.t0
+                    _sp = len(tee.buf) / 1024.0 / _dt if _dt > 0.05 else 0.0
+                    _seg_kick_prefetch(request, mg, src_url, fwd,
+                                       picked, _sp, tee.total or 0)
+                yield chunk
+                continue
+            if tee.done:
+                break
+            try:
+                async with tee.cond:
+                    await asyncio.wait_for(
+                        tee.cond.wait_for(
+                            lambda: len(tee.buf) > offset or tee.done),
+                        timeout=30.0)
+            except asyncio.TimeoutError:
+                break
+        if not kicked and _seg_prefetch_want(request, picked) \
+                and not tee.error:
+            _dt = time.monotonic() - tee.t0
+            _sp = len(tee.buf) / 1024.0 / _dt if _dt > 0.05 else 0.0
+            _seg_kick_prefetch(request, mg, src_url, fwd,
+                               picked, _sp, tee.total or 0)
+
+    return StreamingResponse(gen(), status_code=status, headers=h,
+                             media_type=h.get("Content-Type",
+                                              "video/mp2t"))
+
+
 @hls_router.get(f"{ONLINE_PREFIX}/{{mg}}/seg")
 async def hls_seg(mg: str, request: Request):
+    _t0 = time.monotonic()
+    _set_state(request, _play_stages={})
+    _is_first = False
+    try:
+        from app import b64d as _b64d
+        _is_first = _consume_first_seg(
+            mg, _b64d(request.query_params.get("u", "")))
+    except (ImportError, AttributeError, TypeError, ValueError):
+        _log.debug("first seg consume failed", exc_info=True)
+    resp = await _hls_seg_inner(mg, request)
+    _total = (time.monotonic() - _t0) * 1000
+    _picked = _get_state(request, "_failover_picked") \
+        or _get_state(request, "_stage_picked")
+    _src = _get_state(request, "_seg_source", "") or ""
+    _log_play_stage(
+        "seg", mg, _picked, request,
+        placeholder=bool(resp.headers.get("X-fnmedia-Placeholder")),
+        total_ms=_total, first_byte_ms=_total,
+        outcome=f"{resp.status_code}" + (f":{_src}" if _src else "")
+        + (":first" if _is_first else ""))
+    return resp
+
+
+async def _hls_seg_inner(mg: str, request: Request):
     from app import _RETRY_STATUS, _await_pending_chart, _chart_key_open, _denied_lib_response, _is_pansou_line_name, _online_target_viewable, _pick_episode, _safe_response_headers, _try_stream_segment, _viewer_ctx, app, b64d, chart_guid_by_media, ext_get_retry  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
     u = request.query_params.get("u", "")
     try:
@@ -3136,6 +4169,7 @@ async def hls_seg(mg: str, request: Request):
         chart_g = chart_guid_by_media(mg)
         if chart_g and not _chart_key_open(request, chart_g, _ctx=_viewer_ctx(request)):
             return _denied_lib_response(status_code=403)
+    _set_state(request, _stage_picked=picked, _seg_source="upstream")
     headers = picked["headers"] if picked else {}
     # 透传 Range（播放器 seek）
     fwd = dict(headers)
@@ -3166,6 +4200,39 @@ async def hls_seg(mg: str, request: Request):
     # <<< PRIVATE:DDUO
     if "range" in request.headers and request.query_params.get("dec") != "1":
         fwd["Range"] = request.headers["range"]
+    # 验活/预取缓存命中（含 Range 切片、验活 tee 接力）：排在 CDN
+    # 直连之前，已下载的整片不再让播放器去 CDN 重抓一遍。
+    if _seg_cache_want(request, picked):
+        _tee = _SEG_TEE.get((mg, src_url))
+        if _tee is not None:
+            _tee_resp = await _serve_seg_tee(
+                _tee, request, mg, src_url, picked, fwd)
+            if _tee_resp is not None:
+                _set_state(request, _seg_source="verify-tee")
+                segprefetch.mark_join()
+                return _tee_resp
+        _is_range = "range" in request.headers
+        # Range 命中不消费缓存（peek）：探段后整片拉取还能再命中；
+        # 整片命中消费（take）并接力预取下一片。
+        _hit = segprefetch.peek(mg, src_url) if _is_range \
+            else segprefetch.take(mg, src_url)
+        if _hit is not None:
+            if _seg_prefetch_want(request, picked):
+                _seg_kick_prefetch(request, mg, src_url, fwd, picked)
+            _set_state(request, _seg_source="cache-range" if _is_range
+                       else "cache")
+            _status, _hdrs, _body = _hit
+            return _cached_seg_response(request, _hdrs, _body)
+        if segprefetch.is_inflight(mg, src_url):
+            # 非 tee 的普通预取在飞：播放器已在等，取消预取立即
+            # 流式回源（旧 join 语义），避免等整片缓冲。
+            segprefetch.mark_join()
+            # join 取消=预取没赶上播放器，已下字节丢弃：熔断该线预取
+            _seg_prefetch_suppress(picked, src_url)
+            _pt = _SEG_PREFETCH_TASKS.pop((mg, src_url), None)
+            if _pt is not None and not _pt.done():
+                _pt.cancel()
+            segprefetch.end(mg, src_url)
     # 分片 CDN 直连绕行：白名单内、无需服务端补头的普通分片直接 302，
     # 服务器不转发字节。网盘/T4/多多鉴权线一律不走（它们依赖服务端补头）。
     if (request.query_params.get("dec") != "1"
@@ -3175,30 +4242,18 @@ async def hls_seg(mg: str, request: Request):
             and _seg_direct_ok(src_url, headers, request)):
         global _SEG_DIRECT_HITS
         _SEG_DIRECT_HITS += 1
+        _set_state(request, _seg_source="direct302")
         return RedirectResponse(
             src_url, status_code=302,
             headers={"Cache-Control": "no-store",
                      "Access-Control-Allow-Origin": "*",
                      "X-fnmedia-Seg-Direct": "1"})
-    # 预取命中：直接应答不回源，并接力预取再下一片（否则命中/回源交替）。
-    if _seg_prefetch_want(request, picked):
-        _hit = segprefetch.take(mg, src_url)
-        if _hit is not None:
-            _seg_kick_prefetch(request, mg, src_url, fwd)
-            _status, _hdrs, _body = _hit
-            _h = {k: v for k, v in (_hdrs or {}).items()
-                  if str(k).lower() not in ("content-length",)}
-            _h["Access-Control-Allow-Origin"] = "*"
-            _h["Content-Length"] = str(len(_body))
-            if "content-type" not in {k.lower() for k in _h}:
-                _h["Content-Type"] = "video/mp2t"
-            return Response(content=_body, status_code=int(_status or 200),
-                            headers=_h)
     # 起播速度优先：普通分片走流式直通（见 _try_stream_segment）。
     # 加密分片 dec=1 由本服务解密、Range 请求要按字节回传，两者仍走整段缓冲老路径。
     if request.query_params.get("dec") != "1":
         _streamed = await _try_stream_segment(request, src_url, fwd, picked)
         if _streamed is not None:
+            _set_state(request, _seg_source="stream")
             return _streamed
     _seg_t0 = time.time()
     try:
@@ -3212,9 +4267,42 @@ async def hls_seg(mg: str, request: Request):
         return _err_response(f"seg fail {type(exc).__name__}", 502,
                              "seg_fail")
     body = r.content
+    _set_state(request, _seg_source="buffered")
+    if r.status_code == 403 and picked:
+        # 分片 403：失效 idj resolved + 清单缓存，下次 main 重解
+        # 重建，不让播放器在过期签名上反复撞。
+        try:
+            from play_proxy import invalidate_idj_resolved
+            invalidate_idj_resolved(picked)
+            _playlist_cache_drop(_playlist_cache_key(picked))
+        except (ImportError, AttributeError, TypeError, ValueError):
+            _log.debug("seg 403 invalidate failed", exc_info=True)
+    # 整段缓冲路径（Range/dec 播放器）也记实测吞吐与码率：
+    # 旧实现只有流式 pump 记速度，Range 播放器永远量不到吞吐，
+    # idj 慢线判定无数据。Range 段字节数按实际回包计。
+    try:
+        _dt = time.time() - _seg_t0
+        if picked and r.status_code in (200, 206) and body and _dt > 0.05:
+            _remember_speed(picked, len(body) / 1024.0 / _dt)
+            _dur = _SEG_DUR.get((mg, src_url), 0.0)
+            if _dur > 0 and r.status_code == 200:
+                _remember_ep_bitrate(picked, len(body) / 1024.0 / _dur)
+            elif _dur > 0 and r.status_code == 206:
+                # Range 整片：用 Content-Range 总长算码率，否则
+                # idj 慢线判定永远缺码率、永不自动换线
+                _cr = r.headers.get("content-range", "")
+                _tot = _cr.rsplit("/", 1)[-1].strip()
+                if _tot.isdigit() and int(_tot) > 0:
+                    _remember_ep_bitrate(
+                        picked, int(_tot) / 1024.0 / _dur)
+    except (AttributeError, TypeError, ValueError, ZeroDivisionError):
+        _log.debug("seg buffered speed record failed", exc_info=True)
     # 当前片回源成功后预取下一片（AES 线在后台用下一片自身 iv 解密）。
     if r.status_code in (200, 206) and _seg_prefetch_want(request, picked):
-        _seg_kick_prefetch(request, mg, src_url, fwd)
+        _dt2 = time.time() - _seg_t0
+        _sp2 = len(body) / 1024.0 / _dt2 if body and _dt2 > 0.05 else 0.0
+        _seg_kick_prefetch(request, mg, src_url, fwd, picked,
+                           _sp2, len(body or b""))
     # 播放中分片耗时（供静默换线决策）：整段缓冲回退路径同样记录完整下载耗时。
     # （抄上游 v1.1.0 app.py:7404：PanSou 手动线不计入线路测速统计。）
     try:

@@ -918,15 +918,6 @@ class Store:
                         "headers": eps[idx].get("headers", {})})
         return out
 
-    def title_lines(self, og: str) -> list[str]:
-        """该标题有直链的线路名（按直链集数降序）。"""
-        brief = self._titles.get(og)
-        if not brief:
-            return []
-        out = [(ln, len(self._direct_eps(brief, ln)))
-               for ln in brief.get("lines", {})]
-        return [ln for ln, n in sorted(out, key=lambda x: -x[1]) if n > 0]
-
     def _prune_memory_locked(self, keep_keys: set):
         """内存软上限：条数远超配置上限时，丢最旧的非保护条目。
         磁盘裁剪只影响落盘快照；这个防止长跑进程内存与索引无界增长（issue #42）。
@@ -1255,34 +1246,6 @@ class Store:
             return 0
         return len(self._playable(brief["lines"][ln]))
 
-    def season_episode(self, season_g: str, index: int) -> Optional[dict]:
-        """由伪造的 season guid 与集序号返回在线标题 guid / 线路 / 集。"""
-        meta = self.get_season(season_g)
-        if meta:
-            guids = meta["episode_guids"]
-            return self.get_episode_target(guids[index]) if 0 <= index < len(guids) else None
-        for g in self._titles:
-            if season_guid(g) == season_g:
-                ln = self.best_line(g)
-                return self.resolve_episode(g, ln, index)
-        return None
-
-    def resolve_episode_guid(self, ep_g: str) -> Optional[dict]:
-        """由伪造的 episode guid 反查真实播放地址。"""
-        for g, brief in self._titles.items():
-            for ln, eps in brief.get("lines", {}).items():
-                dirs = [e for e in eps if e.get("direct")]
-                for i, e in enumerate(dirs):
-                    if episode_guid(g, ln, i) == ep_g:
-                        return {"online_guid": g, "url": e["url"],
-                                "headers": e.get("headers", {}), "line": ln,
-                                "index": i, "total": len(dirs),
-                                "idj": bool(e.get("idj")), "zhibo": bool(e.get("zhibo")),
-                                "series_id": e.get("series_id", ""),
-                                "play_from": e.get("play_from", ""),
-                                "ep_title": e["title"], "title": brief.get("title", "")}
-        return None
-
     def list_episodes(self, guid: str, line: str | None = None) -> list[dict]:
         """返回某线路（或第一条可播线路）下所有可直放剧集。"""
         brief = self.get_title_by_guid(guid)
@@ -1342,16 +1305,6 @@ class Store:
                 "play_from": ep.get("play_from", ""),
                 "online_guid": guid,
                 "ep_title": ep["title"], "title": brief.get("title", "")}
-
-    def first_playable(self, guid: str) -> Optional[dict]:
-        brief = self.get_title_by_guid(guid)
-        if not brief:
-            return None
-        for line, eps in brief["lines"].items():
-            for ep in eps:
-                if ep.get("direct"):
-                    return {"line": line, "ep": ep}
-        return None
 
     def create_play(self, guid: str, line: str | None = None, ep_index: int = 0):
         brief = self.get_title_by_guid(guid)

@@ -312,6 +312,25 @@ def brief_visible(brief: dict, can_open_key) -> bool:
     return False
 
 
+def title_visible(title, can_open_key) -> bool:
+    """OnlineTitle 可见判定：只喂 brief_visible 真正读的字段。
+
+    搜索早返回对每条到达标题都判一次可见性，旧实现先 inj.brief_of
+    建完整 brief（make_guid + 全部线路每集 __dict__ 拷贝），判定却
+    只读 locator/type_name/online_id/lines 键名。这里构造等价的
+    最小 dict：lines 只留键名不带集，归属判定结果与完整 brief
+    逐项一致（catalog_route 在聚合后才补，早返回阶段本就没有）。
+    """
+    brief = {
+        "locator": getattr(title, "locator", None) or {},
+        "type_name": getattr(title, "type_name", "") or "",
+        "online_id": getattr(title, "online_id", "") or "",
+        "lines": {name: [] for name in (getattr(title, "sources", None)
+                                         or {})},
+    }
+    return brief_visible(brief, can_open_key)
+
+
 def filter_briefs(briefs, can_open_key) -> list:
     """过滤掉查看者打不开的库的标题（保持原顺序；不改动 brief 本身）。"""
     if not briefs:

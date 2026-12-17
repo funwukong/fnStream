@@ -124,7 +124,7 @@ class NonT4SearchBudgetTests(unittest.IsolatedAsyncioTestCase):
     # ---------- 端到端：假源 + 慢源 ----------
 
     def _dispatch(self, n_fast_titles, slow_sleep, cancelled):
-        async def fake_dispatch(client, source, keyword):
+        async def fake_dispatch(client, source, keyword, **kwargs):
             sid = source["id"]
             if sid == "slow-src":
                 try:
@@ -178,7 +178,7 @@ class NonT4SearchBudgetTests(unittest.IsolatedAsyncioTestCase):
                 score="", poster="", overview="", actor="", director="",
                 sources={}) for i in range(n)]
 
-        async def fake_dispatch(client, source, keyword):
+        async def fake_dispatch(client, source, keyword, **kwargs):
             if source["id"] == "slow":
                 await asyncio.sleep(0.5)
                 return titles(5)
