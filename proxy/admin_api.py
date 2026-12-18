@@ -102,7 +102,7 @@ async def _require_admin(request: Request):
     from app import config
     candidate = _admin_token_from_request(request)
     if not candidate and request.headers.get('x-fnmedia-ui') == '1' and \
-            request.headers.get('sec-fetch-site') == 'same-origin' and \
+            request.headers.get('sec-fetch-site') != 'cross-site' and \
             config.valid_admin_session(request.cookies.get(_SESSION_COOKIE, '')):
         return None
     ip = _admin_client_key(request)
@@ -414,7 +414,7 @@ async def ext_admin_token_status(request: Request, response: Response):
     info = config.admin_token_info()
     info['signed_in'] = bool(
         request.headers.get('x-fnmedia-ui') == '1' and
-        request.headers.get('sec-fetch-site') == 'same-origin' and
+        request.headers.get('sec-fetch-site') != 'cross-site' and
         config.valid_admin_session(request.cookies.get(_SESSION_COOKIE, '')))
     return {"code": 0, "msg": "", "data": info}
 
