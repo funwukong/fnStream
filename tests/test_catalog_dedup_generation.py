@@ -36,8 +36,10 @@ def test_dense_cross_source_dedup_preserves_playable_identity(cat):
     result = asyncio.run(cat.get_window("movie", 0, 100))
     assert [b["guid"] for b in result] == ["source-a", "remake", "unknown-a", "series", "unknown-b", "season"]
     assert result[0] is first
-    assert result[0]["lines"] == {"source-a": [{"url": "https://example.test/source-a"}]}
-    assert duplicate["guid"] == "source-b"  # 不改写来源记录及线路
+    # 修 bug「独立库双线路重复显示」：重复卡合并为一张，对方线路
+    # 并入保留卡（详情/播放里切换），不丢线。
+    assert set(result[0]["lines"]) == {"source-a", "source-b"}
+    assert duplicate["guid"] == "source-b"  # 不改写来源记录本身
 
 
 def test_reset_discards_dense_batch_and_cursor(cat):

@@ -173,6 +173,9 @@ def _make_dbs(tmp_path):
     c.execute("INSERT INTO user VALUES ('u-alice','alice',0,1)")
     c.execute("INSERT INTO user VALUES ('u-noname','',0,1)")
     c.execute("INSERT INTO user VALUES ('default-user-template','tpl',0,1)")
+    # 已删除/停用账号：行仍在 user 表，status 置非 1（0 与其它值都算）
+    c.execute("INSERT INTO user VALUES ('u-deleted','gone',0,0)")
+    c.execute("INSERT INTO user VALUES ('u-disabled','off',0,2)")
     c.commit()
     c.close()
     return tmp_path
@@ -229,6 +232,11 @@ def test_list_users_from_sqlite(_dbs):
     # 空用户名回退到 guid 前 8 位；模板账号被排除
     assert users[1]["name"] == "u-noname"[:8]
     assert all(u["guid"] != "default-user-template" for u in users)
+    # 修 bug「已删除账户仍显示」：status 非 1 的已删除/停用账号不列出，
+    # 正常账号（status=1）照常显示；identity_health 计数同样不含已删除。
+    assert all(u["status"] == 1 for u in users)
+    assert not {"u-deleted", "u-disabled"} & {u["guid"] for u in users}
+    assert fnusersmod.identity_health()["known_users"] == len(users)
 
 
 # ---------- app 接线 ----------

@@ -579,7 +579,24 @@ def _schedule_catalog_card_warm(cat: str, scope: str) -> None:
 def standalone_lib_name(src: dict) -> str:
     base = "📡" + (src.get("name") or src.get("id") or "")
     # >>> PRIVATE:ADULT
-    if features.ADULT and src.get("adult"):
+    # 图标严格版（池田拍板）：idj/guoapp 仅 manifest 显式
+    # adult=true 才带 🔞；订阅标注/手动开关/存量无记录一律不带。
+    # 图标与 adult 业务值解耦，搜索隔离仍看 adult 不受影响。
+    # CMS 独立库保留用户手动标记限制级带图标。
+    adult = bool(src.get("adult"))
+    if features.ADULT and str(src.get("kind") or "") == "idj":
+        adult = src.get("manifest_adult") is True
+        if not adult:
+            try:
+                import idj as _idjmod
+                adult = _idjmod.content_adult_for_key(
+                    str(src.get("_script_key")
+                        or str(src.get("id") or "")[4:])) is True
+            except Exception:
+                _log.debug("standalone_lib_name content adult failed",
+                           exc_info=True)
+                adult = False
+    if features.ADULT and adult:
         return "🔞" + base
     # <<< PRIVATE:ADULT
     return base
@@ -674,6 +691,12 @@ def _zhibo_briefs() -> list[dict]:
     if _zb.subscriptions_missing_data() or (
             _zb.auto_refresh() and _zb.subscriptions_due()):
         _zhibo_kick_refresh()
+    # 打开直播库也触发有界台标预热（60s 冷却+限量单飞在 zhibo/
+    # poster_proxy 内），冷启动首屏不再整墙现抓占位。
+    try:
+        _zb._schedule_logo_prewarm()
+    except (AttributeError, RuntimeError, ValueError):
+        _log.debug("zhibo logo prewarm on open failed", exc_info=True)
     return [_copy_zhibo_brief(b) for b in briefs]
 
 
@@ -4640,9 +4663,33 @@ def _vod_pansou_card(brief: dict, line: str, index: int, parent: str) -> dict:
     return _apply_marks(row)
 
 
+def _line_source_key(brief: dict, target: dict) -> str:
+    """线路所属来源身份：合并 brief 线名带 provider:: 前缀；独立库
+    单源 brief 线名是裸线路名（如 4K/1080P 清晰度线），来源身份在
+    play_from（idj）/locator/online_id/catalog_source 里。按线名
+    分组会把同一条目的两条线路拆成两张重复卡（修 bug「独立库
+    双线路重复显示」），必须按来源分组、每来源一张卡，线路在
+    详情/播放里切换。"""
+    line = str(target.get("line") or "")
+    if "::" in line:
+        return line.split("::", 1)[0]
+    pf = str(target.get("play_from") or "")
+    if pf:
+        return pf
+    loc = brief.get("locator") or {}
+    if loc.get("source_id"):
+        return str(loc["source_id"])
+    if brief.get("catalog_source"):
+        return str(brief["catalog_source"])
+    oid = str(brief.get("online_id") or "")
+    if ":" in oid:
+        return oid.split(":", 1)[0]
+    return line
+
+
 def _vod_line_card(brief: dict, line: str, index: int, parent: str) -> dict:
     og = brief["guid"]
-    provider = line.split("::", 1)[0]
+    provider = _line_source_key(brief, {"line": line})
     source = _provider_display(provider)
     title = brief.get("title", "")
     row = inj.detail_item(brief)
@@ -4872,7 +4919,7 @@ async def _vod_line_folder(parent: str, body: dict, client) -> JSONResponse:
         line = t.get("line")
         if not line:
             continue
-        provider = line.split("::", 1)[0]
+        provider = _line_source_key(brief, t)
         old = source_rows.get(provider)
         if old is None:
             source_rows[provider] = t
@@ -6166,13 +6213,18 @@ async def item_detail(guid: str, request: Request):
                                  api_key=key,
                                  language=config.read("tmdb_language", "zh-CN"),
                                  timeout=float(config.read("tmdb_timeout", 5)),
-                                 api_base=config.read("tmdb_api_base", "https://api.themoviedb.org/3")),
+                                 api_base=config.read("tmdb_api_base", "https://api.themoviedb.org/3"),
+                                 include_adult=bool(brief.get("adult") or str(brief.get("catalog_cat") or "") in ("adult","ai_adult","jp_adult","domestic","europe_adult"))),
                     timeout=0.8)
                 if meta:
                     if not data.get("original_title"):
                         data["original_title"] = meta.get("original_title", "")
                     if not data.get("overview"):
                         data["overview"] = meta.get("overview", "")
+                    if not str(brief.get("poster") or "").strip() and meta.get("poster"):
+                        data["posters"] = inj._poster(meta["poster"])
+                        if not data.get("backdrops"):
+                            data["backdrops"] = data["posters"]
                     if not data.get("backdrops") and meta.get("backdrop"):
                         data["backdrops"] = inj._poster(meta["backdrop"])
                     if not data.get("release_date"):
@@ -7071,7 +7123,7 @@ async def _serve_online_poster(tok_path: str, request: Request) -> Response:
     if tok_path.startswith("v2/"):
         tok_path = tok_path[len("v2/"):]
     try:
-        u, pan_label, health_grade = _decode_poster_tok(tok_path)
+        u, pan_label, health_grade, poster_cands = _decode_poster_tok(tok_path)
     except Exception:
         _log.debug("_serve_online_poster failed", exc_info=True)
         return _poster_fallback()
@@ -7118,14 +7170,36 @@ async def _serve_online_poster(tok_path: str, request: Request) -> Response:
             return _resp(*disk)
     if hit is None:
         import poster_proxy as _pp_neg
-        if _pp_neg._poster_neg_get(key):
-            return _poster_fallback()
-        hit, _reason = await poster_queue().load(
-            key, lambda: _load_poster_image(request, u, _poster_extra, key), _managed_task)
-        # 失败分级（⑤）：排队/熔断瞬时占位不入 60s 负缓存，拥堵过后
-        # 立即可重试；真回源失败才入负缓存挡坏图床重复全链重抓。
-        if hit is None and _reason not in _pp_neg.POSTER_TRANSIENT_REASONS:
-            _pp_neg._poster_neg_put(key)
+        # 多候选依次试：主图负缓存/抓取失败不直接占位，试同名
+        # 他源图/台标兜底候选，任一成功即出图并回填主 key 缓存。
+        for cand_url in [u] + [c for c in poster_cands if c != u]:
+            if cand_url == u:
+                cand_clean, cand_extra = u, _poster_extra
+            else:
+                cand_clean, cand_extra = _split_poster_suffix(cand_url)
+            if not cand_clean.startswith("http"):
+                continue
+            cand_key = cand_clean
+            if cand_extra:
+                _payload = json.dumps([cand_clean, cand_extra],
+                                      sort_keys=True).encode()
+                cand_key = "headers:" + hashlib.sha256(_payload).hexdigest()
+            hit = _poster_ok_get(cand_key)
+            if hit is not None:
+                break
+            if _pp_neg._poster_neg_get(cand_key):
+                continue
+            hit, _reason = await poster_queue().load(
+                cand_key,
+                lambda cu=cand_clean, ce=cand_extra, ck=cand_key:
+                    _load_poster_image(request, cu, ce, ck),
+                _managed_task)
+            if hit is None and _reason not in _pp_neg.POSTER_TRANSIENT_REASONS:
+                _pp_neg._poster_neg_put(cand_key)
+            if hit is not None:
+                if cand_key != key:
+                    _poster_ok_put(key, *hit)
+                break
     if hit is None:
         return _poster_fallback()
     content, ctype = hit

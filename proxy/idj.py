@@ -173,6 +173,55 @@ def _read_health() -> dict:
         return _HEALTH_CACHE
 
 
+FAILED_RETEST_DELAY_S = 600  # 失败自动复测间隔（10 分钟）
+
+
+def failure_reason(error: str = "", *, count: int | None = None) -> str:
+    """失败原因归类（管理台标注）：超时/403/空数据/解析失败/其它。
+
+    只按错误文案与条数判定，不编造：0 条明确是空数据；403/Forbidden
+    是源站拦截；timeout/超时/队列繁忙是超时；JSON/解析/HTML 是解析
+    失败；其余原样归「其它失败」并保留 error 原文供查看。
+    """
+    msg = str(error or "")
+    low = msg.lower()
+    if count == 0 or "无数据" in msg or "0 条" in msg:
+        return "空数据"
+    if "403" in msg or "forbidden" in low:
+        return "403 拦截"
+    if ("timeout" in low or "timed out" in low or "超时" in msg
+            or "队列繁忙" in msg or "sidecarbusy" in low):
+        return "超时"
+    if ("json" in low or "解析" in msg or "html" in low
+            or "不是合法" in msg or "unexpected" in low):
+        return "解析失败"
+    return "其它失败" if msg else ""
+
+
+def probe_workers(want: int) -> int:
+    """探活并发：sidecar 池留 1 个进程给前台打开/播放，其余全用。
+
+    默认池 4 → 探活 3 路（旧固定 2 路，提速约 50%）；小内存池
+    1/2 → 1 路不抢前台；大池封顶 4 路防 CPU 饱和饿死事件循环。
+    """
+    try:
+        import drpy
+        pool = int(drpy.pool_size())
+    except (ImportError, RuntimeError, TypeError, ValueError):
+        _log.debug("probe workers pool size failed", exc_info=True)
+        pool = 4
+    return max(1, min(4, pool - 1, max(1, want)))
+
+
+def flush_health() -> None:
+    """健康记录立即落盘（探活结束调用，延时重启不丢）。"""
+    with _HEALTH_LOCK:
+        try:
+            _atomic_write_json(_health_path(), _read_health())
+        except OSError:
+            _log.debug("idj health flush failed", exc_info=True)
+
+
 def health_snapshot() -> dict:
     with _HEALTH_LOCK:
         return {k: dict(v) for k, v in _read_health().items()
@@ -190,7 +239,11 @@ def _record_health(key: str, ok: bool, ms: float, error: str = "",
         data = _read_health()
         old = data.get(key) or {}
         row = {"ok": bool(ok), "ms": int(ms), "at": int(now),
-               "method": method, "error": str(error or "")[:160]}
+               "method": method, "error": str(error or "")[:160],
+               "reason": "" if ok else failure_reason(error),
+               # 失败记下次自动复测时刻（落盘，重启后仍可据此复测）；
+               # 成功清零。复测恢复后排序自动排回前面。
+               "next_retest_at": 0 if ok else int(now) + FAILED_RETEST_DELAY_S}
         if ok:
             row["last_ok_at"] = int(now)
         elif old.get("last_ok_at"):
@@ -341,7 +394,10 @@ def _resolve_type_adult(manifest: dict, fallback_type: str = "",
     ai_adult 合成入选（kind=idj+adult+短剧 type）永远进不去。
     口径：manifest 显式短剧 type 或 shortDrama 优先；manifest type
     缺失/为默认 video 而订阅条目给了非 video type 时用订阅值；
-    adult 任一为真即真（订阅目录的分类标注与 manifest 同等可信）。
+    adult 按内容判定：manifest 显式写了 adult（true/false）以
+    manifest 为准——显式 false 的非成人模块不能被订阅目录的
+    adult=true 误标成 18+（修 bug「非成人guoapp独立库误加18+
+    图标」）；manifest 没写 adult 时才用订阅条目回退。
     """
     mtype = str(manifest.get("type") or "").strip()
     ftype = str(fallback_type or "").strip()
@@ -351,8 +407,30 @@ def _resolve_type_adult(manifest: dict, fallback_type: str = "",
         typ = ftype
     else:
         typ = mtype or ftype or "video"
-    adult = bool(manifest.get("adult", False)) or bool(fallback_adult)
+    if "adult" in manifest:
+        adult = bool(manifest.get("adult"))
+    else:
+        adult = bool(fallback_adult)
     return typ, adult
+
+
+def content_adult_for_key(key: str) -> bool | None:
+    """已装插件的内容成人判定（manifest 显式 adult），无显式标记回 None。
+
+    存量安装的 config 行 adult 可能是旧口径（目录 adult=true 覆盖
+    manifest 显式 false）误标的；独立库图标按内容判定，调用方拿到
+    非 None 时以此为准，不再看 config 行的旧标记。
+    """
+    site = (_read_registry().get(str(key or "")) or {}).get("site") or {}
+    # 两 engine 都存三态 manifest_adult（True/False/None=manifest
+    # 没写）；存量 guoapp 只有 guoapp_manifest 时回退读它。
+    if "manifest_adult" in site:
+        v = site.get("manifest_adult")
+        return None if v is None else bool(v)
+    man = site.get("guoapp_manifest")
+    if isinstance(man, dict) and "adult" in man:
+        return bool(man.get("adult"))
+    return None
 
 
 def _site_for(manifest: dict, entry_source: str, key: str,
@@ -390,6 +468,10 @@ def _site_for(manifest: dict, entry_source: str, key: str,
         if isinstance(manifest.get("settings"), dict) else {},
         "type": typ,
         "adult": adult,
+        # 三态内容标记：仅 manifest 显式 adult 才有值，订阅标注
+        # 回退不算（严格版图标口径，见 standalone_lib_name）。
+        "manifest_adult": (bool(manifest.get("adult"))
+                           if "adult" in manifest else None),
     }
 
 
@@ -564,6 +646,9 @@ def _install(name: str, manifest: dict, source: str,
                          "site": site, "enabled": bool(reg[key].get("enabled", True)),
                          "integrity_verified": verified,
                          "origin": merged_origin})
+        # 同 key 重装/更新不算新上传；已启用更不标新。
+        if reg[key]["enabled"]:
+            reg[key]["is_new"] = False
         en = reg[key]["enabled"]
         change = "updated"
     else:
@@ -575,7 +660,12 @@ def _install(name: str, manifest: dict, source: str,
         reg[key] = {"key": key, "name": disp, "script": f"idj/sub/{key}.js",
                     "site": site, "enabled": en,
                     "integrity_verified": verified,
-                    "origin": merged_origin}
+                    "origin": merged_origin,
+                    # 新上传 idj 插件标「新」并在管理台排最底（启用后
+                    # 消失、按延时置顶）；升版继承启用位的不算新，
+                    # guoapp 勾选安装即启用也不标新。存量无此字段=不新。
+                    "is_new": bool(engine == "idj" and not old_keys
+                                   and not en)}
         change = "updated" if old_keys else action
     standalone = bool((cfg_rows.get("idj-" + key) or {}).get("standalone")) or any(
         bool((cfg_rows.get("idj-" + k) or {}).get("standalone"))
@@ -646,6 +736,7 @@ def _register_in_config(site: dict, key: str, disp: str, enabled: bool) -> None:
             "builtin": False,
             "standalone": False,
             "adult": bool(site.get("adult")),
+            "manifest_adult": site.get("manifest_adult"),
             "type": site.get("type", "video"),
             "_script_key": key,
             "permissions": site.get("permissions") or {},
@@ -998,6 +1089,8 @@ def remote_status(include_all: bool = True) -> list[dict]:
             "script_ready": os.path.exists(spath) and os.path.getsize(spath) > 0,
             "script": r.get("script", ""),
             "health": health.get(key) or None,
+            "is_new": bool(r.get("is_new")) and not bool(
+                row.get("enabled", r.get("enabled"))),
             **_origin_status(origin, engine, subs_by_url),
         })
     return out
@@ -1011,6 +1104,8 @@ def set_remote_enabled(key: str, on: bool) -> bool:
                    and os.path.getsize(_script_path(key)) > 0):
         return False
     reg[key]["enabled"] = bool(on)
+    if on:
+        reg[key]["is_new"] = False  # 启用后「新」标记消失
     _write_registry(reg)
     # 同步 config.sources（资源站列表启用位）
     try:
@@ -1063,6 +1158,8 @@ def bulk_set_enabled(keys: list[str], on: bool) -> dict:
             failed.append(key)
             continue
         reg[key]["enabled"] = bool(on)
+        if on:
+            reg[key]["is_new"] = False
         done.append(key)
     if done:
         _write_registry(reg)
@@ -1153,16 +1250,17 @@ def _is_transient_sidecar_error(exc: BaseException | str) -> bool:
 def health_probe(keys: list[str] | None = None, *,
                  per_timeout: float = 5.0,
                  budget: float = 90.0, progress=None, stop=None) -> dict:
-    """插件探活：4 路并行（sidecar 进程池默认 4，不同插件可并行）。
+    """插件探活：并发=sidecar 池-1（默认 3 路，留 1 给前台）。
 
     旧实现串行逐个探，注释「sidecar 串行」已过时（进程池化后同插件
     不竞速、不同插件并行）。结果/skipped 按入参顺序返回；progress
     按完成数回调。预算到期/停止后未开始的记 skipped，不删除。
     search 返回 0 条算不健康（与 guoapp home 0 条同口径）。
-    每条结果带 enabled/standalone/transient，skipped_details 带跳过
-    原因（未安装/预算到期或取消），供管理端健康失败自动删除判定：
-    只删已装+已启用+真失败，拥堵/超时、未启用、未装、跳过都不删。
-    本函数只探测不删除，删除由管理端统一执行并同步清理。
+    每条结果带 enabled/standalone/transient/reason（失败原因归类：
+    超时/403/空数据/解析失败/其它）。本函数只探测不删除；管理端
+    默认也不删除（2026-12-17 池田改口径：失败排最后不删除），
+    仅显式 delete_failed=true 时才走旧自动删除判定。
+    guoapp home 超时 15s（旧 30s，慢源拖满整轮；真机 p50≈10.7s）。
     """
     from concurrent.futures import ThreadPoolExecutor, as_completed
     reg = _read_registry()
@@ -1205,7 +1303,7 @@ def health_probe(keys: list[str] | None = None, *,
         t0 = time.monotonic()
         try:
             if engine == "guoapp":
-                res = home(source, timeout=max(per_timeout, 30.0))
+                res = home(source, timeout=max(per_timeout, 15.0))
             else:
                 res = search(source, "a", 1, timeout=per_timeout)
             rows = (res.get("items") or []) if isinstance(res, dict) \
@@ -1214,7 +1312,8 @@ def health_probe(keys: list[str] | None = None, *,
             if rows:
                 return index, {"key": key, "name": source["name"],
                                "ok": True, "ms": ms,
-                               "count": len(rows), "error": "",
+                               "count": len(rows), "error": "", "reason": "",
+                               "installed": True,
                                "transient": False, **_flags(key)}, None
             # 0 条算不健康（与 guoapp 一致）：_call 已按调用成功
             # 记了健康，这里覆盖为失败，ai_adult 冷却/一键停用
@@ -1224,13 +1323,16 @@ def health_probe(keys: list[str] | None = None, *,
                            "home" if engine == "guoapp" else "search")
             return index, {"key": key, "name": source["name"],
                            "ok": False, "ms": ms,
-                           "count": 0, "error": err,
+                           "count": 0, "error": err, "reason": "空数据",
+                           "installed": True,
                            "transient": False, **_flags(key)}, None
         except (ValueError, OSError, RuntimeError, KeyError, TypeError) as exc:
             _log.debug("idj health probe failed: %s", key, exc_info=True)
             return index, {"key": key, "name": source["name"], "ok": False,
                            "ms": int((time.monotonic() - t0) * 1000),
                            "count": 0, "error": str(exc)[:160],
+                           "reason": failure_reason(str(exc)),
+                           "installed": True,
                            # 队列拥堵/超时是调度问题不是插件坏：
                            # 健康失败自动删除时跳过这类，避免误删好源。
                            "transient": _is_transient_sidecar_error(exc),
@@ -1238,7 +1340,7 @@ def health_probe(keys: list[str] | None = None, *,
 
     outcomes: dict[int, tuple] = {}
     done = 0
-    with ThreadPoolExecutor(max_workers=min(2, len(want)),  # 修 bug「健康探测占满sidecar前台无余量」：4路=占满sidecar池，前台打开/播放无进程可用；2路留一半给前台
+    with ThreadPoolExecutor(max_workers=probe_workers(len(want)),
                             thread_name_prefix="idj-probe") as ex:
         futures = [ex.submit(_one, i, k) for i, k in enumerate(want)]
         for fut in as_completed(futures):
@@ -1255,10 +1357,12 @@ def health_probe(keys: list[str] | None = None, *,
         if skipped_detail is not None:
             skipped.append(skipped_detail["key"])
             skipped_details.append(skipped_detail)
+    flush_health()  # 延时/失败原因立即落盘，重启后排序不丢
     return {"results": results, "skipped": skipped,
             "skipped_details": skipped_details,
             "ok_count": sum(1 for r in results if r["ok"]),
             "fail_count": sum(1 for r in results if not r["ok"])}
+
 
 def _site(source: dict) -> dict:
     """providers source → sidecar site（脚本就绪性检查）。"""

@@ -36,7 +36,7 @@ class UnifiedSubInstallTests(unittest.TestCase):
     def test_unified_list_controls(self):
         for token in ("function subRows()", "function renderSubInstall()",
                       "subHealthOne(this,", "subStandalone(this,",
-                      "测健康", "独立库", "勾选安装",
+                      "测延时", "独立库", "勾选安装",
                       "renderSubBanner", "可更新到"):
             self.assertIn(token, HTML)
 

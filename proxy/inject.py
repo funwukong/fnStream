@@ -31,7 +31,7 @@ _log = get_logger("inject")
 _IMG_PREFIX = "/online/"
 
 
-def _poster(url: str) -> str:
+def _poster(url: str, candidates=None) -> str:
     """在线资源海报 URL → 上游同款 /online/<token>.jpg。
 
     App 端用这个前缀能直接向插件取图；sys/img 前缀的在线海报地址在
@@ -40,6 +40,18 @@ def _poster(url: str) -> str:
     if not url:
         return ""
     if url.startswith("http"):
+        cands = []
+        for c in (candidates or []):
+            c = str(c or "").strip()
+            if c.startswith("http") and c != url and c not in cands:
+                cands.append(c)
+        if cands:
+            import json as _json
+            payload = {"u": url, "c": cands[:3]}
+            tok = _b64.urlsafe_b64encode(
+                _json.dumps(payload, ensure_ascii=False).encode()
+            ).decode().rstrip("=")
+            return _IMG_PREFIX + tok + ".jpg"
         tok = _b64.urlsafe_b64encode(url.encode()).decode().rstrip("=")
         return _IMG_PREFIX + tok + ".jpg"
     if url.startswith("/online/"):
@@ -62,7 +74,8 @@ def _backdrop(url: str) -> str:
 
 
 def _poster_badged(url: str, pan_label: str = "",
-                   health_grade: int | None = None) -> str:
+                   health_grade: int | None = None,
+                   candidates=None) -> str:
     """带角标的海报：token 编码 JSON{u:图床, p:网盘名, h:健康等级}。
 
     无任何角标时退化为普通 _poster（保持与旧缓存/旧链接兼容）。"""
@@ -71,9 +84,14 @@ def _poster_badged(url: str, pan_label: str = "",
     if not url.startswith("http"):
         return url
     if not pan_label and health_grade is None:
-        return _poster(url)
+        return _poster(url, candidates)
     import json as _json
     payload = {"u": url}
+    cands = [str(c).strip() for c in (candidates or [])
+             if str(c or "").strip().startswith("http")
+             and str(c).strip() != url]
+    if cands:
+        payload["c"] = list(dict.fromkeys(cands))[:3]
     if pan_label:
         payload["p"] = pan_label
     if health_grade is not None:
@@ -160,6 +178,7 @@ def brief_of(t: providers.OnlineTitle) -> dict:
         "type_name": t.type_name,
         "year": t.year,
         "poster": t.poster,
+        "poster_candidates": list(getattr(t, "poster_candidates", []) or []),
         "overview": t.overview,
         "remarks": t.remarks,
         "score": t.score,
@@ -281,8 +300,9 @@ def _poster_for_brief(b: dict) -> str:
 
     优先用 brief 上预算好的 _pan/_health；否则实时调用注入的角标提供者。"""
     cover = _f(b, "poster")
+    cands = b.get("poster_candidates") or []
     if not cover.startswith("http"):
-        return _poster(cover)
+        return _poster(cover, cands)
     pan, hg = _f(b, "_pan"), b.get("_health")
     if (not pan) and hg is None and _badge_provider is not None:
         try:
@@ -291,8 +311,9 @@ def _poster_for_brief(b: dict) -> str:
             _log.debug("_poster_for_brief failed", exc_info=True)
             pan, hg = "", None
     if pan or hg is not None:
-        return _poster_badged(cover, pan, hg if isinstance(hg, int) else None)
-    return _poster(cover)
+        return _poster_badged(cover, pan, hg if isinstance(hg, int) else None,
+                              candidates=cands)
+    return _poster(cover, cands)
 
 
 def search_item(b: dict) -> dict:
@@ -373,8 +394,8 @@ def detail_item(b: dict) -> dict:
         "title": title,
         "logos": "",
         "original_title": "",
-        "backdrops": _poster(_f(b, "poster")),
-        "posters": _poster(_f(b, "poster")),
+        "backdrops": _poster(_f(b, "poster"), b.get("poster_candidates")),
+        "posters": _poster(_f(b, "poster"), b.get("poster_candidates")),
         "poster_width": 0,
         "poster_height": 0,
         "vote_average": _f(b, "score", "0") or "0",

@@ -1582,6 +1582,17 @@ async def ext_set_config(request: Request):
                 "updater_include_prerelease"):
         if _bk in patch:
             patch[_bk] = bool(patch[_bk])
+    if "tmdb_api_key" in patch:
+        _k = str(patch["tmdb_api_key"] or "").strip()
+        if _k:
+            patch["tmdb_api_key"] = _k
+            # 保存非空 Key 自动启用（填了 Key 还要再开开关是
+            # 「补全没生效」主因）；同请求显式关则尊重显式值。
+            if "tmdb_enabled" not in patch:
+                patch["tmdb_enabled"] = True
+        else:
+            # Key 框不回填，空提交不覆盖已存 Key。
+            patch.pop("tmdb_api_key", None)
     if "tmdb_language" in patch:
         patch["tmdb_language"] = str(patch["tmdb_language"] or "zh-CN").strip()[:16] or "zh-CN"
     if "tmdb_timeout" in patch:
@@ -1792,6 +1803,19 @@ async def ext_set_config(request: Request):
     _ignored = sorted({k for k in body.keys() if k not in allowed and k != "sources"}
                       | set(_dropped))
     _save_result = config.save(patch)
+    if sources_changed:
+        # 资源站页启停 idj/guoapp 已装源：同步 registry 启用位与
+        # 「新」标记，避免与订阅安装列表状态分叉（两处管理同一批源）。
+        try:
+            import idj as _idjmod
+            for _sid, _row in cur.items():
+                if str(_row.get("kind") or "") == "idj":
+                    _idjmod.set_remote_enabled(
+                        str(_row.get("_script_key") or str(_sid)[4:]),
+                        bool(_row.get("enabled")))
+            _sync_guoapp_live_source()
+        except (ImportError, OSError, RuntimeError):
+            _log.debug("config sources idj sync failed", exc_info=True)
     if isinstance(_save_result, dict):
         _ignored = sorted(set(_ignored) | set(_save_result.get("ignored") or []))
     _agg_cache_clear()
@@ -2264,6 +2288,21 @@ async def ext_source_test(request: Request):
             return JSONResponse({"code": 404, "msg": "源不存在"}, status_code=404)
         api = src["api"]
     keyword = (body.get("keyword") or "庆余年").strip()
+    # >>> PRIVATE:IDJ
+    # 资源站页测 idj/guoapp 已装源：走插件健康检测（search/home），
+    # 不能拿 idj:// 地址当 CMS 接口探（必失败误报）。失败不删除。
+    if src and str(src.get("kind") or "") == "idj":
+        import idj as _idjmod
+        key = str(src.get("_script_key") or str(sid or "")[4:])
+        probe = await asyncio.to_thread(_idjmod.health_probe, [key])
+        row = (probe.get("results") or [{}])[0]
+        return {"code": 0, "msg": "", "data": {
+            "id": sid, "ok": bool(row.get("ok")),
+            "elapsed_ms": int(row.get("ms") or 0),
+            "count": int(row.get("count") or 0),
+            "error": str(row.get("error") or ""),
+            "reason": str(row.get("reason") or "")}}
+    # <<< PRIVATE:IDJ
     # >>> PRIVATE:DDUO
     if features.DDUO:
         xsrc = next((s for s in config.all_sources() if s.get("xsrc")
@@ -2284,6 +2323,23 @@ async def ext_source_test_all(request: Request):
 
     async def one(s):
         async with sem:
+            # >>> PRIVATE:IDJ
+            if str(s.get("kind") or "") == "idj":
+                import idj as _idjmod
+                key = str(s.get("_script_key") or str(s["id"])[4:])
+                probe = await asyncio.to_thread(
+                    _idjmod.health_probe, [key])
+                row = (probe.get("results") or [{}])[0]
+                r = {"ok": bool(row.get("ok")),
+                     "elapsed_ms": int(row.get("ms") or 0),
+                     "count": int(row.get("count") or 0),
+                     "error": str(row.get("error") or ""),
+                     "reason": str(row.get("reason") or "")}
+                r.update(id=s["id"], name=s["name"],
+                         enabled=bool(s.get("enabled")),
+                         builtin=bool(s.get("builtin")))
+                return r
+            # <<< PRIVATE:IDJ
             r = await providers.probe_source(s["api"], source=s)
             # >>> PRIVATE:DDUO
             if features.DDUO and s.get("xsrc"):
@@ -2725,7 +2781,55 @@ async def _delete_failed_probe_results(result: dict) -> dict:
                 retained_count=len(retained))
 
 
-async def _run_idj_probe(keys, status, delete_failed: bool = False):
+_FAILED_RETEST_DELAY_S = 600.0
+
+
+def _schedule_failed_retest(keys, delay: float | None = None) -> int:
+    """失败源 10 分钟后自动复测一次（恢复后排序自动排回前面）。
+
+    同 key 已有待复测不重复排；复测只探测不删除。进程重启后
+    health.json 里的 next_retest_at 仍在，下次一键测试会重新排。
+    """
+    keys = [str(k) for k in (keys or []) if str(k or "")]
+    if not keys:
+        return 0
+    try:
+        from app import app, _managed_task
+    except ImportError:
+        _log.debug("failed retest schedule unavailable", exc_info=True)
+        return 0
+    pending = getattr(app.state, "failed_retest_pending", None)
+    if pending is None:
+        pending = set()
+        app.state.failed_retest_pending = pending
+    todo = [k for k in keys if k not in pending]
+    if not todo:
+        return 0
+    pending.update(todo)
+    wait = _FAILED_RETEST_DELAY_S if delay is None else float(delay)
+
+    async def _retest():
+        try:
+            await asyncio.sleep(wait)
+            import idj as _idjmod
+            result = await asyncio.to_thread(
+                _idjmod.health_probe, todo, budget=300.0)
+            _log.info("失败源自动复测完成: 正常 %d 失败 %d（%s）",
+                      result.get("ok_count", 0),
+                      result.get("fail_count", 0), "、".join(todo))
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 复测失败只记日志不影响前台
+            _log.debug("failed retest run failed", exc_info=True)
+        finally:
+            pending.difference_update(todo)
+
+    _managed_task(_retest(), name="idj-failed-retest")
+    return len(todo)
+
+
+async def _run_idj_probe(keys, status, delete_failed: bool = False,
+                         include_uninstalled: bool = False):
     import idj as idjmod
     loop = asyncio.get_running_loop()
     stop = threading.Event()
@@ -2739,23 +2843,48 @@ async def _run_idj_probe(keys, status, delete_failed: bool = False):
             loop.call_soon_threadsafe(update, done, total)
 
     try:
-        # 健康测试默认删真失败（delete_failed）：给足预算探完全部
-        # 已装源；显式 delete_failed=false 的诊断探测保持 90s 且
-        # 不删除。跳过（预算/取消）的源不删除。
-        result = await asyncio.to_thread(
-            idjmod.health_probe, keys, progress=progress, stop=stop,
-            budget=600.0 if delete_failed else 90.0)
+        # 一键测试（keys 空）：idj+guoapp 已装全测，并行测未安装
+        # guoapp 目录模块（manifest 可达，不安装）；默认不删除
+        # （2026-12-17 池田改口径：失败排最后不删除），仅显式
+        # delete_failed=true 走旧自动删除。预算给足探完全部。
+        budget = 600.0 if not keys else 180.0
+        if include_uninstalled and not keys:
+            import guoapp as _guo
+            result, catalog = await asyncio.gather(
+                asyncio.to_thread(idjmod.health_probe, keys,
+                                  progress=progress, stop=stop,
+                                  budget=budget),
+                asyncio.to_thread(_guo.catalog_probe))
+            result = dict(result)
+            result["results"] = list(result.get("results") or []) + \
+                list(catalog.get("results") or [])
+            result["ok_count"] = result.get("ok_count", 0) + \
+                catalog.get("ok_count", 0)
+            result["fail_count"] = result.get("fail_count", 0) + \
+                catalog.get("fail_count", 0)
+            result["uninstalled_count"] = len(catalog.get("results") or [])
+        else:
+            result = await asyncio.to_thread(
+                idjmod.health_probe, keys, progress=progress, stop=stop,
+                budget=budget)
         done = result["ok_count"] + result["fail_count"]
         skipped = len(result["skipped"])
         status.update(state="completed", done=done, total=done + skipped,
                       ok_count=result["ok_count"], fail_count=result["fail_count"],
-                      skipped_count=skipped)
+                      skipped_count=skipped,
+                      uninstalled_count=result.get("uninstalled_count", 0))
         if delete_failed:
             result = await _delete_failed_probe_results(result)
             status.update(deleted_count=result["deleted_count"],
                           deleted=result["deleted"],
                           retained=result["retained"],
                           retained_count=result["retained_count"])
+        # 失败已装源排自动复测（10 分钟后一次，恢复排回前面）。
+        failed_keys = [str(r.get("key") or "")
+                       for r in (result.get("results") or [])
+                       if not r.get("ok") and r.get("key")
+                       and not r.get("deleted")]
+        status["retest_scheduled"] = _schedule_failed_retest(failed_keys)
         return result
     except asyncio.CancelledError:
         status["state"] = "cancelled"
@@ -2768,27 +2897,33 @@ async def _run_idj_probe(keys, status, delete_failed: bool = False):
 
 @admin_router.post("/v/api/ext/idj/health-probe")
 async def ext_idj_health_probe(request: Request):
-    """健康探测：单独测与一键测试同口径，真失败自动删除。
+    """健康探测：单独测与一键测试同口径，默认不删除。
 
-    默认 delete_failed=True（拥堵/超时、未启用、未装、跳过不删，
-    见 _delete_failed_probe_results）；显式传 false 只探测不删除
-    （诊断逃生口）。background=true 异步跑并轮询 status。
+    2026-12-17 池田改口径：失败排最后不删除（覆盖此前真失败
+    自动删除）；仅显式 delete_failed=true 才走旧删除判定。
+    include_uninstalled=true 且一键（keys 空）时并行测未安装
+    guoapp 目录模块。background=true 异步跑并轮询 status。
     """
     from app import app, _managed_task
     body = await request.json() or {}
     keys = [str(k) for k in (body.get("keys") or []) if str(k or "")] or None
-    delete_failed = body.get("delete_failed") is not False
+    delete_failed = body.get("delete_failed") is True
+    include_uninstalled = body.get("include_uninstalled") is True
     task = getattr(app.state, "idj_probe_task", None)
     if task is None or task.done():
         status = {"state": "running", "done": 0, "total": 0}
         app.state.idj_probe_status = status
         app.state.idj_probe_keys = keys
         app.state.idj_probe_delete = delete_failed
-        task = _managed_task(_run_idj_probe(keys, status, delete_failed),
-                             name="idj-health-probe")
+        app.state.idj_probe_uninstalled = include_uninstalled
+        task = _managed_task(
+            _run_idj_probe(keys, status, delete_failed,
+                           include_uninstalled),
+            name="idj-health-probe")
         app.state.idj_probe_task = task
     elif app.state.idj_probe_keys != keys or \
-            bool(getattr(app.state, "idj_probe_delete", False)) != delete_failed:
+            bool(getattr(app.state, "idj_probe_delete", False)) != delete_failed or \
+            bool(getattr(app.state, "idj_probe_uninstalled", False)) != include_uninstalled:
         return JSONResponse({"code": 409, "msg": "另一批插件正在探测"}, status_code=409)
     data = _probe_snapshot() if body.get("background") is True else await asyncio.shield(task)
     return {"code": 0, "msg": "", "data": data}
@@ -2923,26 +3058,30 @@ async def ext_guoapp_check_updates():
     return {"code": 0, "msg": "", "data": data}
 
 
-async def _run_guoapp_probe(ids, delete_failed: bool = True):
+async def _run_guoapp_probe(ids, delete_failed: bool = False):
     import guoapp as _guo
     result = await asyncio.to_thread(_guo.health_probe, ids)
     if delete_failed:
         result = await _delete_failed_probe_results(result)
+    failed_keys = [str(r.get("key") or "")
+                   for r in (result.get("results") or [])
+                   if not r.get("ok") and r.get("key")
+                   and not r.get("deleted")]
+    result = dict(result)
+    result["retest_scheduled"] = _schedule_failed_retest(failed_keys)
     return result
 
 
 @admin_router.post("/v/api/ext/guoapp/health-probe")
 async def ext_guoapp_health_probe(request: Request):
-    """已装 guoapp 模块健康检测（逐个跑 home；结果与 idj 健康探测同存）。
+    """guoapp 健康检测：已装跑 home，未装测 manifest 可达（不安装）。
 
-    body.ids 可指定模块，空则检测全部已装。同步等待返回逐个结果
-    （ok/耗时/home 条数/失败原因），模块多时较慢，前端有进度文案。
-    与 idj 同口径默认删真失败（拥堵/超时、未启用、未装、跳过不删）；
-    显式 delete_failed=false 只探测不删除。
+    body.ids 可指定模块，空则检测全部已装。与 idj 同口径默认
+    不删除（失败排最后）；仅显式 delete_failed=true 走旧删除。
     """
     body = await request.json() or {}
     ids = [str(x) for x in (body.get("ids") or []) if str(x or "")] or None
-    delete_failed = body.get("delete_failed") is not False
+    delete_failed = body.get("delete_failed") is True
     from app import app, _managed_task
     # 单飞：同批 ids+删除口径并发请求合并到同一探测任务（日志中
     # 重复点击叠加多轮全量探测）；不同批次在跑时回 409。
@@ -2954,7 +3093,7 @@ async def ext_guoapp_health_probe(request: Request):
                              name="guoapp-health-probe")
         app.state.guoapp_probe_task = task
     elif getattr(app.state, "guoapp_probe_ids", None) != ids or \
-            bool(getattr(app.state, "guoapp_probe_delete", True)) \
+            bool(getattr(app.state, "guoapp_probe_delete", False)) \
             != delete_failed:
         return JSONResponse({"code": 409, "msg": "另一批模块正在检测"},
                             status_code=409)
@@ -2966,6 +3105,69 @@ async def ext_guoapp_health_probe(request: Request):
             {"code": 502, "msg": f"guoapp 健康检测失败：{exc}"},
             status_code=502)
     return {"code": 0, "msg": "", "data": data}
+
+
+@admin_router.post("/v/api/ext/sub/bulk")
+async def ext_sub_bulk(request: Request):
+    """订阅安装列表批量操作：启用/停用/删除/设独立库/取消独立库。
+
+    items=[{kind:"idj"|"guoapp", key, guo_id}]，只作用已安装项；
+    未安装项计入 failed 明示，不静默。删除同步清缓存（同手动删）。
+    """
+    body = await request.json() or {}
+    action = str(body.get("action") or "")
+    items = [x for x in (body.get("items") or []) if isinstance(x, dict)]
+    if action not in ("enable", "disable", "delete",
+                      "standalone", "unstandalone"):
+        return JSONResponse({"code": 400, "msg": "未知批量操作"},
+                            status_code=400)
+    import guoapp as _guo
+    import idj as _idjmod
+    done, failed, deleted_keys = 0, [], []
+    for item in items:
+        kind = str(item.get("kind") or "idj")
+        key = str(item.get("key") or "")
+        guo_id = str(item.get("guo_id") or "")
+        name = str(item.get("name") or guo_id or key)
+        try:
+            if action in ("enable", "disable"):
+                on = action == "enable"
+                ok = (_guo.set_enabled(guo_id, on)
+                      if kind == "guoapp" and guo_id
+                      else _idjmod.set_remote_enabled(key, on))
+            elif action == "delete":
+                if kind == "guoapp" and guo_id:
+                    key = str((_guo._installed().get(guo_id) or {})
+                              .get("key") or key)
+                    ok = _guo.uninstall(guo_id)
+                else:
+                    ok = _idjmod.remove_remote(key)
+                if ok and key:
+                    deleted_keys.append(key)
+            else:  # standalone / unstandalone
+                if not key:
+                    ok = False
+                else:
+                    on = action == "standalone"
+                    ok, _info = cfgmod.config.set_standalone(
+                        "idj-" + key, on)
+                    if ok and on:  # 设独立库自动启用（同单项口径）
+                        _idjmod.set_remote_enabled(key, True)
+            if ok:
+                done += 1
+            else:
+                failed.append({"name": name, "error": "未安装或操作失败"})
+        except (OSError, RuntimeError, ValueError, TypeError) as exc:
+            _log.debug("sub bulk failed: %s %s", action, name,
+                       exc_info=True)
+            failed.append({"name": name, "error": str(exc)[:120]})
+    if deleted_keys:
+        _forget_deleted_idj_sources(deleted_keys)
+    _sync_guoapp_live_source()
+    from app import _schedule_routes_refresh  # noqa: E402
+    _schedule_routes_refresh()
+    return {"code": 0, "msg": "", "data": {
+        "action": action, "done": done, "failed": failed}}
 
 
 # <<< PRIVATE:IDJ
@@ -3389,11 +3591,20 @@ async def ext_adfilter_status():
     st = _adf.stats()
     st["dynamic"] = _adf._dynamic_enabled()
     st["sps"] = _adf.sps_enabled()
-    # 附带各规则组的名称/域名，便于管理页展示
+    # 附带各规则组的名称/域名，便于管理页展示。必须给生效规则
+    # （内置+本地订阅合并）：此前只给本地 _load_rules()，没导入过
+    # 订阅规则时管理页显示「尚无规则」，用户以为去广告规则没了，
+    # 实际内置 18 组仍在生效（修 bug「去广告规则入口消失」）。
+    _local_sigs = {(tuple(sorted(g.get("hosts") or [])),
+                    tuple(g.get("regex") or []))
+                   for g in _adf._load_rules()}
     st["groups"] = [{"name": g.get("name", ""),
                      "hosts": g.get("hosts", []),
-                     "regex": len(g.get("regex", []))}
-                    for g in _adf._load_rules()]
+                     "regex": len(g.get("regex", [])),
+                     "source": ("订阅" if (tuple(sorted(g.get("hosts") or [])),
+                                           tuple(g.get("regex") or []))
+                                in _local_sigs else "内置")}
+                    for g in _adf.effective_rules()]
     return {"code": 0, "msg": "", "data": st}
 
 

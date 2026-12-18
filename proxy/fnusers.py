@@ -217,7 +217,13 @@ def identity_health() -> dict:
 
 
 def list_users() -> list[dict]:
-    """列出官方媒体库账号，供管理页授权（只读）。"""
+    """列出官方媒体库账号，供管理页授权（只读）。
+
+    只列 status=1 的正常账号：飞牛删除/停用账号后行仍留在 user 表
+    （status 置非 1），不过滤会在管理页授权列表里继续显示已删除账户。
+    调用方只有管理页账号列表与 identity_health 计数，均不需要已删除
+    账户（无恢复/审计路径依赖），故在 SQL 层过滤。
+    """
     d = _db_dir()
     if not d:
         return []
@@ -225,7 +231,8 @@ def list_users() -> list[dict]:
         with _ro_connect(os.path.join(d, "trimmedia.db")) as c:
             rows = c.execute(
                 "SELECT guid,username,is_admin,status FROM user "
-                "WHERE guid<>'default-user-template' ORDER BY is_admin DESC, username"
+                "WHERE guid<>'default-user-template' AND status=1 "
+                "ORDER BY is_admin DESC, username"
             ).fetchall()
         return [{"guid": r["guid"], "name": r["username"] or r["guid"][:8],
                  "is_admin": bool(r["is_admin"]), "status": r["status"]} for r in rows]

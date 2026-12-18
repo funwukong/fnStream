@@ -964,6 +964,16 @@ def _line_choices(target: dict, *, include_pansou: bool = True) -> list[dict]:
         if t.get("line") == PANSOU_LINE:
             continue
         provider = t["line"].split("::", 1)[0]
+        # idj 同源双清晰度线（4K/1080P）不能按 provider 去重吃掉
+        # 一条：菜单按线名保留、label 显示清晰度线名；CMS 同站
+        # 多线仍按 provider 只留一条。
+        if t.get("idj"):
+            name = t["line"].split("::", 1)[-1] or provider
+            if (provider, name) in seen_provider:
+                continue
+            seen_provider.add((provider, name))
+            out.append({**t, "label": name})
+            continue
         name = _PROVIDER_CN.get(provider, provider)
         if provider in seen_provider:
             continue
@@ -2697,6 +2707,10 @@ async def _resolve_idj_uncached(picked: dict,
     try:
         import idj as _idjmod
         flag = str(picked.get("line") or picked.get("play_from") or "").strip()
+        # 合并 brief 线名带「源::1080P」前缀，传插件必须剥成裸线名，
+        # 否则插件不命中、选 1080P 也播默认 4K。
+        if "::" in flag:
+            flag = flag.rsplit("::", 1)[-1].strip()
         res = await asyncio.to_thread(
             _idjmod.play, source, vid, flag,
             str(picked.get("series_id") or ""), timeout)

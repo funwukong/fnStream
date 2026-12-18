@@ -273,6 +273,9 @@ class OnlineTitle:
     # 苹果 CMS 分类 id（vod 的 type_id；_map_vod 保留，聚合搜索用它反查
     # 该源的分类路由，见 catalog.cat_for_source_type）。非 CMS 源为空。
     type_id: str = ""
+    # 海报候选链（主图在 poster，候选含主图+同名他源图/台标兜底）：
+    # 主图抓取失败时海报代理依次试下一候选，不整墙占位。
+    poster_candidates: list = field(default_factory=list)
 
     @property
     def online_id(self) -> str:
@@ -1926,6 +1929,7 @@ def _build_zhibo_titles(_zb) -> list[OnlineTitle]:
             type_name="直播电视剧", year="", area=section,
             updated="", remarks=remarks, score="",
             poster=str(row.get("logo") or ""),
+            poster_candidates=list(row.get("logo_candidates") or []),
             overview=_zb.overview_of(row), actor="", director="",
             sources={"直播线路": eps}, duration=0,
             locator={"kind": "zhibo", "source_id": "zhibo",

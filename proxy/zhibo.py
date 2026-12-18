@@ -1019,7 +1019,17 @@ def _meta_key(name: str) -> str:
     只做精确归一匹配，不做模糊/子串——匹配不准宁缺勿错，
     防张冠李戴（北京卫视≠北京台靠 canonical_name 本身区分）。
     """
-    return _clean_name(canonical_name(str(name or "")))
+    key = _clean_name(canonical_name(str(name or "")))
+    # 澳門/HOY 别名小表（繁简与写法差异，精确映射防张冠李戴）：
+    # 索引与查询同走此键，两边写法 converge 到同一键。
+    for trad, simp in (("澳門", "澳门"), ("蓮", "莲"), ("視", "视"),
+                       ("體", "体"), ("資訊", "资讯"), ("綜", "综"),
+                       ("廣", "广"), ("東", "东"), ("臺", "台"),
+                       ("灣", "湾"), ("鳳", "凤"), ("衛", "卫")):
+        key = key.replace(trad, simp)
+    if key.startswith("HOYTV"):
+        key = "HOY" + key[5:]
+    return key
 
 
 def _parse_logo_index(text: str) -> dict:
@@ -1625,6 +1635,9 @@ def refresh_subscriptions(fetcher=None, only_id: str = "",
     return result
 
 
+_LOGO_PREWARM_LAST = 0.0
+
+
 def _schedule_logo_prewarm() -> None:
     """取首屏（可见频道序前 N 个带台标者）台标，交 poster_proxy 预热。
 
@@ -1632,6 +1645,11 @@ def _schedule_logo_prewarm() -> None:
     过滤）；只收集地址不抓图，抓取限量/单飞/防图床压力在
     poster_proxy.schedule_logo_prewarm。异常只记日志，不影响刷新。
     """
+    global _LOGO_PREWARM_LAST
+    now = time.time()
+    if now - _LOGO_PREWARM_LAST < 60:
+        return
+    _LOGO_PREWARM_LAST = now
     try:
         import poster_proxy
         limit = poster_proxy.LOGO_PREWARM_LIMIT
@@ -2003,11 +2021,14 @@ def _pool_snapshot() -> dict:
             row["_visible"] = _channel_visible(row)
             # 修 bug「电视直播库无台标」：订阅没给 tvg-logo 的频道
             # 按台名精确匹配兜底索引补台标（源里有的不覆盖）。
+            fallback = _logo_fallback_url(str(row.get("name") or ""))
             if not str(row.get("logo") or "").strip():
-                fallback = _logo_fallback_url(str(row.get("name") or ""))
                 if fallback:
                     row["logo"] = fallback
                     row["_logo_fallback"] = True
+            elif fallback and fallback != row.get("logo"):
+                # 订阅台标死链时海报代理依次试 myTVlogo 兜底。
+                row["logo_candidates"] = [row["logo"], fallback]
         snap = {"key": key, "rows": tuple(pool),
                 "stats": _pool_stats(pool)}
         with _LOCK:
@@ -2188,6 +2209,8 @@ def status() -> dict:
     }
 
 def _reset_for_test() -> None:
+    global _LOGO_PREWARM_LAST
+    _LOGO_PREWARM_LAST = 0.0
     if _REFRESH_LOCK.locked():
         _REFRESH_LOCK.release()
     with _LOCK:

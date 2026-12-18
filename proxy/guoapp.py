@@ -235,7 +235,12 @@ def _installed() -> dict[str, dict]:
             "enabled": bool(row.get("enabled", r.get("enabled"))),
             "config_present": bool(row),
             "standalone": bool(row.get("standalone")),
-            "adult": bool(site.get("adult")),
+            # 内容判定：manifest 显式 adult 为准（显式 false 不被
+            # 目录/旧 site 标记误标 18+），无显式标记才看 site。
+            "adult": (bool((site.get("guoapp_manifest") or {}).get("adult"))
+                      if isinstance(site.get("guoapp_manifest"), dict)
+                      and "adult" in site["guoapp_manifest"]
+                      else bool(site.get("adult"))),
             "sub_url": str(site.get("guoapp_sub") or ""),
             "sha256_main": str(site.get("guoapp_sha256_main") or ""),
             "last_update": str(site.get("guoapp_last_update") or ""),
@@ -290,6 +295,99 @@ def sync_live_source(*, refresh: bool = False) -> dict:
                 "error": str(exc)[:200]}
 
 
+def _catalog_health_path() -> str:
+    return os.path.join(_STATE_DIR, "catalog_health.json")
+
+
+def catalog_health() -> dict:
+    """未安装模块检测结果（manifest 可达/延时/失败原因），落盘重启不丢。"""
+    try:
+        data = json.loads(Path(_catalog_health_path()).read_text(
+            encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        _log.debug("guoapp catalog health read failed", exc_info=True)
+        return {}
+
+
+def _save_catalog_health(rows: dict) -> None:
+    if not rows:
+        return
+    with _LOCK:
+        data = catalog_health()
+        data.update(rows)
+        Path(_STATE_DIR).mkdir(parents=True, exist_ok=True)
+        tmp = Path(_catalog_health_path()).with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1),
+                       encoding="utf-8")
+        tmp.replace(Path(_catalog_health_path()))
+
+
+def _probe_catalog_entry(entry: dict, timeout: float = 8.0) -> dict:
+    """未安装模块检测：拉 manifest 并解析（不安装、不运行模块代码）。
+
+    延时=manifest 拉取耗时；失败原因归类超时/403/解析失败/其它。
+    这只证明模块文件可达，不证明装上后 home 能出数据，管理台
+    文案如实标注「未装·文件可达」。
+    """
+    t0 = time.monotonic()
+    base = {"id": entry["id"], "key": "", "name": entry["name"],
+            "installed": False, "enabled": False, "standalone": False}
+    try:
+        raw = _idj._download_bytes(entry["manifest_url"], timeout=timeout)
+        manifest = _idj._loads_json(raw.decode("utf-8", "replace"),
+                                    "guoapp manifest")
+        if not isinstance(manifest, dict):
+            raise ValueError("manifest 不是合法 JSON 对象")
+        return {**base, "ok": True,
+                "ms": int((time.monotonic() - t0) * 1000),
+                "count": 0, "error": "", "reason": "",
+                "transient": False}
+    except (ValueError, OSError, RuntimeError, httpx.HTTPError) as exc:
+        _log.debug("guoapp catalog probe failed: %s", entry["id"],
+                   exc_info=True)
+        err = str(exc)[:200]
+        return {**base, "ok": False,
+                "ms": int((time.monotonic() - t0) * 1000),
+                "count": 0, "error": err,
+                "reason": _idj.failure_reason(err),
+                "transient": _idj._is_transient_sidecar_error(exc)}
+
+
+def catalog_probe(module_ids: list[str] | None = None, *,
+                  timeout: float = 8.0, progress=None) -> dict:
+    """检测未安装 guoapp 模块（8 路并发拉 manifest，不安装不运行）。"""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    cat = _read_catalog()
+    installed = _installed()
+    entries = [m for m in _catalog_modules(cat)
+               if m["id"] not in installed
+               and (not module_ids or m["id"] in set(module_ids))]
+    if not entries:
+        return {"results": [], "skipped": [], "skipped_details": [],
+                "ok_count": 0, "fail_count": 0}
+    outcomes: dict[int, dict] = {}
+    done = 0
+    with ThreadPoolExecutor(max_workers=min(8, len(entries)),
+                            thread_name_prefix="guo-catalog-probe") as ex:
+        futs = {ex.submit(_probe_catalog_entry, e, timeout): i
+                for i, e in enumerate(entries)}
+        for fut in as_completed(futs):
+            outcomes[futs[fut]] = fut.result()
+            done += 1
+            if progress:
+                progress(done, len(entries))
+    results = [outcomes[i] for i in range(len(entries))]
+    _save_catalog_health({
+        r["id"]: {"ok": r["ok"], "ms": r["ms"], "at": int(time.time()),
+                  "error": r["error"], "reason": r["reason"],
+                  "method": "manifest", "installed": False}
+        for r in results})
+    return {"results": results, "skipped": [], "skipped_details": [],
+            "ok_count": sum(1 for r in results if r["ok"]),
+            "fail_count": sum(1 for r in results if not r["ok"])}
+
+
 def status() -> dict:
     live_source = sync_live_source()
     cat = _read_catalog()
@@ -298,6 +396,7 @@ def status() -> dict:
     # registry，idj「健康探测」本来就覆盖它们）；这里带出来供
     # guoapp 卡片直接显示，不用去 idj 列表里找。
     health = _idj.health_snapshot()
+    cat_health = catalog_health()
     for inst in installed.values():
         inst["health"] = health.get(inst["key"]) or None
     modules = []
@@ -305,11 +404,16 @@ def status() -> dict:
         inst = installed.get(m["id"])
         row = dict(m)
         row["installed"] = bool(inst)
+        if inst:
+            # 已装模块 adult 按内容（manifest）判定，不用目录标注，
+            # 非成人模块不在管理台/独立库带 18+ 标记。
+            row["adult"] = bool(inst.get("adult"))
         row["installed_version"] = inst["version"] if inst else ""
         row["enabled"] = bool(inst and inst["enabled"])
         row["standalone"] = bool(inst and inst.get("standalone"))
         row["key"] = inst["key"] if inst else ""
-        row["health"] = inst["health"] if inst else None
+        row["health"] = inst["health"] if inst else (
+            cat_health.get(m["id"]) or None)
         row["update_available"] = bool(inst) and _is_newer(m, inst)
         row["live_library"] = bool(
             m["id"] == LIVE_MODULE_ID and live_source.get("registered"))
@@ -444,6 +548,8 @@ def _install_entry(entry: dict) -> dict:
         "entry": "main.js",
         "permissions": {"http": hosts},
     }
+    if "adult" in manifest:
+        adapted["adult"] = bool(manifest.get("adult"))
     _sub_name = str((_read_catalog().get("subs") or {}).get(
         entry["sub_url"], {}).get("name") or "")
     with _LOCK:
@@ -511,8 +617,10 @@ def uninstall(module_id: str) -> bool:
 
 
 def health_probe(module_ids: list[str] | None = None, *,
-                 per_timeout: float = 30.0, budget: float = 300.0) -> dict:
-    """已装 guoapp 模块健康检测：4 路并行跑 home，看能否出数据。
+                 per_timeout: float = 15.0, budget: float = 300.0) -> dict:
+    """guoapp 健康检测：已装跑 home，未装测 manifest 可达（不安装）。
+
+    并发=sidecar 池-1（默认 3 路）；home 超时 15s（旧 30s）。
 
     与 idj 健康探测同一结果存储（_call 自动记 health.json）；
     home 返回 0 条也算不健康。旧注释「sidecar 串行」已过时
@@ -524,6 +632,7 @@ def health_probe(module_ids: list[str] | None = None, *,
     """
     from concurrent.futures import ThreadPoolExecutor, as_completed
     installed = _installed()
+    catalog = {m["id"]: m for m in _catalog_modules(_read_catalog())}
     want = ([str(x) for x in module_ids] if module_ids
             else list(installed.keys()))
     deadline = time.monotonic() + budget
@@ -541,8 +650,17 @@ def health_probe(module_ids: list[str] | None = None, *,
             gate.notify_all()
         inst = installed.get(mid)
         if not inst:
+            entry = catalog.get(mid)
+            if entry:  # 未安装也检测：manifest 可达/延时，不安装不运行
+                result = _probe_catalog_entry(entry)
+                _save_catalog_health({mid: {
+                    "ok": result["ok"], "ms": result["ms"],
+                    "at": int(time.time()), "error": result["error"],
+                    "reason": result["reason"], "method": "manifest",
+                    "installed": False}})
+                return index, result, None
             return index, None, {"key": mid, "id": mid, "name": mid,
-                                 "reason": "未安装，未删除"}
+                                 "reason": "目录里没有，未删除"}
         if time.monotonic() >= deadline:
             return index, None, {"key": inst["key"], "id": mid,
                                  "name": inst["name"],
@@ -561,11 +679,13 @@ def health_probe(module_ids: list[str] | None = None, *,
             if rows:
                 return index, {"id": mid, "name": inst["name"], "ok": True,
                                "ms": ms, "count": len(rows), "error": "",
+                               "reason": "", "installed": True,
                                "transient": False, **flags}, None
             _idj._record_health(inst["key"], False, ms,
                                 "home 无数据（0 条，源站可能拦截或暂无内容）", "home")
             return index, {"id": mid, "name": inst["name"], "ok": False,
                            "ms": ms, "count": 0, "transient": False,
+                           "reason": "空数据", "installed": True,
                            "error": "home 无数据（0 条，源站可能拦截或暂无内容）",
                            **flags}, None
         except (ValueError, OSError, RuntimeError, KeyError, TypeError,
@@ -574,13 +694,15 @@ def health_probe(module_ids: list[str] | None = None, *,
             return index, {"id": mid, "name": inst["name"], "ok": False,
                            "ms": int((time.monotonic() - t0) * 1000),
                            "count": 0, "error": str(exc)[:200],
+                           "reason": _idj.failure_reason(str(exc)),
+                           "installed": True,
                            # 此前 guoapp 探测不标 transient，超时会被
                            # 当真失败误删；与 idj 同判定。
                            "transient": _idj._is_transient_sidecar_error(exc),
                            **flags}, None
 
     outcomes: dict[int, tuple] = {}
-    with ThreadPoolExecutor(max_workers=min(2, len(want)),  # 修 bug「健康探测占满sidecar前台无余量」：4路=占满sidecar池，前台打开/播放无进程可用；2路留一半给前台
+    with ThreadPoolExecutor(max_workers=_idj.probe_workers(len(want)),
                             thread_name_prefix="guoapp-probe") as ex:
         futures = [ex.submit(_one, i, m) for i, m in enumerate(want)]
         for fut in as_completed(futures):
@@ -594,10 +716,12 @@ def health_probe(module_ids: list[str] | None = None, *,
         if skipped_detail is not None:
             skipped.append(skipped_detail["id"])
             skipped_details.append(skipped_detail)
+    _idj.flush_health()
     return {"results": results, "skipped": skipped,
             "skipped_details": skipped_details,
             "ok_count": sum(1 for r in results if r["ok"]),
             "fail_count": sum(1 for r in results if not r["ok"])}
+
 
 def set_enabled(module_id: str, on: bool) -> bool:
     inst = _installed().get(str(module_id))

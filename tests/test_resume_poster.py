@@ -10,7 +10,7 @@ data.item.ts 恒为 0（_base_item 默认 "ts": 0，detail_item 连 ts 键都没
 电影标题记录、_vod_play_info 线路卡）；榜单骨架分支（ts=0）保持原样。
 
 修复 2——海报蓝色卡：_poster_upstream_get 对 429/5xx 重试一次（间隔约
-0.8 秒）；失败占位图改短缓存（max-age=60）；只缓存成功抓到的图的有界
+0.8 秒）；失败占位图改短缓存（max-age=20）；只缓存成功抓到的图的有界
 内存 LRU（条数与总字节双上限，TTL 约 6 小时），不加磁盘缓存。
 
 修复 3——顶部榜单卡：mediadb/list 算榜单卡 poster 时，若该分类的
@@ -234,7 +234,7 @@ class PosterRetryCacheTests(unittest.IsolatedAsyncioTestCase):
 
     def test_fallback_uses_short_cache(self):
         r = appmod._poster_fallback()
-        self.assertEqual(r.headers.get("cache-control"), "max-age=60")
+        self.assertEqual(r.headers.get("cache-control"), "max-age=20")
 
     async def test_success_cached_second_request_no_upstream(self):
         tok = injmod._poster("https://img.test/p.jpg")

@@ -1,4 +1,4 @@
-"""统一订阅安装：智能排序 + 一键测试失败自动删除 + 独立库无数据修复。"""
+"""统一订阅安装：延时排序 + 一键测试不删除 + 独立库无数据修复。"""
 from __future__ import annotations
 
 import asyncio
@@ -13,19 +13,19 @@ sys.path.insert(0, str(ROOT / "proxy"))
 HTML = (ROOT / "proxy" / "assets" / "admin.html").read_text(encoding="utf-8")
 
 
-def test_smart_sort_and_one_click_delete_ui():
-    # 智能排序分档：启用健康速度升序 → 启用 → 已装 → 失败 → 未装
-    assert "智能排序" in HTML
-    assert "const tier=r=>" in HTML
-    assert "if(!r.installed)return 4;" in HTML
-    assert "r.health.ok===false)return 3;" in HTML
-    assert "r.enabled&&r.health&&r.health.ok)return 0;" in HTML
-    assert "a[0].health.ms" in HTML
-    # 一键测试失败自动删除 + 完成后清筛选全部显示
-    assert "一键测试（失败自动删除）" in HTML
-    assert "delete_failed:true" in HTML
+def test_smart_sort_and_one_click_keep_ui():
+    # 排序分档：启用延时置顶 → 未启用延时 → 未安装 → 新上传置底 → 失败最后
+    assert "function subTier(r)" in HTML
+    assert "function subSortRows(rows)" in HTML
+    assert "if(failed)return 6;" in HTML
+    assert "if(r.isNew&&!r.enabled)return 5;" in HTML
+    assert "已启用按延时低到高置顶" in HTML
+    # 一键测试无弹窗、含未安装、不删除 + 完成后清筛选全部显示
+    assert "一键测试（含未安装）" in HTML
+    assert "include_uninstalled:true" in HTML
+    assert "delete_failed:true" not in HTML
     assert 'sf.value="all"' in HTML
-    assert "已自动删除失败源" in HTML
+    assert "失败排最后不删除" in HTML
 
 
 def test_probe_delete_failed_only_real_failures(monkeypatch):

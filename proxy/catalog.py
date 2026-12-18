@@ -2451,14 +2451,52 @@ class Catalog:
             return None
         return title, year, kind
 
+    @staticmethod
+    def _merge_brief_lines(kept: dict, dup: dict) -> None:
+        """把重复条目的线路并入保留卡（详情/播放里切换），不丢线。
+
+        同名线路冲突且集表不同时改名 source::line 保留两条；集表
+        相同（同一线路重复出现）跳过。缺失的海报/年份/备注顺手补。
+        """
+        lines = kept.setdefault("lines", {})
+        for name, eps in (dup.get("lines") or {}).items():
+            if name not in lines:
+                lines[name] = eps
+            elif lines[name] != eps:
+                src = str(dup.get("catalog_source") or
+                          (dup.get("online_id") or "").split(":", 1)[0]
+                          or "line")
+                alt = f"{src}::{name}"
+                n = 2
+                while alt in lines and lines[alt] != eps:
+                    alt = f"{src}::{name} ({n})"
+                    n += 1
+                lines.setdefault(alt, eps)
+        for f in ("poster", "year", "remarks", "overview"):
+            if not kept.get(f) and dup.get(f):
+                kept[f] = dup[f]
+        # 海报多候选：保留卡死链时同名他源好图不能丢，海报代理
+        # 主图失败依次试候选（限 4 张防 token 膨胀）。
+        cands = []
+        for src in (kept, dup):
+            for c in [src.get("poster")] + list(
+                    src.get("poster_candidates") or []):
+                c = str(c or "").strip()
+                if c.startswith("http") and c not in cands:
+                    cands.append(c)
+        if len(cands) > 1:
+            kept["poster_candidates"] = cands[:4]
+
     @classmethod
     def _append_unique(cls, rows: list[dict], dense: list[dict], seen: set,
                        content: set | None = None) -> int:
         """去重追加。content 为调用方增量维护的内容键集合（P1-C8）：
         传了就直接用，不再每次重建全量去重集合；不传则按旧逻辑重建
-        （一次性合并的临时列表用）。"""
+        （一次性合并的临时列表用）。内容键重复时把对方线路并入保留
+        卡，不再整卡丢弃丢线（修 bug「独立库双线路重复显示」）。"""
         if content is None:
             content = {key for b in dense if (key := cls._content_key(b)) is not None}
+        by_key: dict | None = None
         added = 0
         for brief in rows:
             guid = brief.get("guid")
@@ -2468,12 +2506,63 @@ class Catalog:
             if guid:
                 seen.add(guid)
             if key is not None and key in content:
+                if by_key is None:
+                    by_key = {}
+                    for b in dense:
+                        k = cls._content_key(b)
+                        if k is not None and k not in by_key:
+                            by_key[k] = b
+                kept = by_key.get(key)
+                if kept is not None and kept is not brief:
+                    cls._merge_brief_lines(kept, brief)
                 continue
             if key is not None:
                 content.add(key)
+                if by_key is not None:
+                    by_key.setdefault(key, brief)
             dense.append(brief)
             added += 1
         return added
+
+    @classmethod
+    def _merge_standalone_duplicates(cls, rows: list[dict]) -> list[dict]:
+        """独立库单源内重复合并：同名（归一）+ 年份不冲突 + 类型
+        不冲突（uhd/未知为通配）视为同一条目多线路，合并为一张卡、
+        线路并入保留卡。年份都明确且不同（翻拍）或类型明确不同
+        （电影 vs 剧集）不合并。"""
+        def norm_title(b):
+            return re.sub(r"[\s\W_]+", "", str(b.get("title") or ""),
+                          flags=re.UNICODE).casefold()
+
+        def valid_year(b):
+            y = str(b.get("year") or "").strip()
+            return y if len(y) == 4 and y.isdigit() else ""
+
+        def kind_of(b):
+            k = classify(str(b.get("type_name") or "")) or b.get("catalog_cat")
+            return None if k in (None, "uhd") else k
+
+        out: list[dict] = []
+        for brief in rows:
+            title = norm_title(brief)
+            kept = None
+            if title:
+                for cand in out:
+                    if norm_title(cand) != title:
+                        continue
+                    ya, yb = valid_year(cand), valid_year(brief)
+                    if ya and yb and ya != yb:
+                        continue
+                    ka, kb = kind_of(cand), kind_of(brief)
+                    if ka and kb and ka != kb:
+                        continue
+                    kept = cand
+                    break
+            if kept is None:
+                out.append(brief)
+            elif kept is not brief:
+                cls._merge_brief_lines(kept, brief)
+        return out
 
     # -------------------------------------------------- dense 快照
     def _dense_path_obj(self) -> Path:
@@ -2660,6 +2749,42 @@ class Catalog:
             lock = self._window_locks[sk] = asyncio.Lock()
         return lock
 
+    async def _tmdb_poster_fill(self, briefs: list[dict]) -> None:
+        """电影/4K 类后台 TMDB 海报补全（限量 8 张/页、不阻塞出墙）。
+
+        只补无海报条目，成人分类不进此路（include_adult 不全局开）；
+        相似度校验在 tmdb_client 内，配不上不补。补到后写回 brief
+        并追加候选，下次打开/翻页即有图。"""
+        try:
+            import os as _os
+            from config import config as _cfg
+            if not _cfg.read("tmdb_enabled", False):
+                return
+            key = _os.environ.get("TMDB_API_KEY", "") or _cfg.read(
+                "tmdb_api_key", "")
+            if not key:
+                return
+            import tmdb_client as _tmdb
+            todo = [b for b in briefs
+                    if not str(b.get("poster") or "").strip()
+                    and b.get("title")][:8]
+            for b in todo:
+                meta = await _tmdb.lookup(
+                    b.get("title", ""), b.get("year") or "",
+                    kind="movie", api_key=key,
+                    language=_cfg.read("tmdb_language", "zh-CN"),
+                    timeout=float(_cfg.read("tmdb_timeout", 5)),
+                    api_base=_cfg.read(
+                        "tmdb_api_base", "https://api.themoviedb.org/3"))
+                if meta and meta.get("poster"):
+                    b["poster"] = meta["poster"]
+                    cands = list(b.get("poster_candidates") or [])
+                    if meta["poster"] not in cands:
+                        b["poster_candidates"] = (
+                            [meta["poster"]] + cands)[:4]
+        except Exception:
+            _log.debug("tmdb poster fill failed", exc_info=True)
+
     async def get_page(self, cat: str, page: int, scope: str = AGG_SCOPE,
                        need: int = 0) -> list[dict]:
         """取某作用域某大类第 page 页（1 起）的可播放 brief 列表（已入库）。"""
@@ -2710,6 +2835,9 @@ class Catalog:
                                 "page_items", _PAGE_CACHE_MAX):
                             self._page_cache.pop(
                                 next(iter(self._page_cache)), None)
+                    if cat in ("movie", "uhd") and briefs:
+                        asyncio.create_task(
+                            self._tmdb_poster_fill(briefs))
                     if not fut.done():
                         fut.set_result(briefs)
                 except asyncio.CancelledError:
@@ -3184,7 +3312,7 @@ class Catalog:
                     break
             if stopped:
                 break
-        return out[offset:offset + limit]
+        return self._merge_standalone_duplicates(out)[offset:offset + limit]
 
     # --------------------------------------- 单源独立库：跨四类交错窗口
     async def standalone_window(self, scope: str, offset: int,
@@ -3246,6 +3374,7 @@ class Catalog:
             # 轮次交错：第 i 轮依次取每类第 i 条，近似源站“最近更新”混合排序
             interleaved = [arr[i] for i in range(maxlen) for arr in per if i < len(arr)]
             self._append_unique(interleaved, merged, seen)
+            merged = self._merge_standalone_duplicates(merged)
             with self._lock:
                 if generation != self._cache_generation or \
                         scope in self._forgotten_sources:

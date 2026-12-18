@@ -460,11 +460,12 @@ class IdjTypeAdultFallbackTests(unittest.TestCase):
             idjmod._resolve_type_adult({"type": "video"},
                                        "shortdrama", True),
             ("shortdrama", True))
-        # manifest 显式短剧优先，adult 任一为真即真
+        # manifest 显式短剧优先；adult 按内容判定，manifest 显式
+        # false 不被订阅目录 adult=true 误标 18+（池田定口径）
         self.assertEqual(
             idjmod._resolve_type_adult(
                 {"type": "shortdrama", "adult": False}, "video", True),
-            ("shortdrama", True))
+            ("shortdrama", False))
         # 都没写 → video/False 不误入选
         self.assertEqual(idjmod._resolve_type_adult({}, "", False),
                          ("video", False))

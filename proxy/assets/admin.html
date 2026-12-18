@@ -744,6 +744,8 @@ html[data-hide-score] .qbadge{font-size:10px}
             <option value="all">全部状态</option>
             <option value="on">仅已启用</option>
             <option value="off">仅已停用</option>
+            <option value="idj">idj 插件</option>
+            <option value="guoapp">guoapp 模块</option>
             <option value="suspect">疑似失效</option>
             <option value="dead">熔断中</option>
           </select>
@@ -894,7 +896,7 @@ html[data-hide-score] .qbadge{font-size:10px}
       <!-- >>> PRIVATE:IDJ -->
       <div class="card" style="margin-top:14px">
         <div class="card-title">📦 订阅安装（idj + guoapp）</div>
-        <p class="card-sub">idj 插件与 guoapp 模块都是<strong>订阅安装</strong>，统一在下方列表管理：来源标记区分 <span class="tag" style="color:#0a7">idj</span> / <span class="tag">guoapp</span>，可启停、删除、<strong>单独测健康度</strong>、设<strong>独立库</strong>（设独立库自动启用）。每行标<strong>来源订阅/线路与更新状态</strong>（来源名、版本、已更新/有更新/已是最新；无记录如实标未记录/未知，不编造；guoapp 更新按每 24 小时检测口径，idj 按来源订阅上次导入口径）。列表<strong>智能排序</strong>：已启用且健康的按速度快慢排最上面，其次已启用/已安装，失败的在下面，未安装的最后。单独测健康与「一键测试」同口径：已启用源<strong>真失败自动删除</strong>（拥堵/超时、未启用、未安装、跳过的不删，删了哪些/保留原因在下方明示），一键测全部已装源，完成后刷新显示全部。idj 新导入<strong>默认不启用</strong>，手动勾选启用；guoapp 订阅只拉<strong>模块目录</strong>，<strong>勾选即安装</strong>（失败明示原因），未装不运行。更新自检：guoapp 已装模块<strong>每 24 小时自动检测更新</strong>（有新版自动更新、失败保留旧版，未装不自动装），idj 订阅可一键更新；有更新时列表与上方提示会标出。「直播频道 zhibo」勾选安装后登记进飞流直播库带节目单（15 分钟刷新），停用/删除同步移除。小说/音乐插件自动过滤；模块兼容性如实标注，未实测可能跑不起来。</p>
+        <p class="card-sub">idj 插件与 guoapp 模块统一管理：可启停、删除、测延时、设<strong>独立库</strong>（设独立库自动启用，入口与资源站页一致）。<strong>一键测试</strong>无弹窗，idj+guoapp 一起测、<strong>未安装的 guoapp 也测</strong>（测模块文件可达，不安装不运行）；<strong>失败排最后不删除</strong>，标失败原因（超时/403/空数据/解析失败），10 分钟后自动复测一次。排序：<strong>已启用按延时低到高置顶</strong> → 未启用按延时 → 未安装 → <strong>新上传 idj 排最底</strong>（带「新」标记，启用后消失）→ 失败最后。延时落盘，重启不丢。勾选可批量启用/停用/删除/设独立库。idj 新导入默认不启用；guoapp 勾选即安装、每 24 小时自动检测更新。资源站页同样可管理已装 idj/guoapp（测延时/启停/独立库/删除）。</p>
         <div id="subUpdateBanner" class="hint" role="status"></div>
         <div class="card-title" style="margin-top:12px">idj 订阅</div>
         <div class="row">
@@ -934,7 +936,8 @@ html[data-hide-score] .qbadge{font-size:10px}
             <option value="nonadult">非成人</option>
             <option value="enabled">已启用</option>
             <option value="disabled">已停用</option>
-            <option value="unhealthy">不健康</option>
+            <option value="unhealthy">只看失败</option>
+            <option value="new">只看新上传</option>
             <option value="standalone">独立库</option>
             <option value="update">有更新</option>
           </select>
@@ -942,10 +945,18 @@ html[data-hide-score] .qbadge{font-size:10px}
         </div>
         <div class="btn-row" style="margin-top:6px;flex-wrap:wrap">
           <button class="small" onclick="loadSubInstall()">刷新列表</button>
-          <button class="small" id="idjProbeBtn" onclick="idjHealthProbe()">一键测试（失败自动删除）</button>
+          <button class="small" id="idjProbeBtn" onclick="idjHealthProbe()">一键测试（含未安装）</button>
           <button class="small" onclick="idjDisableUnhealthy()">停用不健康</button>
           <button class="small" onclick="idjDedupe()">清理重复</button>
           <button class="small" id="idjClearStandaloneBtn" onclick="idjClearStandalone()">一键取消全部独立库</button>
+        </div>
+        <div class="btn-row" style="margin-top:6px;flex-wrap:wrap;align-items:center">
+          <span class="muted sm">勾选批量（已装）：</span>
+          <button class="small" onclick="subBulk('enable')">批量启用</button>
+          <button class="small" onclick="subBulk('disable')">批量停用</button>
+          <button class="small" onclick="subBulk('standalone')">批量设独立库</button>
+          <button class="small" onclick="subBulk('unstandalone')">批量取消独立库</button>
+          <button class="small" onclick="subBulk('delete')">批量删除</button>
         </div>
         <div class="hint" id="idjProbeMsg" role="status"></div>
         <div id="subMgmt"><div class="muted sm">加载中…</div></div>
@@ -2434,6 +2445,8 @@ function srcFiltered(){const q=SRC_FILTER.trim().toLowerCase();
   return (CFG.sources||[]).filter(s=>{
     if(SRC_ENABLED==="on"&&!s.enabled)return false;
     if(SRC_ENABLED==="off"&&s.enabled)return false;
+    if(SRC_ENABLED==="idj"&&!(s.kind==="idj"&&s.engine!=="guoapp"))return false;
+    if(SRC_ENABLED==="guoapp"&&!(s.kind==="idj"&&s.engine==="guoapp"))return false;
     if(SRC_ENABLED==="suspect"&&!srcSuspect(s.id))return false;
     if(SRC_ENABLED==="dead"&&!srcDeadNow(s.id))return false;
     if(q&&!(String(s.name||"").toLowerCase().includes(q)
@@ -2486,7 +2499,7 @@ function srcRowHtml(src){
            ${(src.enabled&&src.standalone&&!(FEAT_DDUO&&src.xsrc))?"":"disabled"} style="width:15px;height:15px;accent-color:var(--warn)"/>非过滤</label>
         ${extraCell}
       </td>
-      <td class="src-name" title="${esc(src.api)}"><div style="font-weight:500">${esc(src.name)}${src.kind==="t4"?'<span class="tag">T4</span>':''}${extraTag}${src.builtin?'':'<span class="tag amber">自定义</span>'}${src.standalone?'<span class="tag">媒体库</span>':''}</div>
+      <td class="src-name" title="${esc(src.api)}"><div style="font-weight:500">${esc(src.name)}${src.kind==="t4"?'<span class="tag">T4</span>':''}${src.kind==="idj"?(src.engine==="guoapp"?'<span class="tag">guoapp</span>':'<span class="tag" style="color:#0a7">idj</span>'):''}${extraTag}${src.builtin?'':'<span class="tag amber">自定义</span>'}${src.standalone?'<span class="tag">媒体库</span>':''}</div>
         <div class="meta">${esc(src.api)}</div></td>
       <td class="st wait" data-st>未测</td>
       <td class="sq" data-sq="${src.id}">—</td>
@@ -2881,14 +2894,15 @@ async function loadAdfilter(){
     let h="";
     if(d.enabled) h+='<span style="color:var(--ok,#3a9)">● 已启用</span>　';
     else h+='<span class="muted">○ 已关闭</span>　';
-    h+="已收录订阅规则 <b>"+(d.rule_groups||0)+"</b> 组 / 域名 "+(d.hosts||[]).length
+    h+="生效规则 <b>"+(d.rule_groups||0)+"</b> 组（内置 "+(d.builtin_groups||0)
+       +" 组 + 订阅收录 "+(d.local_groups||0)+" 组）/ 域名 "+(d.hosts||[]).length
        +" 个 / 规则 "+(d.regex_count||0)+" 条";
     if((d.groups||[]).length){
       h+='<div class="muted sm" style="margin-top:6px">覆盖域名：'
-        +d.groups.map(g=>esc((g.name||"")+"("+(g.hosts||[]).join(",")+")")).slice(0,12).join("、")
+        +d.groups.map(g=>esc((g.name||"")+"["+(g.source||"")+"]("+(g.hosts||[]).join(",")+")")).slice(0,12).join("、")
         +(d.groups.length>12?" 等":"")+'</div>';
     }else{
-      h+='<div class="muted sm" style="margin-top:6px">尚无订阅自带规则；仍会通用清理标准广告标记。导入带 rules 的订阅后自动收录。</div>';
+      h+='<div class="muted sm" style="margin-top:6px">尚无生效规则；仍会通用清理标准广告标记。导入带 rules 的订阅后自动收录。</div>';
     }
     box.innerHTML=h;
   }catch(e){box.textContent="去广告状态读取失败："+esc(String(e));}
@@ -3097,8 +3111,10 @@ let IDJ_PLUGS=[],IDJ_SUBS=[];
 function idjHealthTag(s){
   const h=s.health;
   if(!h)return '<span class="tag" style="opacity:.6">未探测</span>';
-  if(h.ok)return '<span class="tag" style="color:#0a7">健康 '+(h.ms??"")+'ms</span>';
-  return '<span class="tag warn" title="'+esc(h.error||"")+'">失败</span>';
+  if(h.ok)return '<span class="tag" style="color:#0a7">'
+    +(s.installed?"":"未装·文件可达 ")+(h.ms??"")+'ms</span>';
+  return '<span class="tag warn" title="'+esc(h.error||"")+'">失败·'
+    +esc(h.reason||"其它失败")+' '+(h.ms??"")+'ms</span>';
 }
 /* 统一订阅安装列表：idj 插件 + guoapp 模块（已装/可选）合一。
    guoapp 已装模块同在 idj registry，按 key 去重只出一行（guoapp 行）；
@@ -3134,7 +3150,7 @@ function subRows(){
       sourceKind:m.source_kind||"guoapp",sourceName:m.source_name||"",
       sourceUrl:m.source_url||m.sub_url||"",manifestUrl:m.manifest_url||"",
       updateState:m.update_state||(m.installed?"unknown":"not_installed"),
-      updateCheckedAt:m.update_checked_at||0});
+      updateCheckedAt:m.update_checked_at||0,isNew:false});
   });
   IDJ_PLUGS.forEach(x=>{
     if(x.engine==="guoapp"&&guoKeys.has(x.key))return;
@@ -3145,25 +3161,48 @@ function subRows(){
       sourceKind:x.source_kind||"",sourceName:x.source_name||"",
       sourceUrl:x.source_url||"",manifestUrl:x.manifest_url||"",
       updateState:x.update_state||"unknown",
-      updateCheckedAt:x.update_checked_at||0});
+      updateCheckedAt:x.update_checked_at||0,
+      isNew:!!x.is_new&&!x.enabled,installedAt:x.installed_at||0});
   });
-  /* 智能排序：已启用且健康（速度升序）最上 → 已启用未探测 →
-     已安装未启用 → 已安装失败 → 未安装。刷新/筛选后口径不变，
-     同档保持原顺序（稳定排序）。 */
-  const tier=r=>{
-    if(!r.installed)return 4;
-    if(r.health&&r.health.ok===false)return 3;
-    if(r.enabled&&r.health&&r.health.ok)return 0;
-    if(r.enabled)return 1;
-    return 2;
-  };
+  return subSortRows(rows);
+}
+/* 排序口径（池田 2026-12-17 定版）：
+   0 已启用健康（延时升序置顶）→ 1 已启用未探测 →
+   2 已装未启用健康（延时升序）→ 3 已装未启用未探测 →
+   4 未安装（健康延时升序在前、未探测在后）→
+   5 新上传 idj 未启用（排最底段，段内新→旧，方便找新插件；
+     新上传一旦启用进 0/1 段，「新」标记消失）→
+   6 失败最后（段内已启用→已装未启用→未安装，延时升序）。
+   失败不删除；自动复测恢复后按新延时自动排回前面。 */
+function subTier(r){
+  const failed=r.health&&r.health.ok===false;
+  if(failed)return 6;
+  if(r.isNew&&!r.enabled)return 5;
+  if(!r.installed)return 4;
+  if(r.enabled)return (r.health&&r.health.ok)?0:1;
+  return (r.health&&r.health.ok)?2:3;
+}
+function subSortRows(rows){
   return rows.map((r,i)=>[r,i]).sort((a,b)=>{
-    const ta=tier(a[0]),tb=tier(b[0]);
+    const ta=subTier(a[0]),tb=subTier(b[0]);
     if(ta!==tb)return ta-tb;
-    if(ta===0){
-      const ma=a[0].health.ms??1e9,mb=b[0].health.ms??1e9;
-      if(ma!==mb)return ma-mb;
+    if(ta===5){ /* 新上传段：最新在最底段最前 */
+      const d=(b[0].installedAt||0)-(a[0].installedAt||0);
+      if(d)return d;
     }
+    if(ta===6){ /* 失败段：已启用→已装→未安装 */
+      const ra=a[0].enabled?0:(a[0].installed?1:2);
+      const rb=b[0].enabled?0:(b[0].installed?1:2);
+      if(ra!==rb)return ra-rb;
+    }
+    if(ta===4){ /* 未安装段：健康在前 */
+      const ra=(a[0].health&&a[0].health.ok)?0:1;
+      const rb=(b[0].health&&b[0].health.ok)?0:1;
+      if(ra!==rb)return ra-rb;
+    }
+    const ma=(a[0].health&&a[0].health.ms!=null)?a[0].health.ms:1e9;
+    const mb=(b[0].health&&b[0].health.ms!=null)?b[0].health.ms:1e9;
+    if(ma!==mb)return ma-mb;
     return a[1]-b[1];
   }).map(x=>x[0]);
 }
@@ -3180,6 +3219,7 @@ function subFiltered(){
     if(f==="enabled"&&!(r.installed&&r.enabled))return false;
     if(f==="disabled"&&!(r.installed&&!r.enabled))return false;
     if(f==="unhealthy"&&!(r.health&&r.health.ok===false))return false;
+    if(f==="new"&&!r.isNew)return false;
     if(f==="standalone"&&!r.standalone)return false;
     if(f==="update"&&!r.update)return false;
     if(q&&!(r.name+" "+r.type+" "+r.desc+" "+subSourceLabel(r)+" "+subUpdateLabel(r)).toLowerCase().includes(q))return false;
@@ -3227,12 +3267,17 @@ function renderSubInstall(){
     const ver=r.version?'<span class="tag" style="opacity:.7">v'+esc(r.version)+'</span>':'';
     const upd=r.update?'<span class="tag warn">可更新到 v'+esc(r.updateVer)+'</span>':'';
     const solo=r.standalone?'<span class="tag warn">独立库</span>':'';
+    const newTag=r.isNew?'<span class="tag warn">新</span>':'';
+    const pick=r.installed?'<input type="checkbox" class="subPick" data-kind="'+r.kind
+      +'" data-key="'+esc(r.key||"")+'" data-guo="'+esc(r.guoId||"")
+      +'" data-name="'+esc(r.name)+'" title="勾选批量操作" '
+      +'style="width:14px;height:14px;accent-color:var(--accent)"/> ':'';
     const compat=r.kind==="guoapp"?'<span class="tag" style="opacity:.7">'+esc(r.compat)+'</span>'+(r.live?'<span class="tag">直播库·节目单</span>':''):'';
     let ctl="";
     if(r.installed){
       const tag=r.enabled?'<span class="tag">已启用</span>'
         :'<span class="tag warn">'+(r.ready?'已停用':'脚本未就绪')+'</span>';
-      const healthBtn='<button class="small" style="padding:2px 8px" onclick="subHealthOne(this,\''+r.kind+'\',\''+encodeURIComponent(r.guoId||r.key)+'\',\''+encodeURIComponent(r.name)+'\')">测健康</button>';
+      const healthBtn='<button class="small" style="padding:2px 8px" onclick="subHealthOne(this,\''+r.kind+'\',\''+encodeURIComponent(r.guoId||r.key)+'\',\''+encodeURIComponent(r.name)+'\')">测延时</button>';
       const soloCb='<label style="display:flex;align-items:center;gap:4px;font-size:12px;cursor:pointer">'
         +'<input type="checkbox" '+(r.standalone?"checked":"")+' onchange="subStandalone(this,\''+encodeURIComponent("idj-"+r.key)+'\')" '
         +'style="width:14px;height:14px;accent-color:var(--accent)"/>独立库</label>';
@@ -3247,13 +3292,16 @@ function renderSubInstall(){
         +'">删</button>';
       ctl=idjHealthTag(r)+healthBtn+soloCb+tag+enCb+updBtn+del;
     }else{
-      ctl='<span class="guoRowMsg muted sm"></span>'
+      ctl=idjHealthTag(r)
+        +'<button class="small" style="padding:2px 8px" onclick="subHealthOne(this,\'guoapp\',\''
+        +encodeURIComponent(r.guoId)+'\',\''+encodeURIComponent(r.name)+'\')">测延时</button>'
+        +'<span class="guoRowMsg muted sm"></span>'
         +'<label style="display:flex;align-items:center;gap:5px;font-size:12px;cursor:pointer">'
         +'<input type="checkbox" class="guoPick" value="'+esc(r.guoId)+'" '
         +'onchange="guoPickInstall(this)" '
         +'style="width:14px;height:14px;accent-color:var(--accent)"/>勾选安装</label>';
     }
-    h+='<div class="subrow"><span>'+esc(r.name)
+    h+='<div class="subrow"><span>'+pick+esc(r.name)+' '+newTag
       +' <span class="tag" style="opacity:.7">'+esc(r.type)+(r.adult?'·A':'')+'</span> '
       +src+' '+ver+' '+upd+' '+solo+' '+compat
       +'<div class="muted sm" title="'+esc(r.manifestUrl||r.sourceUrl||"")+'">'+esc(subSourceLabel(r))+' · '+esc(subUpdateLabel(r))+'</div>'
@@ -3266,6 +3314,25 @@ function renderSubInstall(){
 function renderIdjPlugins(){renderSubInstall();}
 function renderGuoModules(){renderSubInstall();}
 async function loadSubInstall(){await Promise.all([loadIdjPlugins(),loadGuoapp()]);}
+async function subBulk(action){
+  const picks=Array.from(document.querySelectorAll(".subPick:checked"));
+  if(!picks.length){toast("先勾选要批量操作的已装项","fail");return;}
+  const label={enable:"批量启用",disable:"批量停用",delete:"批量删除",
+    standalone:"批量设独立库",unstandalone:"批量取消独立库"}[action];
+  if(action==="delete"&&!confirm(label+" "+picks.length+" 项？删除后需重新安装。"))return;
+  const items=picks.map(x=>({kind:x.dataset.kind,key:x.dataset.key,
+    guo_id:x.dataset.guo||"",name:x.dataset.name||""}));
+  try{
+    const r=await jpost("/v/api/ext/sub/bulk",{action,items});
+    if(r.code!==0){toast(label+"失败："+(r.msg||""),"fail");return;}
+    const d=r.data||{};
+    toast(label+"完成 "+(d.done||0)+" 项"
+      +((d.failed||[]).length?"，失败 "+d.failed.length+" 项（"
+        +d.failed.map(x=>x.name).join("、")+"）":""),
+      (d.failed||[]).length?"fail":"ok");
+    await Promise.all([loadStatus(),loadSubInstall()]);
+  }catch(e){toast(label+"失败："+String(e),"fail");}
+}
 async function subStandalone(el,encId){
   const id=decodeURIComponent(encId);
   try{
@@ -3277,20 +3344,18 @@ async function subStandalone(el,encId){
 async function subHealthOne(btn,kind,encIdent,encName){
   const ident=decodeURIComponent(encIdent);
   const name=encName?decodeURIComponent(encName):ident;
-  if(!confirm("单独测健康「"+name+"」？\n已启用且真失败将自动删除（拥堵/超时、未启用不删，保留原因会明示）。"))return;
   btn.disabled=true;const old=btn.textContent;btn.textContent="检测中…";
   try{
     const r=kind==="guoapp"
-      ?await jpost("/v/api/ext/guoapp/health-probe",{ids:[ident],delete_failed:true})
-      :await jpost("/v/api/ext/idj/health-probe",{keys:[ident],delete_failed:true});
+      ?await jpost("/v/api/ext/guoapp/health-probe",{ids:[ident]})
+      :await jpost("/v/api/ext/idj/health-probe",{keys:[ident]});
     if(r.code!==0){toast("健康检测失败："+(r.msg||""),"fail");return;}
     const d=r.data||{};
     const x=(d.results||[])[0];
     const msg=$("idjProbeMsg");
     let text;
-    if(x&&x.ok)text="健康「"+name+"」"+x.ms+"ms"+(x.count!=null?" · "+x.count+" 条":"");
-    else if(x&&x.deleted)text="已自动删除失败源「"+name+"」："+(x.error||"");
-    else if(x)text="不健康「"+name+"」"+x.ms+"ms："+(x.error||"")+"（"+(x.retain_reason||"未删除")+"）";
+    if(x&&x.ok)text="健康「"+name+"」"+x.ms+"ms"+(x.count?" · "+x.count+" 条":"")+(x.installed===false?"（未装·文件可达）":"");
+    else if(x)text="失败「"+name+"」"+x.ms+"ms · "+(x.reason||"其它失败")+"："+(x.error||"")+"（不删除，10 分钟后自动复测）";
     else text="健康检测无结果「"+name+"」"+(((d.retained||[])[0]||{}).reason?"（"+d.retained[0].reason+"）":"（可能被跳过）");
     if(msg)msg.textContent=text;
     toast(text,x&&x.ok?"ok":"fail");
@@ -3345,9 +3410,10 @@ function renderIdjProbe(probe={}){
     msg.textContent=probe.total?`正在探测插件 ${probe.done}/${probe.total}`:"正在准备探测…";
     idjProbeTimer=setTimeout(pollIdjProbe,2000);
   }else if(probe.state==="completed"){
-    msg.textContent=`一键测试完成，正常 ${probe.ok_count} 个，失败 ${probe.fail_count} 个，跳过 ${probe.skipped_count} 个`
-      +(probe.deleted_count!=null?`，已自动删除失败源 ${probe.deleted_count} 个`+(probe.deleted&&probe.deleted.length?"（"+probe.deleted.join("、")+"）":""):"")
-      +(probe.retained&&probe.retained.length?`，保留 ${probe.retained.length} 个（`+probe.retained.slice(0,20).map(x=>x.name+"："+x.reason).join("；")+(probe.retained.length>20?"；等":"")+"）":"");
+    msg.textContent=`一键测试完成，正常 ${probe.ok_count} 个，失败 ${probe.fail_count} 个（排最后不删除）`
+      +(probe.uninstalled_count?`，含未安装 ${probe.uninstalled_count} 个`:"")
+      +(probe.skipped_count?`，跳过 ${probe.skipped_count} 个`:"")
+      +(probe.retest_scheduled?`，失败已排 10 分钟后自动复测`:"");
   }else msg.textContent=probe.state==="failed"?"探测失败，请重试":probe.state==="cancelled"?"探测已取消":"";
 }
 async function pollIdjProbe(){
@@ -3357,8 +3423,8 @@ async function pollIdjProbe(){
     const probe=result.data.probe;
     renderIdjProbe(probe);
     if(probe.state!=="running"){
-      /* 一键测试完成（失败源已自动删除）：清搜索/筛选，刷新后
-         全部显示剩余源（智能排序口径不变）。 */
+      /* 一键测试完成：清搜索/筛选，刷新后按延时排序全部显示
+         （失败排最后不删除）。 */
       const sf=$("subFilter"),ss=$("subSearch");
       if(sf)sf.value="all";if(ss)ss.value="";
       await Promise.all([loadStatus(),loadSubInstall()]);
@@ -3367,10 +3433,9 @@ async function pollIdjProbe(){
   }catch(error){$("idjProbeMsg").textContent="暂时无法读取进度，请刷新列表";$("idjProbeBtn").disabled=false;}
 }
 async function idjHealthProbe(){
-  if(!confirm("一键测试全部已装 idj/guoapp 源？\n已启用且真失败的源将自动删除（sidecar 拥堵/超时、未启用、跳过的不删，未安装的不受影响；删了哪些/保留原因完成后明示）。"))return;
   $("idjProbeBtn").disabled=true;
   try{
-    const result=await jpost("/v/api/ext/idj/health-probe",{background:true,delete_failed:true});
+    const result=await jpost("/v/api/ext/idj/health-probe",{background:true,include_uninstalled:true});
     if(result.code!==0)throw new Error(result.msg||"无法启动探测");
     renderIdjProbe(result.data);
   }catch(error){$("idjProbeMsg").textContent=error.message;$("idjProbeBtn").disabled=false;}
@@ -3495,16 +3560,15 @@ async function guoHealthProbe(){
   if(btn)btn.disabled=true;
   msg.innerHTML='<span class="muted sm">正在健康检测 '+n+' 个已装模块（逐个跑 home，慢的每个约 15 秒）…</span>';
   try{
-    const r=await jpost("/v/api/ext/guoapp/health-probe",{delete_failed:true});
+    const r=await jpost("/v/api/ext/guoapp/health-probe",{});
     if(r.code!==0){msg.innerHTML='<span class="hint" style="color:var(--danger)">健康检测失败：'+esc(r.msg||"")+"</span>";toast("健康检测失败","fail");return;}
     const d=r.data||{};
     let h="健康检测完成：正常 "+(d.ok_count||0)+" 个，失败 "+(d.fail_count||0)+" 个"
       +((d.skipped||[]).length?"，跳过 "+d.skipped.length+" 个":"");
-    if(d.deleted_count)h+="<br/>已自动删除失败源 "+d.deleted_count+" 个（"+(d.deleted||[]).map(esc).join("、")+"）";
-    if(d.retained&&d.retained.length)h+="<br/>保留 "+d.retained.length+" 个（"+d.retained.map(x=>esc(x.name)+"："+esc(x.reason)).join("；")+"）";
+    h+="<br/>失败排最后不删除，10 分钟后自动复测";
     h+="<br/>"+(d.results||[]).map(x=>x.ok
       ?esc(x.name)+' <span style="color:#0a7">健康 '+x.ms+'ms · home '+x.count+' 条</span>'
-      :esc(x.name)+' <span style="color:var(--danger)">失败 '+x.ms+'ms：'+esc(x.error||"")+(x.deleted?"（已自动删除）":"（"+esc(x.retain_reason||"未删除")+"）")+"</span>").join("<br/>");
+      :esc(x.name)+' <span style="color:var(--danger)">失败·'+esc(x.reason||"其它失败")+' '+x.ms+'ms：'+esc(x.error||"")+"</span>").join("<br/>");
     msg.innerHTML=h;
     toast(d.fail_count?("健康检测："+d.fail_count+" 个不健康"):("健康检测：全部正常"),d.fail_count?"fail":"ok");
     await Promise.all([loadStatus(),loadGuoapp(),loadIdjPlugins()]);

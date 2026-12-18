@@ -254,9 +254,11 @@ def _episode_candidates(picked: dict, include_current: bool = True) -> list[dict
             continue
         t = dict(t, ep_guid=picked.get("ep_guid", ""),
                  kind=picked.get("kind", "title"))
-        if t["url"] in seen:
+        # 同 store.target_lines：idj 双线同 eid，去重键带线名。
+        dedup_key = ((t["url"], ln) if t.get("idj") else t["url"])
+        if dedup_key in seen:
             continue
-        seen.add(t["url"])
+        seen.add(dedup_key)
         out.append(t)
     return out
 

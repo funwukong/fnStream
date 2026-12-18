@@ -99,7 +99,7 @@ def test_guoapp_probe_flags_transient_and_key(monkeypatch):
     assert rows["alpha"]["key"] == "k-alpha"
     assert rows["beta"]["transient"] is False
     assert rows["beta"]["enabled"] is False
-    assert out["skipped_details"][0]["reason"] == "未安装，未删除"
+    assert out["skipped_details"][0]["reason"] == "目录里没有，未删除"
 
 
 # --------------------------------------------------------------- 删除判定
@@ -153,7 +153,7 @@ def test_delete_failed_matrix_only_enabled_real_failure(monkeypatch):
     assert rows["off1"]["deleted"] is False
 
 
-def test_idj_endpoint_defaults_delete_and_opt_out(monkeypatch):
+def test_idj_endpoint_defaults_keep_and_explicit_delete(monkeypatch):
     import admin_api
     import app as appmod
     import idj
@@ -179,18 +179,18 @@ def test_idj_endpoint_defaults_delete_and_opt_out(monkeypatch):
         return SimpleNamespace(
             json=lambda: asyncio.sleep(0, result=body))
 
-    # 单独测（keys 指定）不带 delete_failed 也删真失败
+    # 新口径：默认不删除（失败排最后）；预算按单项给足
     out = asyncio.run(admin_api.ext_idj_health_probe(
         req({"keys": ["bad1"]})))
-    assert out["data"]["deleted"] == ["坏源"]
-    assert removed == ["bad1"] and budgets == [600.0]
-    # 显式 false 只探测不删
+    assert "deleted" not in out["data"] and removed == []
+    assert budgets == [180.0]
+    # 显式 true 才走旧自动删除判定
     out = asyncio.run(admin_api.ext_idj_health_probe(
-        req({"keys": ["bad1"], "delete_failed": False})))
-    assert "deleted" not in out["data"] and removed == ["bad1"]
+        req({"keys": ["bad1"], "delete_failed": True})))
+    assert out["data"]["deleted"] == ["坏源"] and removed == ["bad1"]
 
 
-def test_guoapp_endpoint_single_delete_and_transient_retained(monkeypatch):
+def test_guoapp_endpoint_defaults_keep_failed(monkeypatch):
     import admin_api
     import app as appmod
     import guoapp
@@ -217,10 +217,9 @@ def test_guoapp_endpoint_single_delete_and_transient_retained(monkeypatch):
                         lambda keys: None)
     req = SimpleNamespace(json=lambda: asyncio.sleep(
         0, result={"ids": ["bad", "busy"]}))
+    # 新口径默认不删除
     out = asyncio.run(admin_api.ext_guoapp_health_probe(req))
-    assert removed == ["k-bad"]
-    assert out["data"]["deleted"] == ["坏模块"]
-    assert out["data"]["retained"][0]["reason"] == "拥堵或超时，未删除"
+    assert removed == [] and "deleted" not in out["data"]
 
 
 # --------------------------------------------------------------- 同步清理
@@ -434,9 +433,9 @@ def test_admin_ui_labels_and_delete_visible():
     assert "已是最新" in HTML and "有更新" in HTML
     assert "已按来源订阅更新至" in HTML
     assert "source_name" in HTML and "update_state" in HTML
-    # 单独测与一键同口径删真失败，结果明示
-    assert 'delete_failed:true' in HTML
-    assert "已自动删除失败源" in HTML
-    assert "retain_reason" in HTML and "保留 " in HTML
-    assert "拥堵/超时、未启用不删" in HTML
+    # 新口径：失败排最后不删除、无弹窗、含未安装
+    assert 'delete_failed:true' not in HTML
+    assert "失败排最后不删除" in HTML
+    assert "include_uninstalled:true" in HTML
+    assert "一键测试（含未安装）" in HTML
     assert "guoId:x.module_id||null" in HTML

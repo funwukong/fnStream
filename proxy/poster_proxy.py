@@ -39,13 +39,13 @@ except ImportError:  # 独立运行缺少 fnlog 时退回标准 logging
 
 _log = get_logger("app")
 
-def _decode_poster_tok(tok: str) -> tuple[str, str, int | None]:
+def _decode_poster_tok(tok: str) -> tuple[str, str, int | None, list]:
     """解码海报 token，返回 (图床URL, 网盘名, 健康等级)。
 
     兼容旧版纯 URL token 与新版 JSON{u,p,h} token。"""
     from app import _decode_tok  # 延迟导入：app 在模块级 import 本模块，避免环
     raw = _decode_tok(tok)
-    pan_label, grade = "", None
+    pan_label, grade, cands = "", None, []
     url = raw
     if raw[:1] in ("{", "["):
         try:
@@ -55,10 +55,13 @@ def _decode_poster_tok(tok: str) -> tuple[str, str, int | None]:
                 pan_label = str(j.get("p", "") or "")
                 if j.get("h") is not None:
                     grade = int(j["h"])
+                if isinstance(j.get("c"), list):
+                    cands = [str(x) for x in j["c"]
+                             if str(x).startswith("http")][:3]
         except Exception:
             _log.debug("_decode_poster_tok failed", exc_info=True)
             url = raw
-    return url, pan_label, grade
+    return url, pan_label, grade, cands
 
 
 # 海报占位图（JPEG，150x225 渐变 + 播放标）：App/TV 原生图片加载器解不了 SVG，
@@ -81,7 +84,7 @@ def _poster_fallback() -> Response:
         data = _b64.b64decode(_POSTER_FALLBACK_JPEG_B64)
         if data[:2] == b"\xff\xd8":
             return Response(data, media_type="image/jpeg",
-                            headers={"Cache-Control": "max-age=60"})
+                            headers={"Cache-Control": "max-age=20"})
     except Exception:  # noqa: BLE001
         _log.debug("_poster_fallback failed", exc_info=True)
         pass
@@ -93,7 +96,7 @@ def _poster_fallback() -> Response:
     font-size="26" font-weight="700">在线影视</text>
 </svg>"""
     return Response(svg, media_type="image/svg+xml; charset=utf-8",
-                    headers={"Cache-Control": "max-age=60"})
+                    headers={"Cache-Control": "max-age=20"})
 
 
 def _poster_fetch_headers(url: str) -> dict:
@@ -389,7 +392,7 @@ class PosterQueue:
 # 重进全链重抓是日志 45 次同 host 失败的主因）。成功图入正缓存时
 # 同步清负缓存。条数有界，memguard 可裁。
 _POSTER_NEG_CACHE: "OrderedDict[str, float]" = OrderedDict()
-_POSTER_NEG_TTL = 60.0
+_POSTER_NEG_TTL = 20.0
 _POSTER_NEG_MAX = 1024
 
 

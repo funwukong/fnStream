@@ -891,9 +891,13 @@ class Store:
             if idx >= len(eps):
                 continue
             url = eps[idx]["url"]
-            if url in seen_url:
+            # idj 双清晰度线集 id 相同（4K/1080P 共用 eid），只按
+            # url 去重会吃掉一条、播放菜单无从选线；idj 线去重键
+            # 带线名，CMS 保持只按 url（同址多线是重复）。
+            dedup_key = ((url, ln) if eps[idx].get("idj") else url)
+            if dedup_key in seen_url:
                 continue
-            seen_url.add(url)
+            seen_url.add(dedup_key)
             out.append({"line": ln, "url": url,
                         "m3u8": bool(re.search(r"\.m3u8(\?|$)", url, re.I)),
                         "redirect": bool(eps[idx].get("redirect")),
