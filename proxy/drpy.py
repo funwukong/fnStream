@@ -88,6 +88,11 @@ class SidecarBusy(RuntimeError):
     """入队等待超过截止时间：快速失败，不再无限排队拖死调用方。"""
 
 
+# P1：超时重启后的冷却窗口（秒）。冷却期内该成员直接 SidecarBusy，
+# 由池层转派其他空闲成员；池仅 1 进程时表现为快速失败而非再次 20s 超时。
+_RESTART_COOLDOWN_S = 2.0
+
+
 def _pool_size() -> int:
     """池进程数：FNM_DRPY_POOL 显式覆盖（夹 1..8）；默认按内存档位
     tiny=1/small=2/normal=4（上游 1.4.16 默认 4 + 1.4.14 小内存收紧）。"""
@@ -149,6 +154,8 @@ class Sidecar:
         self._max_wait_ms = 0
         self._last_wait_ms = 0
         self._deprivileged = False
+        self._last_restart = 0.0  # P1：最近一次重启时刻（冷却判断）
+        self._restart_count = 0
 
     def stats(self) -> dict:
         with self._stats_lock:
@@ -158,7 +165,8 @@ class Sidecar:
                     "max_wait_ms": self._max_wait_ms,
                     "last_wait_ms": self._last_wait_ms,
                     "running": bool(self._proc and self._proc.poll() is None),
-                    "deprivileged": self._deprivileged}
+                    "deprivileged": self._deprivileged,
+                    "restarts": self._restart_count}
 
     def _start(self):
         engine = drpy_engine()
@@ -231,7 +239,16 @@ class Sidecar:
         # 请求结果对调用方已无意义（外层多半已超时），快速失败腾位置。
         if queue_timeout is None:
             queue_timeout = max(2.0, min(15.0, timeout * 0.5))
+        # P1：刚重启/刚超时的 sidecar 给一个短冷却，让同一成员上的
+        # 连续请求直接快速失败，避免每个请求都吃满 timeout 再重启
+        # （日志里 20s 超时 → 重启 → 下一条又 20s 的循环）。
         import time as _time
+        _cool = _time.monotonic() - self._last_restart
+        if self._last_restart and _cool < _RESTART_COOLDOWN_S:
+            with self._stats_lock:
+                self._busy_rejects += 1
+            raise SidecarBusy(
+                f"sidecar 重启冷却中（{_RESTART_COOLDOWN_S - _cool:.1f}s）")
         wait_started = _time.monotonic()
         with self._stats_lock:
             self._waiting += 1
@@ -283,6 +300,7 @@ class Sidecar:
             except Exception as exc:
                 with self._stats_lock:
                     self._failures += 1
+                    self._last_restart = _time.monotonic()
                 # 超时/崩溃会杀掉整个 sidecar 并连累排队者，属降级事件：
                 # 采样 warning（默认 INFO 可见），明细仍留 debug。
                 _log.debug("call failed", exc_info=True)
@@ -302,6 +320,11 @@ class Sidecar:
     def stop(self):
         # terminate → wait(5s) → kill，顽固进程也能收回来。
         proc, self._proc = self._proc, None
+        if proc is not None:
+            import time as _time
+            self._last_restart = _time.monotonic()
+            with self._stats_lock:
+                self._restart_count += 1
         sidecar_io.stop_proc(proc)
         self._stderr_tail = None
 
@@ -380,9 +403,25 @@ class SidecarPool:
         try:
             # 排队时间从总预算扣除，剩余真正下传读循环。
             remain_timeout = max(1.0, timeout - waited)
-            return self._members[idx].call(
-                payload, timeout=remain_timeout,
-                queue_timeout=remain_timeout)
+            try:
+                return self._members[idx].call(
+                    payload, timeout=remain_timeout,
+                    queue_timeout=remain_timeout)
+            except SidecarBusy:
+                # P1：成员刚重启处于冷却 → 若池里还有别的空闲成员，
+                # 换一个继续，不把一次瞬时重启放大成整池失败。
+                with self._cond:
+                    alt = [i for i in range(self.size)
+                           if i not in self._busy and i != idx]
+                if not alt:
+                    raise
+                with self._cond:
+                    self._busy.discard(idx)
+                    self._busy.add(alt[0])
+                    idx = alt[0]
+                return self._members[idx].call(
+                    payload, timeout=remain_timeout,
+                    queue_timeout=remain_timeout)
         finally:
             with self._cond:
                 self._busy.discard(idx)

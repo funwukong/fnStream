@@ -151,6 +151,29 @@ PROBE_INTERVAL_SECONDS = 15.0
 PROBE_TIMEOUT_SECONDS = 6.0
 PROBE_FAIL_LIMIT = max(1, int(os.environ.get(
     "FNMEDIA_HEALTH_FAIL_LIMIT", "6")))
+TARGET_WAIT_SECONDS = max(5.0, float(os.environ.get(
+    "FNMEDIA_TARGET_WAIT", "45")))
+
+
+def _wait_for_official_target(timeout: float = TARGET_WAIT_SECONDS):
+    """等待官方 socket 在应用中心重启窗口内恢复。
+
+    飞牛影视重启/升级时 trim_media.sock 可能短暂消失；直接把这视为
+    身份错误会让 systemd 反复拉起 fnstream，最终安装回调只显示
+    “接管服务启动失败”。在有界窗口内重试，仍失败才返回最后一次结果。
+    """
+    deadline = time.monotonic() + max(1.0, float(timeout))
+    last = (False, None, None)
+    while time.monotonic() < deadline:
+        if TARGET.exists():
+            last = is_official(TARGET)
+            if last[0]:
+                return last
+            # socket 已存在但还不是官方监听者，短暂等待服务完成切换。
+            _log.debug("target exists but is not official yet: %s %s",
+                       last[1], last[2])
+        time.sleep(0.5)
+    return last
 
 
 def health_probe(staged, timeout=20):
@@ -189,6 +212,68 @@ def health_probe(staged, timeout=20):
     return False, reason
 
 
+def _thread_health_ok(path, timeout=2.0) -> bool:
+    """P0：独立线程探活 socket。事件循环被占满时它仍应即时应答。"""
+    deadline = time.time() + max(0.2, float(timeout))
+    try:
+        s = socket.socket(socket.AF_UNIX)
+        try:
+            s.settimeout(max(0.1, deadline - time.time()))
+            s.connect(str(path))
+            s.sendall(b"GET / HTTP/1.0\r\nHost: x\r\n\r\n")
+            data = b""
+            while time.time() < deadline:
+                c = s.recv(4096)
+                if not c:
+                    break
+                data += c
+                if b'"ok":true' in data:
+                    break
+            return b"200 OK" in data and b'"ok":true' in data
+        finally:
+            s.close()
+    except OSError:
+        _log.debug("thread health probe failed", exc_info=True)
+        return False
+
+
+def _health_sock_candidates(staged):
+    """看门狗侧的健康 socket 候选路径（按优先级）。
+
+    2026-12-18 真机日志复盘：子进程拿到的 FNM_HEALTH_SOCK 是
+    STATE/"health.sock"（/run/fnstream/health.sock），但看门狗自身环境里
+    没有这个变量，旧回退按 staged 父目录算出 /var/run/health.sock ——
+    路径对不上，独立线程探活永远落空并回落 in-loop 探活，事件循环一忙就
+    仍被连续判死重启。这里把 STATE 下的真实路径纳入候选，并在命中时打日志。
+    """
+    out = []
+    env = os.environ.get("FNM_HEALTH_SOCK", "").strip()
+    if env:
+        out.append(Path(env))
+    out.append(STATE / "health.sock")
+    try:
+        out.append(Path(staged).parent / "health.sock")
+    except (TypeError, ValueError, OSError):
+        pass
+    uniq = []
+    for p in out:
+        if p not in uniq:
+            uniq.append(p)
+    return uniq
+
+
+def health_probe_dual(staged, timeout=20):
+    """先探独立线程健康 socket；有响应即判存活（事件循环忙但不误杀）。
+    独立 socket 不存在/无响应时回落原事件循环探活，保持既有失败原因语义。"""
+    for th in _health_sock_candidates(staged):
+        try:
+            if th.exists() and _thread_health_ok(th, timeout=min(2.0, timeout)):
+                return True, ""
+        except OSError:
+            _log.debug("thread health probe skipped: %s", th, exc_info=True)
+    return health_probe(staged, timeout=timeout)
+
+
 def health_ok(staged, timeout=20):
     return health_probe(staged, timeout=timeout)[0]
 
@@ -217,8 +302,8 @@ def main():
             except FileNotFoundError:
                 pass
             return 2
-    # 预检：target 必须官方；upstream 不得存活
-    ok, pid, exe = is_official(TARGET)
+    # 预检：target 必须官方；应用中心重启影视时允许短暂等待 socket 恢复。
+    ok, pid, exe = _wait_for_official_target()
     if not ok:
         # 已被接管（我们自己）则直接报错退出，不重复接管
         if UPSTREAM.exists():
@@ -236,17 +321,33 @@ def main():
 
     staged = STATE / "listen.sock"
     staged.unlink(missing_ok=True)
+    _health_sock = STATE / "health.sock"
+    _health_sock.unlink(missing_ok=True)
     env = os.environ.copy()
     env["FNMEDIA_UPSTREAM_SOCK"] = str(UPSTREAM)
+    env["FNM_HEALTH_SOCK"] = str(_health_sock)
     env["PYTHONUNBUFFERED"] = "1"
     # 同 systemd 模板：fpk 路径不经模板渲染时也收敛 malloc arena
     # （setdefault 尊重用户显式设置）。
     env.setdefault("MALLOC_ARENA_MAX", "2")
     env.setdefault("MALLOC_TRIM_THRESHOLD_", "65536")
+    # 子进程 stdout/stderr 必须写入 supervisor 日志；否则 uvicorn 的导入
+    # 异常、依赖版本不兼容或 Unix socket 创建失败只会表现为“提前退出”。
+    _child_log = os.environ.get("FNSTREAM_CHILD_LOG",
+                                str(BASE / "state/logs/uvicorn.log")).strip()
+    _child_fh = None
+    if _child_log:
+        try:
+            Path(_child_log).parent.mkdir(parents=True, exist_ok=True)
+            _child_fh = open(_child_log, "a", encoding="utf-8", buffering=1)
+        except OSError:
+            _log.warning("无法打开 uvicorn 子进程日志: %s", _child_log,
+                         exc_info=True)
     child = subprocess.Popen(
         [str(PY), "-m", "uvicorn", "app:app", "--app-dir", str(PROXY),
          "--uds", str(staged), "--no-access-log"],
-        cwd=str(PROXY), env=env)
+        cwd=str(PROXY), env=env, stdout=_child_fh or subprocess.PIPE,
+        stderr=subprocess.STDOUT, text=True, bufsize=1)
 
     moved = False
     try:
@@ -259,7 +360,16 @@ def main():
         _steps = max(80, int(_stage_wait / 0.2))
         for _ in range(_steps):
             if child.poll() is not None:
-                log("uvicorn 提前退出")
+                _tail = ""
+                if _child_fh is None and child.stdout is not None:
+                    try:
+                        _tail = "".join(child.stdout.readlines()[-80:])
+                    except (OSError, ValueError):
+                        _log.debug("读取 uvicorn 退出输出失败", exc_info=True)
+                log(f"uvicorn 提前退出 rc={child.returncode}")
+                if _tail:
+                    for _line in _tail.rstrip().splitlines():
+                        log(f"uvicorn: {_line}")
                 return 1
             if staged.exists():
                 try:
@@ -277,7 +387,7 @@ def main():
         # 健康检查超时与 FNMEDIA_STAGE_WAIT 联动（P1-A3）：大库加载需 20–25s，
         # 固定 20s 易误判失败；取 stage_wait 与 60s 的较小值，下限 20s。
         _health_timeout = max(20.0, min(_stage_wait, 60.0))
-        if not health_ok(staged, timeout=_health_timeout):
+        if not health_probe_dual(staged, timeout=_health_timeout)[0]:
             child.terminate()
             log("健康检查失败，不接管")
             return 1
@@ -336,7 +446,7 @@ def main():
                 break
             if time.time() >= _next_probe:
                 _next_probe = time.time() + PROBE_INTERVAL_SECONDS
-                _ok, _reason = health_probe(
+                _ok, _reason = health_probe_dual(
                     TARGET, timeout=PROBE_TIMEOUT_SECONDS)
                 if _ok:
                     if _health_fail:
@@ -401,6 +511,11 @@ def main():
                 child.wait(timeout=8)
             except subprocess.TimeoutExpired:
                 child.kill()
+        if _child_fh is not None:
+            try:
+                _child_fh.close()
+            except OSError:
+                pass
         if moved:
             # 我们的 socket 现在占着 TARGET，先删掉再换回官方
             time.sleep(0.3)

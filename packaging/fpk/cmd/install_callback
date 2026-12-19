@@ -19,5 +19,5 @@ if [ "$need_deps" = "1" ]; then
     fnstream_fail "Python 运行环境准备失败（已尝试内置离线包与多个国内镜像），详见 ${FNSTREAM_LOG}"
   }
 fi
-bash deploy/install.sh >> "${FNSTREAM_LOG}" 2>&1 || { tail -n 8 "${FNSTREAM_LOG}" >&2 || true; fnstream_fail "接管服务启动失败，详见 ${FNSTREAM_LOG}"; }
+bash deploy/install.sh >> "${FNSTREAM_LOG}" 2>&1 || { tail -n 40 "${FNSTREAM_LOG}" >&2 || true; fnstream_fail "接管服务启动失败，详见 ${FNSTREAM_LOG}"; }
 exit 0

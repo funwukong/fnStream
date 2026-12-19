@@ -896,7 +896,7 @@ html[data-hide-score] .qbadge{font-size:10px}
       <!-- >>> PRIVATE:IDJ -->
       <div class="card" style="margin-top:14px">
         <div class="card-title">📦 订阅安装（idj + guoapp）</div>
-        <p class="card-sub">idj 插件与 guoapp 模块统一管理：可启停、删除、测延时、设<strong>独立库</strong>（设独立库自动启用，入口与资源站页一致）。<strong>一键测试</strong>无弹窗，idj+guoapp 一起测、<strong>未安装的 guoapp 也测</strong>（测模块文件可达，不安装不运行）；<strong>失败排最后不删除</strong>，标失败原因（超时/403/空数据/解析失败），10 分钟后自动复测一次。排序：<strong>已启用按延时低到高置顶</strong> → 未启用按延时 → 未安装 → <strong>新上传 idj 排最底</strong>（带「新」标记，启用后消失）→ 失败最后。延时落盘，重启不丢。勾选可批量启用/停用/删除/设独立库。idj 新导入默认不启用；guoapp 勾选即安装、每 24 小时自动检测更新。资源站页同样可管理已装 idj/guoapp（测延时/启停/独立库/删除）。</p>
+        <p class="card-sub">idj 插件与 guoapp 模块统一管理：可启停、删除、测延时、设<strong>独立库</strong>（设独立库自动启用，入口与资源站页一致）。<strong>一键测试</strong>无弹窗，idj+guoapp 一起测、<strong>未安装的 guoapp 也测</strong>（测模块文件可达，不安装不运行）；<strong>失败排最后不删除</strong>，标失败原因（超时/403/空数据/解析失败），1 小时后自动复测一次。排序：<strong>已启用按延时低到高置顶</strong> → 未启用按延时 → 未安装 → <strong>新上传 idj 排最底</strong>（带「新」标记，启用后消失）→ 失败最后。延时落盘，重启不丢。勾选可批量启用/停用/删除/设独立库。idj 新导入默认不启用；guoapp 勾选即安装、每 24 小时自动检测更新。资源站页同样可管理已装 idj/guoapp（测延时/启停/独立库/删除）。</p>
         <div id="subUpdateBanner" class="hint" role="status"></div>
         <div class="card-title" style="margin-top:12px">idj 订阅</div>
         <div class="row">
@@ -3355,7 +3355,7 @@ async function subHealthOne(btn,kind,encIdent,encName){
     const msg=$("idjProbeMsg");
     let text;
     if(x&&x.ok)text="健康「"+name+"」"+x.ms+"ms"+(x.count?" · "+x.count+" 条":"")+(x.installed===false?"（未装·文件可达）":"");
-    else if(x)text="失败「"+name+"」"+x.ms+"ms · "+(x.reason||"其它失败")+"："+(x.error||"")+"（不删除，10 分钟后自动复测）";
+    else if(x)text="失败「"+name+"」"+x.ms+"ms · "+(x.reason||"其它失败")+"："+(x.error||"")+"（不删除，1 小时后自动复测）";
     else text="健康检测无结果「"+name+"」"+(((d.retained||[])[0]||{}).reason?"（"+d.retained[0].reason+"）":"（可能被跳过）");
     if(msg)msg.textContent=text;
     toast(text,x&&x.ok?"ok":"fail");
@@ -3413,7 +3413,7 @@ function renderIdjProbe(probe={}){
     msg.textContent=`一键测试完成，正常 ${probe.ok_count} 个，失败 ${probe.fail_count} 个（排最后不删除）`
       +(probe.uninstalled_count?`，含未安装 ${probe.uninstalled_count} 个`:"")
       +(probe.skipped_count?`，跳过 ${probe.skipped_count} 个`:"")
-      +(probe.retest_scheduled?`，失败已排 10 分钟后自动复测`:"");
+      +(probe.retest_scheduled?`，失败已排 1 小时后自动复测`:"");
   }else msg.textContent=probe.state==="failed"?"探测失败，请重试":probe.state==="cancelled"?"探测已取消":"";
 }
 async function pollIdjProbe(){
@@ -3565,7 +3565,7 @@ async function guoHealthProbe(){
     const d=r.data||{};
     let h="健康检测完成：正常 "+(d.ok_count||0)+" 个，失败 "+(d.fail_count||0)+" 个"
       +((d.skipped||[]).length?"，跳过 "+d.skipped.length+" 个":"");
-    h+="<br/>失败排最后不删除，10 分钟后自动复测";
+    h+="<br/>失败排最后不删除，1 小时后自动复测";
     h+="<br/>"+(d.results||[]).map(x=>x.ok
       ?esc(x.name)+' <span style="color:#0a7">健康 '+x.ms+'ms · home '+x.count+' 条</span>'
       :esc(x.name)+' <span style="color:var(--danger)">失败·'+esc(x.reason||"其它失败")+' '+x.ms+'ms：'+esc(x.error||"")+"</span>").join("<br/>");

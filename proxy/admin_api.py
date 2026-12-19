@@ -101,8 +101,12 @@ async def _require_admin(request: Request):
     """校验失败必须抛出异常才能中止 FastAPI 的依赖解析。"""
     from app import config
     candidate = _admin_token_from_request(request)
+    # issue #21：App/TV/旧内核 WebView 不发 Sec-Fetch-Site，旧判定要求
+    # 必须等于 same-origin，缺头即短路到 Bearer 校验 -> 登录后所有写操作 401。
+    # 放宽为「只要不是明确 cross-site 即接受」：cookie 本身 SameSite=strict，
+    # 明确 cross-site 仍拒绝（双保险），缺头客户端恢复走 cookie 会话校验。
     if not candidate and request.headers.get('x-fnmedia-ui') == '1' and \
-            request.headers.get('sec-fetch-site') == 'same-origin' and \
+            request.headers.get('sec-fetch-site') != 'cross-site' and \
             config.valid_admin_session(request.cookies.get(_SESSION_COOKIE, '')):
         return None
     ip = _admin_client_key(request)
@@ -414,7 +418,7 @@ async def ext_admin_token_status(request: Request, response: Response):
     info = config.admin_token_info()
     info['signed_in'] = bool(
         request.headers.get('x-fnmedia-ui') == '1' and
-        request.headers.get('sec-fetch-site') == 'same-origin' and
+        request.headers.get('sec-fetch-site') != 'cross-site' and
         config.valid_admin_session(request.cookies.get(_SESSION_COOKIE, '')))
     return {"code": 0, "msg": "", "data": info}
 
@@ -2781,11 +2785,11 @@ async def _delete_failed_probe_results(result: dict) -> dict:
                 retained_count=len(retained))
 
 
-_FAILED_RETEST_DELAY_S = 600.0
+_FAILED_RETEST_DELAY_S = 3600.0
 
 
 def _schedule_failed_retest(keys, delay: float | None = None) -> int:
-    """失败源 10 分钟后自动复测一次（恢复后排序自动排回前面）。
+    """失败源 1 小时后自动复测一次（恢复后排序自动排回前面）。
 
     同 key 已有待复测不重复排；复测只探测不删除。进程重启后
     health.json 里的 next_retest_at 仍在，下次一键测试会重新排。
@@ -2879,7 +2883,7 @@ async def _run_idj_probe(keys, status, delete_failed: bool = False,
                           deleted=result["deleted"],
                           retained=result["retained"],
                           retained_count=result["retained_count"])
-        # 失败已装源排自动复测（10 分钟后一次，恢复排回前面）。
+        # 失败已装源排自动复测（1 小时后一次，恢复排回前面）。
         failed_keys = [str(r.get("key") or "")
                        for r in (result.get("results") or [])
                        if not r.get("ok") and r.get("key")

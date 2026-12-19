@@ -430,6 +430,12 @@ _SEG_OK_TTL = 600.0  # 与点播清单TTL对齐，防播放中周期整片验活
 # 播放器首分片请求 tee 接力同一下载（边下边播）或命中完整缓存，
 # Range 播放器按字节切片命中。净流量：整片只抓一遍。
 _SEG_TEE_MAX_BYTES = 12 * 1024 * 1024
+# P0：tee 全局预算。此前只有单条上限，多路并发验活/播放可同时驻留
+# N×12MB 且无总闸；这里加并发路数与全局字节上限，超限回退纯 Range/流式，
+# 不牺牲已在进行中的播放。
+_SEG_TEE_MAX_ACTIVE = 4
+_SEG_TEE_MAX_TOTAL_BYTES = 48 * 1024 * 1024
+_SEG_TEE_TOTAL_BYTES = 0
 
 
 class _SegTee:
@@ -450,6 +456,8 @@ class _SegTee:
         self.cond = asyncio.Condition()
         self.task = None
         self.t0 = time.monotonic()
+        # 该 tee 已计入 _SEG_TEE_TOTAL_BYTES 的字节数（pump finally 只释放一次）
+        self.accounted = 0
 
     async def _notify(self):
         async with self.cond:
@@ -460,11 +468,18 @@ _SEG_TEE: dict[tuple, _SegTee] = {}
 
 
 async def _seg_tee_pump(tee: _SegTee, resp, it) -> None:
+    global _SEG_TEE_TOTAL_BYTES
     try:
         async for chunk in it:
             if not chunk:
                 continue
+            # 全局预算：超限时停止继续吸收，但已缓冲部分仍可被播放器消费
+            if _SEG_TEE_TOTAL_BYTES + len(chunk) > _SEG_TEE_MAX_TOTAL_BYTES:
+                tee.error = True
+                break
             tee.buf += chunk
+            _SEG_TEE_TOTAL_BYTES += len(chunk)
+            tee.accounted += len(chunk)
             if len(tee.buf) > _SEG_TEE_MAX_BYTES:
                 tee.error = True
                 break
@@ -508,6 +523,9 @@ async def _seg_tee_pump(tee: _SegTee, resp, it) -> None:
         _log.debug("seg tee pump failed", exc_info=True)
     finally:
         tee.done = True
+        if tee.accounted:
+            _SEG_TEE_TOTAL_BYTES = max(0, _SEG_TEE_TOTAL_BYTES - tee.accounted)
+            tee.accounted = 0
         try:
             await resp.aclose()
         except (httpx.HTTPError, OSError, RuntimeError):
@@ -667,6 +685,14 @@ async def _verify_first_seg_inner(body: str, request: Request,
             _SEG_OK_CACHE[real] = now
             return True
         # 首块已判活：余下后台续下入缓存，main 立即返回。
+        # P0：tee 并发/全局内存预算，超限直接放行（走 Range/流式），不新建缓冲。
+        global _SEG_TEE_TOTAL_BYTES
+        if (len(_SEG_TEE) >= _SEG_TEE_MAX_ACTIVE
+                or _SEG_TEE_TOTAL_BYTES + len(first_chunk)
+                > _SEG_TEE_MAX_TOTAL_BYTES):
+            await r.aclose()
+            _SEG_OK_CACHE[real] = now
+            return True
         m_ext = _EXTINF_RE.search(body)
         first_extinf = float(m_ext.group(1)) if m_ext else 0.0
         hdrs = _safe_response_headers(r.headers,
@@ -674,6 +700,8 @@ async def _verify_first_seg_inner(body: str, request: Request,
         tee = _SegTee(mg, real, r.status_code, hdrs, total, dec,
                       picked, first_extinf)
         tee.buf += first_chunk
+        _SEG_TEE_TOTAL_BYTES += len(first_chunk)
+        tee.accounted += len(first_chunk)
         if first_chunk[:8] == b"\x89PNG\r\n\x1a\n":
             tee.needs_transform = True
         if total and first_extinf > 0 and not tee.needs_transform:
@@ -1749,6 +1777,16 @@ _PLAYLIST_FUT: dict[str, asyncio.Future] = {}
 # 不入负缓存（保留退避重试语义）。
 _PLAYLIST_NEG: dict[str, float] = {}
 _PLAYLIST_NEG_TTL = 8.0  # 瞬时失败(403签名/ConnectError)不锁30s，8s仍挡住3s重试风暴
+# P2：负缓存条数上限与 LRU 淘汰。旧实现在写入时「超过 512 就整表 clear()」，
+# 一次瞬时抖动会把全部失败保护清空、所有坏清单立刻重抓；改为淘汰最旧一条，
+# 其余 key 的退避语义不变。
+_PLAYLIST_NEG_MAX = 512
+
+
+def _playlist_neg_put(key: str, until: float) -> None:
+    _PLAYLIST_NEG[key] = until
+    while len(_PLAYLIST_NEG) > _PLAYLIST_NEG_MAX:
+        _PLAYLIST_NEG.pop(next(iter(_PLAYLIST_NEG)), None)
 
 
 def trim_playlist_caches(level: int = 1) -> dict:
@@ -2046,6 +2084,12 @@ async def _build_playlist_body(mg: str, picked: dict, request: Request):
     from app import _fetch_playlist, _resolve_if_needed, _seg_url, _self_url, b64e, ext_client  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
     was_redirect = bool(picked.get("redirect"))
     await _resolve_if_needed(picked, request)
+    # P0（2026-12-18 日志复盘）：idj 插件返回无效播放信息时 resolve 已失败并
+    # 写下 resolve_error，但旧实现继续拿原始剧集标识（日志里的 url=1）去
+    # 抓清单 -> ValueError url=1，随后又被占位通道反复重试成 200/502 抖动。
+    # 解析失败没有自愈可能：这里立即返回，由调用方直接回 502 并标坏线换线。
+    if picked.get("resolve_error"):
+        return None, None
     # 解析规则可能在部分源侧刷新 Referer/Cookie/User-Agent；必须读取更新后的 headers。
     headers = dict(picked.get("headers") or {})
     src_url = _self_url(picked["url"])
@@ -2284,9 +2328,7 @@ async def _get_playlist_cached(mg: str, picked: dict, request: Request):
                                    exc_info=True)
                 elif body is None and "hongguo_web" not in str(
                         picked.get("url") or ""):
-                    if len(_PLAYLIST_NEG) > 512:
-                        _PLAYLIST_NEG.clear()
-                    _PLAYLIST_NEG[key] = _now() + _PLAYLIST_NEG_TTL
+                    _playlist_neg_put(key, _now() + _PLAYLIST_NEG_TTL)
                 if not fut.done():
                     fut.set_result(body)
             except Exception as exc:
@@ -2694,6 +2736,11 @@ _MAIN_SERVE_FUT: dict[str, asyncio.Future] = {}
 # "Future exception was never retrieved"；done 回调取回后记在这里。
 _MAIN_SERVE_BG_FAILS: dict[str, int] = {}
 _MAIN_SERVE_BG_FAILS_MAX = 2000  # 失败计数键上限：淘汰最旧（计数非关键数据）
+# P0：慢线超时画像（bk -> 最近一次占位超时时刻）。同一 mg/线/集在冷却期内
+# 再次起播时首请求预算减半，避免每条重试都吃满 2.4s；成功后清除。
+_MAIN_SLOW_PENALTY: dict[str, float] = {}
+_MAIN_SLOW_PENALTY_TTL = 60.0
+_MAIN_SLOW_PENALTY_MAX = 2000
 
 
 def _main_serve_fut_done(bk: str, fut: asyncio.Future):
@@ -2714,6 +2761,8 @@ def _main_serve_fut_done(bk: str, fut: asyncio.Future):
                              _MAIN_SERVE_BG_FAILS.get(bk, 0) + 1,
                              _MAIN_SERVE_BG_FAILS_MAX)
                 _log.warning("慢线后台取流失败 %s: %s", bk, exc, exc_info=exc)
+            else:
+                _MAIN_SLOW_PENALTY.pop(bk, None)
         if _MAIN_SERVE_FUT.get(bk) is fut:
             _MAIN_SERVE_FUT.pop(bk, None)
     return _drop
@@ -2984,6 +3033,10 @@ def _first_variant(text: str, base: str) -> str | None:
 # 取清单/分片单次操作的总耗时上限（秒，2A/P1-D5）：_fetch_playlist 与
 # 分片重试共享该预算，不再按“次数×单次超时”累到 120–135 秒。
 _FETCH_TOTAL_BUDGET = 60.0
+# 非网盘线路（普通 CMS/idj/guoapp）：清单抓取总预算 25s。日志 13 里
+# idj-8c04bb3d68c978 线单次 playlist_ms=45764（ConnectTimeout 叠加重试），
+# 播放器早在这之前就超时重拉，长预算只是把死线占着连接池和事件循环。
+_FETCH_TOTAL_BUDGET_FAST = 25.0
 
 
 async def _fetch_playlist(request: Request, url: str, headers: dict,
@@ -3016,7 +3069,9 @@ async def _fetch_playlist_inner(request: Request, url: str, headers: dict,
     if "/v/api/ext/pan/" in url and timeout <= 15.0:
         timeout = 45.0
     if deadline is None:
-        deadline = asyncio.get_running_loop().time() + _FETCH_TOTAL_BUDGET
+        deadline = asyncio.get_running_loop().time() + (
+            _FETCH_TOTAL_BUDGET if "/v/api/ext/pan/" in url
+            else _FETCH_TOTAL_BUDGET_FAST)
     cur, text = url, None
     for _ in range(4):
         try:
@@ -3145,6 +3200,14 @@ async def _hls_main_inner(mg: str, request: Request):
         idj_note_explicit_line(picked, explicit_line)
 
     async def _serve_normal(picked: dict):
+        # P0（2026-12-18 日志复盘）：解析失败是定论，没有自愈可能。旧实现带着
+        # resolve_error 继续 _ensure_playable / 取清单，日志里表现为 TV 每 2 秒
+        # 重拉 main 得到 200 占位与 502 交替（idj-b7fc4e165f2640 线 url=1），
+        # 反复触发 sidecar 解析。这里入口即定论：标坏线 + 直接 502。
+        if picked.get("resolve_error"):
+            _mark_line_bad(picked)
+            return Response(picked.get("resolve_error_msg") or "规则解析失败",
+                            status_code=502)
         # 整条“解析+换线+建清单”服务逻辑（上游 v1.0.0 _serve_normal）。
         # 解冻第 3 项：pick_faster_line（播放中静默换线）已接线——见下方
         # _maybe_mid_switch；_cached_sibling_playlist 仍是冻结功能，本次不搬。
@@ -3196,6 +3259,9 @@ async def _hls_main_inner(mg: str, request: Request):
             # 慢线占位会让客户端一直转圈，而解析失败没有"后台自愈"的可能。
             # resolve_error 由解析链写入（无写入方时该分支不触发，属预留钩子）。
             if picked.get("resolve_error"):
+                # P0：解析失败是定论（不是瞬时抖动），记坏线让后续起播直接
+                # 绕过（_dodge_known_bad），避免同一条死线被 TV 每 2 秒重试。
+                _mark_line_bad(picked)
                 return Response(picked.get("resolve_error_msg") or "规则解析失败",
                                 status_code=502)
             # 上游 v0.2.42/v0.2.70：普通 CMS 抓流失败直接报错，不返回假 HLS 造成无限占位；
@@ -3324,6 +3390,12 @@ async def _hls_main_inner(mg: str, request: Request):
     #    否则前一次探测卡住时，后续重试全部挂在同一个 _serve_normal 上。
     #  - 仅爬虫/drpy/专有解码/小雅这类慢源：短预算到点先回占位、后台自愈，
     #    播放器周期重拉转正片。
+    if picked.get("resolve_error"):
+        # 同上：解析已失败（例如 preset 阶段已解过且失败），外层不再起后台任务
+        # 或给占位，直接 502 让播放器换线。
+        _mark_line_bad(picked)
+        return Response(picked.get("resolve_error_msg") or "规则解析失败",
+                        status_code=502)
     slow_source = _is_slow_line(picked)
     if not slow_source:
         # v0.2.42：普通 CMS 每次 main 独立执行。不要在外层再做单飞合并，
@@ -3359,13 +3431,25 @@ async def _hls_main_inner(mg: str, request: Request):
                 _log.debug("bg stage log failed", exc_info=True)
         fut.add_done_callback(_bg_stage_log)
     try:
-        # 后续轮询不等满2.4s预算：后台未完成时立即回占位，
-        # 完成即下一次轮询转正片（日志同mg连续8次2403ms）。
+        if _existed:
+            # P0：后续轮询不再白等 0.3s。后台任务仍在跑时立即回占位，
+            # 把事件循环/连接槽让给海报、清单和分片请求（日志里同 mg
+            # 连续多次 2403ms 占位即源于此）；完成则下一次轮询转正片。
+            if not fut.done():
+                _set_state(request, _main_timed_out=True)
+                return _placeholder_or_502(mg, bk)
+            return fut.result()
+        # 首个请求仍按慢线预算有界等待，超时回占位但后台任务继续。
+        _pen = _MAIN_SLOW_PENALTY.get(bk)
+        _budget_s = _budget_left(floor=0.2)
+        if _pen and time.monotonic() - _pen < _MAIN_SLOW_PENALTY_TTL:
+            _budget_s = max(0.2, _budget_s * 0.5)
         return await asyncio.wait_for(
-            asyncio.shield(fut),
-            timeout=0.3 if _existed else _budget_left(floor=0.2))
+            asyncio.shield(fut), timeout=_budget_s)
     except asyncio.TimeoutError:
         _set_state(request, _main_timed_out=True)
+        _bounded_put(_MAIN_SLOW_PENALTY, bk, time.monotonic(),
+                     _MAIN_SLOW_PENALTY_MAX)
         # 解析已失败（picked 上已有原因）时不再给占位：解析失败没有自愈可能。
         if picked.get("resolve_error"):
             return Response(picked.get("resolve_error_msg") or "规则解析失败",

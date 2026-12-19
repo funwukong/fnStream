@@ -65,7 +65,7 @@ def test_ui_controls_present():
                   "只看失败", "只看新上传", 'class="subPick"',
                   "function subBulk(action)", "/v/api/ext/sub/bulk",
                   "新</span>", "失败·", "未装·文件可达",
-                  "10 分钟后自动复测", "测延时"):
+                  "1 小时后自动复测", "测延时"):
         assert token in HTML, token
     # 一键测试无确认弹窗
     seg = HTML[HTML.index("async function idjHealthProbe()"):]

@@ -261,11 +261,20 @@ class PosterQueue:
     def _limit(self, host, capacity):
         limit = self.limits.get(host)
         if limit is None:
+            global_sem = self.limits.get(None)
+            if host is None and global_sem is not None:
+                return global_sem
             if len(self.limits) > 512:
-                # 清理 host 信号量防无界增长，但保留全局信号量，
-                # 否则正在持有的全局名额会被新信号量绕过、限流失效。
-                global_sem = self.limits.get(None)
-                self.limits.clear()
+                # P1：只淘汰空闲 host 信号量（无持有者、无等待者）。
+                # 旧实现清空整表会让正在持有的 host 名额被新信号量绕过；
+                # 全局信号量始终保留，限流口径不变。
+                for _h, _sem in list(self.limits.items()):
+                    if _h is None or _sem is global_sem:
+                        continue
+                    if not _sem.locked() and not getattr(_sem, "_waiters", None):
+                        self.limits.pop(_h, None)
+                        if len(self.limits) <= 512:
+                            break
                 if global_sem is not None:
                     self.limits[None] = global_sem
             limit = self.limits[host] = asyncio.Semaphore(capacity)
@@ -457,6 +466,11 @@ _poster_disk_writing: set[str] = set()
 _poster_disk_lock = threading.Lock()
 # 清理节流：每次触发清理之间至少隔 60s，避免首屏并发写连续触发全目录扫描
 _poster_disk_gc_last = 0.0
+# P1：磁盘占用增量记账。旧实现每次写入都 iterdir+stat 全目录，首屏
+# 22 张海报并发出图会把整个缓存目录扫 22 遍。这里只在首次写入（或
+# 预算/目录被外部改动）时做一次全量对账，之后按字节增量判断是否 GC。
+_poster_disk_bytes = -1
+_poster_disk_files = 0
 
 
 def _poster_disk_enabled() -> bool:
@@ -521,7 +535,7 @@ def _poster_disk_read(url: str):
 def _poster_disk_gc(force: bool = False) -> None:
     """容量/过期双维度清理：删过期文件；仍超限时按 mtime 删最旧。
     节流 60s（首屏并发写一批海报只触发一次全目录扫描）。"""
-    global _poster_disk_gc_last
+    global _poster_disk_gc_last, _poster_disk_bytes, _poster_disk_files
     now = time.monotonic()
     if not force and now - _poster_disk_gc_last < 60.0:
         return
@@ -538,6 +552,8 @@ def _poster_disk_gc(force: bool = False) -> None:
                     total += st.st_size
             except OSError:
                 continue
+        _poster_disk_bytes = total
+        _poster_disk_files = len(entries)
         budget = _poster_disk_max_bytes()
         # 先删过期
         keep = []
@@ -565,6 +581,7 @@ def _poster_disk_gc(force: bool = False) -> None:
                 except OSError:
                     _log.debug("_poster_disk_gc unlink evict failed",
                                exc_info=True)
+        _poster_disk_bytes = total
     except Exception:
         _log.debug("_poster_disk_gc failed", exc_info=True)
 
@@ -579,6 +596,7 @@ def _poster_disk_write(url: str, content: bytes) -> None:
         _poster_disk_writing.add(url)
 
     def _job():
+        global _poster_disk_bytes, _poster_disk_files
         try:
             if _poster_disk_read(url) is not None:
                 return  # 已有（并发或重启前写过）
@@ -587,7 +605,13 @@ def _poster_disk_write(url: str, content: bytes) -> None:
             tmp = p.with_suffix(".tmp")
             tmp.write_bytes(content)
             tmp.replace(p)
-            _poster_disk_gc()
+            with _poster_disk_lock:
+                _poster_disk_bytes = max(0, _poster_disk_bytes) + len(content)
+                _poster_disk_files += 1
+            # 仅当累计字节越过预算（或对账值未知）才触发全目录 GC。
+            _budget = _poster_disk_max_bytes()
+            if _poster_disk_bytes < 0 or _poster_disk_bytes > _budget:
+                _poster_disk_gc()
         except Exception:
             _log.debug("_poster_disk_write failed", exc_info=True)
         finally:

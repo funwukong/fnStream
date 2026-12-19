@@ -1089,6 +1089,17 @@ _FOLDER_BIND_WAIT = 8.0
 # 给首屏一个有界等待：超时先回同构空墙（code=0、list=[]），翻页任务继续在后台跑，
 # 用户刷新/滚动第二次就命中缓存。取值 6s：够慢源出一页，也不至于让网关先超时。
 _CATALOG_WINDOW_WAIT = 6.0
+# P0：ai_adult 聚合首屏要跨 CMS + idj/guoapp 合成路由，冷启动常越过 6s
+# 窗口；给它更短的有界等待（仍受 _CATALOG_WINDOW_WAIT 上限与测试 patch 约束），
+# 超时回已物化缓存并在后台继续翻页，避免把网页端拖到网关超时。
+_AI_ADULT_WINDOW_WAIT = 3.0
+
+
+def _catalog_window_wait(cat: str) -> float:
+    """分类首屏等待预算（秒）；实时读模块变量以兼容测试 patch。"""
+    if cat == catalogmod.AI_ADULT_CAT:
+        return min(_CATALOG_WINDOW_WAIT, _AI_ADULT_WINDOW_WAIT)
+    return _CATALOG_WINDOW_WAIT
 _FOLDER_FAST_SOFT = 2.0
 # 快源搜索的硬超时（wait_for 上限）：并发争用时快源可能 1.5s+ 才返回，给 4s 防止
 # 本来能命中的搜索被短超时截断。正常情况下提前返回参数会让它在 ~0.5s 就收手。
@@ -1403,15 +1414,110 @@ async def _pan_cache_cleanup_once(force: bool = False) -> dict:
     return out
 
 
+_HEALTH_THREAD_STOP = None
+
+
+def _start_thread_health_server(path: str, lag_getter=None):
+    """P0：独立线程 Unix socket 探活，不经过 asyncio 事件循环。
+
+    看门狗探活此前走同一事件循环：预热/海报洪峰把 loop 占满时，健康请求
+    一起排队超时，连续失败会误回滚。这里用阻塞线程直接应答 HTTP/1.0，
+    事件循环卡住时仍能返回存活信号（只表示进程/线程活着，不代表业务可用）。
+    """
+    import socket as _sk
+    import threading as _th
+    if not hasattr(_sk, "AF_UNIX") or not path:
+        return None
+    try:
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        srv = _sk.socket(_sk.AF_UNIX, _sk.SOCK_STREAM)
+        srv.bind(path)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            _log.debug("health socket chmod failed", exc_info=True)
+        srv.listen(8)
+        srv.settimeout(0.5)
+    except OSError:
+        _log.debug("thread health server unavailable", exc_info=True)
+        return None
+    stop = _th.Event()
+
+    def _serve():
+        while not stop.is_set():
+            try:
+                conn, _ = srv.accept()
+            except _sk.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                conn.settimeout(1.0)
+                try:
+                    conn.recv(4096)
+                except OSError:
+                    pass
+                try:
+                    _lag = (lag_getter() if lag_getter is not None
+                            else loop_lag_snapshot())
+                    _lag_ms = float((_lag or {}).get("last_ms") or 0.0)
+                    _lag_age = float((_lag or {}).get("age_s", -1.0))
+                except (NameError, TypeError, ValueError, AttributeError):
+                    _lag_ms = 0.0
+                    _lag_age = -1.0
+                body = (
+                    '{"ok":true,"service":"fnstream","source":"thread",'
+                    f'"loop_lag_ms":{_lag_ms:.1f},'
+                    f'"loop_lag_age_s":{_lag_age:.2f}}}').encode()
+                conn.sendall(
+                    b"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n"
+                    b"Content-Length: " + str(len(body)).encode() +
+                    b"\r\nConnection: close\r\n\r\n" + body)
+            except OSError:
+                _log.debug("thread health conn failed", exc_info=True)
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+        try:
+            srv.close()
+        except OSError:
+            pass
+        try:
+            os.unlink(path)
+        except OSError:
+            _log.debug("health socket cleanup failed", exc_info=True)
+
+    t = _th.Thread(target=_serve, name="fnstream-health", daemon=True)
+    t.start()
+    return stop, t
+
+
+def _stop_thread_health_server(handle) -> None:
+    try:
+        if handle:
+            handle[0].set()
+    except (AttributeError, TypeError, OSError):
+        _log.debug("thread health stop failed", exc_info=True)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # 修 bug「卡死无堆栈无法定位」：注册SIGUSR1堆栈转储，看门狗
     # 判定卡死杀进程前先发此信号，日志留下各线程堆栈定责。
+    # 跨平台：Windows 的 faulthandler 没有 register，signal 也没有 SIGUSR1，
+    # 直接调用会在 lifespan 启动阶段抛 AttributeError 导致整个服务起不来。
     try:
         import faulthandler as _fh
         import signal as _signal
-        _fh.register(_signal.SIGUSR1, all_threads=True, chain=False)
-    except (ImportError, OSError, RuntimeError, ValueError):
+        if hasattr(_fh, "register") and hasattr(_signal, "SIGUSR1"):
+            _fh.register(_signal.SIGUSR1, all_threads=True, chain=False)
+    except (ImportError, OSError, RuntimeError, ValueError, AttributeError):
         _log.debug("faulthandler register failed", exc_info=True)
     app.state.up = httpx.AsyncClient(
         transport=httpx.AsyncHTTPTransport(uds=UPSTREAM_SOCK),
@@ -1445,6 +1551,13 @@ async def lifespan(app: FastAPI):
         _log.info("memory guard ready: %s", _mg.describe())
     except (ImportError, AttributeError, RuntimeError, OSError) as exc:
         _log.warning("memory guard unavailable: %s", exc)
+    # P0：事件循环延迟探针（与看门狗探活互补，用于定位事件循环被占满）。
+    app.state.loop_lag_task = _managed_task(_loop_lag_probe(), name="loop-lag-probe")
+    # P0：独立线程探活 socket（不经过事件循环；看门狗优先探测此 socket）。
+    _hs_path = os.environ.get("FNM_HEALTH_SOCK", "")
+    app.state.health_thread = (_start_thread_health_server(
+        _hs_path, lag_getter=loop_lag_snapshot)
+                               if _hs_path else None)
     # 红果已移除：启动时 kick 一次仅清理旧版残留引擎孤儿进程
     # （kick_refresh 已是 no-op 建库），不停掉它会继续占 CPU。
     hgdjmod.kick_refresh()
@@ -1517,16 +1630,24 @@ async def lifespan(app: FastAPI):
                     _log.debug("auto cache clear: chart reset skipped",
                                exc_info=True)
                 # 3) 目录路由：force 全量重探，成功才替换；失败保留旧路由。
+                # P0：与后台预热共用同一道门，避免定时重建与分类预热叠加
+                # 把单事件循环饿死（日志 23:04/23:06 连环看门狗重启）。
                 rebuilt = False
-                try:
-                    await asyncio.wait_for(
-                        catalog.refresh_routes(config.enabled_sources(),
-                                               force=True),
-                        timeout=catalogmod.REFRESH_FULL_WAIT_TIMEOUT)
-                    rebuilt = True
-                except Exception:  # noqa: BLE001
-                    _log.info("auto cache clear: catalog rebuild failed/timeout, "
-                              "keeping previous routes", exc_info=True)
+                if _prewarm_try_acquire():
+                    try:
+                        await asyncio.wait_for(
+                            catalog.refresh_routes(config.enabled_sources(),
+                                                   force=True),
+                            timeout=catalogmod.REFRESH_FULL_WAIT_TIMEOUT)
+                        rebuilt = True
+                    except Exception:  # noqa: BLE001
+                        _log.info("auto cache clear: catalog rebuild failed/timeout, "
+                                  "keeping previous routes", exc_info=True)
+                    finally:
+                        _prewarm_release()
+                else:
+                    _log.info("auto cache clear: background prewarm active, "
+                              "skip catalog rebuild this round")
                 app.state.auto_cache_last_run = time.time()
                 app.state.auto_cache_next_run = time.time() + interval_s
                 _log.info("auto cache clear done in %.1fs "
@@ -1628,6 +1749,17 @@ async def lifespan(app: FastAPI):
         except (asyncio.CancelledError, Exception):
             pass
         try:
+            _lag_task = getattr(app.state, "loop_lag_task", None)
+            if _lag_task is not None:
+                _lag_task.cancel()
+            _hs = getattr(app.state, "health_thread", None)
+            if _hs is not None:
+                _stop_thread_health_server(_hs)
+                app.state.health_thread = None
+        except Exception:
+            _log.debug("lifespan failed", exc_info=True)
+            pass
+        try:
             app.state.health_task.cancel()
         except Exception:
             _log.debug("lifespan failed", exc_info=True)
@@ -1683,6 +1815,11 @@ async def lifespan(app: FastAPI):
         except Exception:
             _log.debug("lifespan failed", exc_info=True)
             pass
+        # P2：收藏/已看元信息是防抖落盘，关机前同步刷一次，避免丢最后 3s。
+        try:
+            await asyncio.to_thread(marks.flush)
+        except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+            _log.debug("marks flush failed", exc_info=True)
 
 
 # 内存工人 3：海量首屏预热并发度与每轮总预算。旧版 10 类串行、每类
@@ -1699,6 +1836,45 @@ HOT_PREWARM_BUDGET_SECONDS = 120.0
 # 全局预热门：同一时刻只跑一轮预热，后到者直接跳过（预热是
 # 锦上添花，丢一轮无害，下轮300s再试），不排队叠加。
 _PREWARM_ACTIVE = False
+
+# ---- P0：事件循环延迟探针（只读观测，不参与业务决策）----
+# 看门狗通过 Unix socket 探活；当事件循环被同步 CPU/磁盘/预热占满时，
+# 请求会排队到 timeout。这里用 asyncio 心跳测量 loop 延迟，并暴露
+# 最近一次延迟与最大值，供 /_ext/healthz 与日志排障使用。
+_LOOP_LAG_MS = 0.0
+_LOOP_LAG_MAX_MS = 0.0
+_LOOP_LAG_SAMPLES = 0
+_LOOP_LAG_TASK = None
+_LOOP_LAG_LAST_TS = 0.0
+
+
+async def _loop_lag_probe(interval: float = 0.5) -> None:
+    """轻量事件循环延迟探针；异常不影响主服务。"""
+    global _LOOP_LAG_MS, _LOOP_LAG_MAX_MS, _LOOP_LAG_SAMPLES, _LOOP_LAG_LAST_TS
+    while True:
+        try:
+            t0 = time.monotonic()
+            await asyncio.sleep(interval)
+            lag = max(0.0, (time.monotonic() - t0 - interval) * 1000.0)
+            _LOOP_LAG_MS = round(lag, 2)
+            _LOOP_LAG_MAX_MS = round(max(_LOOP_LAG_MAX_MS, lag), 2)
+            _LOOP_LAG_SAMPLES += 1
+            _LOOP_LAG_LAST_TS = time.monotonic()
+            if lag >= 1000.0:
+                _log.warning("event loop lag high: %.0fms", lag)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            _log.debug("loop lag probe failed", exc_info=True)
+            await asyncio.sleep(interval)
+
+
+def loop_lag_snapshot() -> dict:
+    """事件循环延迟快照（毫秒）；无采样时返回 0。"""
+    age = (round(time.monotonic() - _LOOP_LAG_LAST_TS, 2)
+           if _LOOP_LAG_LAST_TS else -1.0)
+    return {"last_ms": _LOOP_LAG_MS, "max_ms": _LOOP_LAG_MAX_MS,
+            "samples": _LOOP_LAG_SAMPLES, "age_s": age}
 
 
 def _prewarm_try_acquire() -> bool:
@@ -1753,6 +1929,27 @@ async def _prewarm_catalog_inner(budget: float) -> None:
     except asyncio.TimeoutError:
         _log.warning("catalog prewarm exceeded %.0fs budget; "
                      "keeping warmed categories", budget)
+
+
+async def _prewarm_ai_adult_first_page(timeout: float = 10.0) -> None:
+    """P0：ai_adult 聚合库首屏低优先级预热（独立开关 + 有路由才跑）。
+
+    放在普通分类预热之后、独立任务中执行，避免与主预热抢同一信号量；
+    只预热首屏窗口，让用户首次进入命中 dense 缓存，而不是吃满 6s 窗口。
+    """
+    try:
+        if not catalogmod._welfare_on():
+            return
+        if not catalog.available(catalogmod.AI_ADULT_CAT):
+            return
+        await asyncio.wait_for(
+            catalog.get_window(catalogmod.AI_ADULT_CAT, 0, 22),
+            timeout=timeout)
+    except asyncio.CancelledError:
+        raise
+    except (OSError, ValueError, TypeError, KeyError, AttributeError,
+            RuntimeError, asyncio.TimeoutError):
+        _log.debug("ai_adult first page prewarm skipped", exc_info=True)
 
 
 def schedule_prewarm_title(og: str, index: int = 0) -> None:
@@ -1857,30 +2054,51 @@ async def _hot_worker(app: FastAPI):
         charts_on = cfg.get("hot_library_enabled", True)
         catalog_on = cfg.get("catalog_library_enabled", True)
         interval = max(1800, int(cfg.get("hot_refresh_interval", 6 * 3600)))
-        if charts_on and chart_cache.stale(interval):
+        # P0（2026-12-18 日志复盘）：此前 hot-worker 的榜单刷新 / 路由刷新 /
+        # 分类预热完全不占 _PREWARM_ACTIVE 门，启动预热 + hot-worker 首轮 +
+        # 定时刷新会三路叠加，把单事件循环饿到看门狗 6 连超时杀进程，重启后
+        # 再演一遍（日志 23:04:54 重启 -> 23:05:23 loop lag 1072ms ->
+        # 23:06:46 起探活连续 6 次超时 -> 23:08:02 再被杀，期间零客户端请求）。
+        # 现在整轮后台刷新统一走同一道门：拿不到门就跳过本轮（后台刷新是
+        # 锦上添花，下个周期再试），绝不排队叠加。
+        if not _prewarm_try_acquire():
+            _log.info("hot worker skipped: another background prewarm/refresh active")
             try:
-                await asyncio.wait_for(chart_cache.refresh(force=True),
-                                       timeout=chartmod.REFRESH_TIMEOUT)
+                await asyncio.wait_for(app.state.stop_hot.wait(), timeout=60)
             except asyncio.TimeoutError:
-                _log.warning("chart refresh timed out; keeping previous cache")
-            except Exception as exc:
-                _log.warning("chart refresh failed, keeping previous cache: %s", exc)
-        if catalog_on and catalog.routes_stale():
-            try:
-                await asyncio.wait_for(
-                    catalog.refresh_routes(config.enabled_sources()),
-                    timeout=catalogmod.REFRESH_WAIT_TIMEOUT)
-            except Exception as exc:
-                _log.warning("catalog routes failed: %s", exc)
-        # 预热海量四库首屏：首次打开现抓多源页面要 6~19s，超过客户端等待就会
-        # 显示“加载失败/空海报墙”。后台先抓一次，页面缓存命中后秒开。
-        # 内存工人 3：gather + 信号量并发 + 每轮总预算（见 _prewarm_catalog）。
-        if catalog_on:
-            app.state.catalog_prewarm = True
-            try:
-                await _prewarm_catalog()
-            finally:
-                app.state.catalog_prewarm = False
+                pass
+            continue
+        try:
+            if charts_on and chart_cache.stale(interval):
+                try:
+                    await asyncio.wait_for(chart_cache.refresh(force=True),
+                                           timeout=chartmod.REFRESH_TIMEOUT)
+                except asyncio.TimeoutError:
+                    _log.warning("chart refresh timed out; keeping previous cache")
+                except Exception as exc:
+                    _log.warning("chart refresh failed, keeping previous cache: %s", exc)
+            if catalog_on and catalog.routes_stale():
+                try:
+                    await asyncio.wait_for(
+                        catalog.refresh_routes(config.enabled_sources()),
+                        timeout=catalogmod.REFRESH_WAIT_TIMEOUT)
+                except Exception as exc:
+                    _log.warning("catalog routes failed: %s", exc)
+            # 预热海量四库首屏：首次打开现抓多源页面要 6~19s，超过客户端等待就会
+            # 显示“加载失败/空海报墙”。后台先抓一次，页面缓存命中后秒开。
+            # 内存工人 3：gather + 信号量并发 + 每轮总预算（见 _prewarm_catalog）。
+            if catalog_on:
+                app.state.catalog_prewarm = True
+                try:
+                    await _prewarm_catalog_inner(HOT_PREWARM_BUDGET_SECONDS)
+                finally:
+                    app.state.catalog_prewarm = False
+        finally:
+            _prewarm_release()
+            # P0：ai_adult 首屏独立低优先级预热（不占普通分类预热信号量）。
+            if catalog_on and catalogmod._welfare_on():
+                _managed_task(_prewarm_ai_adult_first_page(),
+                              name="prewarm:ai_adult")
         # 直播订阅定时刷新：按订阅各自间隔到期才拉（普通订阅
         # 10 小时、guoapp zhibo 托管订阅 15 分钟换节目单；
         # 管理台可关，默认开；EPG 随订阅一并拉，过期跳过、失败
@@ -2079,6 +2297,38 @@ def _safe_error_payload(path: str) -> dict:
 # 另有 60 秒总超时（调用方 wait_for 兜底）。
 _DETACHED_WINDOW_TASKS: set = set()
 _DETACHED_WINDOW_MAX = 32
+
+# 直播库是实时入口。用户从影视库返回直播库时，之前超时后转后台的分类
+# 翻页和浏览探活仍可能占用连接池/事件循环，表现为直播库首屏卡住几十秒。
+# 直播请求期间设置前台优先标志，并取消这些可重建的后台任务；直播数据
+# 本身走独立缓存，不需要等待影视库任务完成。
+_LIVE_BROWSE_ACTIVE = 0
+_LIVE_BROWSE_LOCK = threading.Lock()
+
+
+def _live_browse_enter() -> None:
+    global _LIVE_BROWSE_ACTIVE
+    with _LIVE_BROWSE_LOCK:
+        _LIVE_BROWSE_ACTIVE += 1
+    # 已经超时脱离的分类窗口不再对当前直播首屏有价值，立即取消。
+    for task in list(_DETACHED_WINDOW_TASKS):
+        if not task.done():
+            task.cancel()
+    # 浏览探活只用于影视线路预测，直播线路明确不需要。
+    for task in list(_BROWSE_PROBE_TASKS):
+        if not task.done():
+            task.cancel()
+
+
+def _live_browse_leave() -> None:
+    global _LIVE_BROWSE_ACTIVE
+    with _LIVE_BROWSE_LOCK:
+        _LIVE_BROWSE_ACTIVE = max(0, _LIVE_BROWSE_ACTIVE - 1)
+
+
+def _live_browse_is_active() -> bool:
+    with _LIVE_BROWSE_LOCK:
+        return _LIVE_BROWSE_ACTIVE > 0
 
 
 def _keep_window_task(task) -> None:
@@ -5236,11 +5486,38 @@ async def item_list(request: Request):
              or body.get("parent") or body.get("guid"))
     client = _client_of(request)
     parent = body.get("parent_guid") or body.get("parent") or aguid
+    # 直播独立库首屏优先：取消影视库残留的后台翻页/探活，避免
+    # 手机退出影视后重新进入直播时被旧任务拖住。
+    _live_request = False
+    try:
+        _live_src = standalone_source_of(aguid or parent)
+        if _live_src:
+            _live_request = any(
+                str(s.get("id") or "") == _live_src
+                and str(s.get("kind") or "") == "zhibo"
+                for s in standalone_sources_active())
+    except (AttributeError, TypeError, ValueError):
+        _log.debug("live browse detection failed", exc_info=True)
+    # 直播前台标志在真正进入 zhibo 分支时设置，避免权限/其它虚拟库
+    # 早退路径遗留计数。
+    _live_released = False
+
+    def _release_live() -> None:
+        nonlocal _live_released
+        if _live_request and not _live_released:
+            _live_released = True
+            _live_browse_leave()
+
+    # 这里通过 finally 兜底释放，正常直播分支会在 to_thread 完成后提前释放，
+    # 不影响后续影视浏览。
+
+    # 仅在直播独立库分支释放；其它虚拟库不占用直播前台标志。
 
     # —— 媒体库可见权限 ——：子账号无权限 / 被隐藏的虚拟库直接透传官方
     # （官方不认识该 guid → 库不存在）。T4 内部节点按 T4 选片库计。
     if any(g and not _viewer_can_open_lib(request, g)
            for g in (aguid, parent)):
+        _release_live()
         return await forward_upstream(request)
     if aguid == T4_LIB_GUID or parent == T4_LIB_GUID or t4_browser.node(parent):
         started = time.monotonic()
@@ -5365,7 +5642,11 @@ async def item_list(request: Request):
         src = next((s for s in config.all_sources() if s["id"] == sscope), {})
         lib_name = standalone_lib_name(src)
         if str(src.get("kind") or "") == "zhibo":
-            briefs = await asyncio.to_thread(_zhibo_briefs)
+            _live_browse_enter()
+            try:
+                briefs = await asyncio.to_thread(_zhibo_briefs)
+            finally:
+                _release_live()
             page = max(1, int(body.get("page") or body.get("page_index") or 1))
             page_size = max(1, min(int(body.get("page_size") or 22), 100))
             offset = int(body["offset"]) if body.get("offset") is not None \
@@ -5389,6 +5670,7 @@ async def item_list(request: Request):
                 "mdb_name": lib_name, "mdb_category": "Mix", "top_dir": "",
                 "dir": "", "total": len(briefs), "list": rows,
                 "jump_list": None}})
+        _release_live()
         if str(src.get("kind") or "") == "idj":
             try:
                 _page0 = max(1, int(body.get("page") or body.get("page_index") or 1))
@@ -5463,10 +5745,19 @@ async def item_list(request: Request):
             briefs, total = await asyncio.wait_for(
                 asyncio.shield(_sw_task), timeout=_CATALOG_WINDOW_WAIT)
         except (asyncio.TimeoutError, TimeoutError):
-            # 首屏有界等待：超时先回空墙结束骨架屏，后台继续翻页填缓存，
-            # 下次刷新命中（与分类库同策略）。
+            # 首屏有界等待：超时回已物化的 merged 前缀（避免空墙），
+            # 后台继续翻页填缓存，下次刷新命中（与分类库同策略）。
             _log.debug("standalone window timeout: %s", sscope)
             briefs, total = [], 0
+            try:
+                _sc = catalog._standalone_cache.get(sscope) or {}
+                _merged = list(_sc.get("merged") or [])
+                if _merged:
+                    briefs = _merged[offset:offset + page_size]
+                    total = int(_sc.get("total") or 0)
+            except (AttributeError, TypeError, ValueError):
+                _log.debug("standalone cached fallback failed: %s", sscope,
+                           exc_info=True)
         rows = []
         for b in briefs:
             row = inj.search_item(b)
@@ -5507,9 +5798,24 @@ async def item_list(request: Request):
                 "mdb_name": mdb_name, "mdb_category": mdb_cat, "top_dir": "",
                 "dir": "", "total": 0, "list": [], "jump_list": None}})
         # 路由表过期则后台重建（不阻塞）
-        if catalog.routes_stale(config.enabled_sources()) and not catalog._refreshing:
-            _managed_task(catalog.refresh_routes(config.enabled_sources()),
-                          name=f"catalog-refresh:{ccat}")
+        _srcs = None
+        try:
+            _srcs = config.enabled_sources()
+        except AttributeError:
+            _log.debug("config enabled_sources unavailable", exc_info=True)
+        _stale = (catalog.routes_stale(_srcs) if _srcs is not None
+                  else catalog.routes_stale())
+        if _stale and not catalog._refreshing:
+            # 兼容测试/精简 catalog 实现（无 enabled_sources 参数）。
+            if _srcs is not None:
+                try:
+                    _refresh_coro = catalog.refresh_routes(_srcs)
+                except AttributeError:
+                    _log.debug("catalog routes refresh fallback", exc_info=True)
+                    _refresh_coro = catalog.refresh_routes()
+            else:
+                _refresh_coro = catalog.refresh_routes()
+            _managed_task(_refresh_coro, name=f"catalog-refresh:{ccat}")
         page = int(body.get("page") or body.get("p") or body.get("page_index")
                    or body.get("pn") or 1)
         page = max(1, page)
@@ -5530,7 +5836,7 @@ async def item_list(request: Request):
         _keep_window_task(_window_task)
         try:
             briefs = await asyncio.wait_for(
-                asyncio.shield(_window_task), timeout=_CATALOG_WINDOW_WAIT)
+                asyncio.shield(_window_task), timeout=_catalog_window_wait(ccat))
         except asyncio.TimeoutError:
             _log.warning("catalog window timeout: cat=%s offset=%s", ccat, offset)
             # 超时降级出已物化条目（缓存首屏），不再回空墙让用户
@@ -6711,6 +7017,8 @@ async def _browse_probe_worker(ogs: list[str], request: Request) -> None:
     只抓播放清单 / Range 首字节（_probe_latency，build_hls=False，不转码不转存）。
     总预算内完成多少记多少，超时即停；在途标记无论成败/超时/取消都清理。"""
     try:
+        if _live_browse_is_active():
+            return
         max_lines = int(config.read("linepredict_max_lines",3) or 3)
     except (TypeError, ValueError):
         max_lines = 3
@@ -6752,6 +7060,8 @@ async def _browse_probe_worker(ogs: list[str], request: Request) -> None:
 
     async def _probe_one(key: str, cand: dict):
         async with sem:
+            if _live_browse_is_active():
+                return key, None, None
             if not _browse_probe_rate_ok(time.monotonic()):
                 _BROWSE_PROBE_STATS["skipped_rate"] += 1
                 return key, None, None
@@ -6821,6 +7131,10 @@ def _schedule_browse_probe(rows, request) -> None:
 
     调用点在各列表 handler 的 return 之前；开关关闭或无可探行时什么都不做。"""
     try:
+        # 直播库打开时让路给首屏；直播条目本身也没有 CMS 线路预测价值。
+        if _live_browse_is_active():
+            _BROWSE_PROBE_STATS["skipped_workers"] += 1
+            return
         if not _browse_probe_enabled():
             return
         # 建库探测进行中错峰：catalog probe 已占满慢源连接时再叠
@@ -7250,7 +7564,8 @@ async def online_poster(tok_path: str, request: Request):
 
 @app.get("/_ext/healthz")
 async def healthz():
-    return {"ok": True, "service": "fnstream", "upstream": _up_status()}
+    return {"ok": True, "service": "fnstream", "upstream": _up_status(),
+            "loop_lag": loop_lag_snapshot()}
 
 
 def _up_status() -> str:
