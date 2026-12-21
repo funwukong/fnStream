@@ -108,6 +108,7 @@ def test_poster_negative_cache_and_limits():
 
 
 def test_playlist_negative_cache_trim():
+    hls_race._PLAYLIST_NEG.clear()
     hls_race._PLAYLIST_NEG["k"] = time.monotonic() + 30
     out = hls_race.trim_playlist_caches()
     assert out["playlist_neg"] == 1
