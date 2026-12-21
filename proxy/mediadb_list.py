@@ -518,7 +518,7 @@ async def _build_mediadb_virtual_cards_inner(request: Request, viewer: dict,
                     _standalone_libs.standalone_cat_lib_guid(scope, cat),
                     _standalone_libs.standalone_cat_lib_name(s, cat),
                     _standalone_libs.standalone_cat_mdb(s, cat))
-                if _is_script_lib(s):
+                if _is_script_lib(s) or str(s.get("kind") or "") == "dblib":
                     ps = [inj._poster(p) for p in
                           _standalone_libs.standalone_cat_posters(
                               s, cat, 8) if p]
@@ -528,6 +528,14 @@ async def _build_mediadb_virtual_cards_inner(request: Request, viewer: dict,
                     poster_jobs.append((card, _catalog_card_posters(
                         cat, scope=scope, limit=8, deadline=deadline),
                         f"mediadb-card-poster:standalone-cat:{scope}:{cat}"))
+            continue
+        if str(s.get("kind") or "") == "dblib":
+            import dblib as _dblib
+            ps = [inj._poster(x) for x in _dblib.posters(s, 8) if x]
+            card = _card(standalone_lib_guid(scope), standalone_lib_name(s),
+                         "Mix")
+            card["poster"] = ps[0] if ps else ""
+            card["posters"] = ps
             continue
         if str(s.get("kind") or "") == "zhibo":
             briefs = await asyncio.to_thread(_zhibo_briefs)
@@ -874,6 +882,21 @@ async def mdb_detail_impl(guid: str, request: Request):
     sscope = standalone_source_of(guid)
     if sscope and any(s["id"] == sscope for s in standalone_sources_active()):
         src = next((s for s in config.all_sources() if s["id"] == sscope), {})
+        if str(src.get("kind") or "") == "dblib":
+            import dblib as _dblib
+            posters = [inj._poster(x) for x in _dblib.posters(src, 8) if x]
+            payload = {
+                "guid": guid, "name": standalone_lib_name(src),
+                "category": "Mix", "dir_list": [], "lan": "zh-CN",
+                "auto_scrap_subtitle": 0, "include_adult": False,
+                "subtitle_lan": "zh-CN",
+                "poster": posters[0] if posters else "",
+                "poster_type": 0, "posters": posters, "view_type": 0,
+                "last_update_time": 0, "sort_num": 0,
+                "auto_progress_thumb": 0, "skip_filesize": 0,
+                "prefer_local_nfo": 0, "refresh_disabled": True,
+            }
+            return JSONResponse({"code": 0, "msg": "", "data": payload})
         if str(src.get("kind") or "") == "zhibo":
             posters = [inj._poster(b["poster"]) for b in await asyncio.to_thread(_zhibo_briefs)
                        if b.get("poster")][:8]
@@ -1037,6 +1060,13 @@ async def mediadb_sum_impl(request: Request):
                     payload["data"][_standalone_libs.standalone_cat_lib_guid(
                         scope, cat)] = n
                     total_added += n
+            continue
+        if str(s.get("kind") or "") == "dblib":
+            import dblib as _dblib
+            n = _dblib.count(s)
+            if n:
+                payload["data"][standalone_lib_guid(scope)] = n
+                total_added += n
             continue
         if str(s.get("kind") or "") == "zhibo":
             import zhibo as _zb

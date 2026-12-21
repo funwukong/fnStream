@@ -225,6 +225,23 @@ def health_snapshot() -> dict:
                 if isinstance(v, dict)}
 
 
+# 修 bug「停用/失效插件影片停在库卡不能播放」：失效只认非瞬态真失败，
+# 超时/拥堵是慢源不算失效、不移除，自动复测恢复后照常显示。
+_INVALID_REASONS = frozenset({"空数据", "解析失败", "403 拦截"})
+
+
+def invalid_keys() -> list[str]:
+    """健康记录为非瞬态真失败的插件 key（影片应从库中移除）。"""
+    out = []
+    for k, v in health_snapshot().items():
+        if not isinstance(v, dict) or v.get("ok") is not False:
+            continue
+        reason = str(v.get("reason") or failure_reason(v.get("error") or ""))
+        if reason in _INVALID_REASONS:
+            out.append(k)
+    return out
+
+
 def _record_health(key: str, ok: bool, ms: float, error: str = "",
                    method: str = "") -> None:
     """记录一次插件调用结果。落盘节流：状态变化立即写，同状态 30 秒写一次，
@@ -430,6 +447,30 @@ def content_adult_for_key(key: str) -> bool | None:
     return None
 
 
+def manifest_adult_state(key: str) -> tuple[bool, bool | None]:
+    """(注册表有此插件, manifest_adult 三态)。
+
+    修 bug「adult存量config行manifest_adult不自愈」的读侧：注册表
+    已是新口径（manifest 没写=None / 显式 false）而 config 行还残留
+    旧 true 时，图标判定以注册表为准，不必等重装。注册表无此插件
+    （孤儿 config 行）回 (False, None)，调用方回退 config 行。
+    """
+    entry = _read_registry().get(str(key or ""))
+    if not isinstance(entry, dict):
+        return False, None
+    site = entry.get("site") or {}
+    if "manifest_adult" in site:
+        v = site.get("manifest_adult")
+        return True, (None if v is None else bool(v))
+    man = site.get("guoapp_manifest")
+    if isinstance(man, dict) and "adult" in man:
+        return True, bool(man.get("adult"))
+    # 存量注册表无三态字段：manifest 没写过 adult 的旧形态，
+    # 严格口径不带图标（与 content_adult_for_key 回 None 同义，
+    # 但此处能区分「插件在、没标记」与「插件不在」）。
+    return True, None
+
+
 def _site_for(manifest: dict, entry_source: str, key: str,
               engine: str = "idj", fallback_type: str = "",
               fallback_adult: bool = False) -> dict:
@@ -472,6 +513,45 @@ def _site_for(manifest: dict, entry_source: str, key: str,
     }
 
 
+_DNS_CACHE: dict[str, tuple[float, list | None]] = {}
+_DNS_CACHE_LOCK = threading.Lock()
+_DNS_CACHE_TTL = 600.0
+_DNS_TIMEOUT = 2.5
+
+
+def _resolve_host_cached(host: str, port: int) -> list | None:
+    """getaddrinfo 带超时与 10 分钟缓存；失败/超时回 None。
+
+    getaddrinfo 本身无超时参数，慢 DNS 会把下载线程挂住远超
+    httpx 超时；放守护线程里 join 上限，超时即放弃（线程自行
+    结束，不阻塞调用方）。结果（含失败）按 host 缓存，同 host
+    批量下载只解析一次。
+    """
+    import socket
+    now = time.monotonic()
+    with _DNS_CACHE_LOCK:
+        hit = _DNS_CACHE.get(host)
+        if hit and now - hit[0] < _DNS_CACHE_TTL:
+            return hit[1]
+    box: dict = {}
+
+    def _run():
+        try:
+            box["infos"] = socket.getaddrinfo(
+                host, port, proto=socket.IPPROTO_TCP)
+        except (socket.gaierror, OSError):
+            box["infos"] = None
+
+    th = threading.Thread(target=_run, daemon=True,
+                          name=f"dns-resolve:{host}")
+    th.start()
+    th.join(_DNS_TIMEOUT)
+    infos = box.get("infos") if not th.is_alive() else None
+    with _DNS_CACHE_LOCK:
+        _DNS_CACHE[host] = (now, infos)
+    return infos
+
+
 def _validate_download_url(url: str) -> None:
     """下载前 SSRF 拦截（P1-D6），与运行时沙箱 idj_host.mjs 的
     checkAllowed 同口径：只许 http(s)、禁 URL 凭证、禁 IP 直连、
@@ -480,7 +560,6 @@ def _validate_download_url(url: str) -> None:
     DNS 解析失败时放行（httpx 自会报错），不因 DNS 抖动误杀正常下载。
     """
     import ipaddress
-    import socket
     from urllib.parse import urlsplit
     try:
         parts = urlsplit(url)
@@ -503,13 +582,15 @@ def _validate_download_url(url: str) -> None:
     if ip is not None:
         # 沙箱禁一切 IP 直连（含公网 IP），防 DNS 重绑定与直连探测。
         raise ValueError(f"下载地址禁 IP 直连，请用域名: {host}")
-    # 域名：解析后逐个 IP 校验（防 DNS 指向内网）。
-    try:
-        infos = socket.getaddrinfo(
-            host, 443 if parts.scheme == "https" else 80,
-            proto=socket.IPPROTO_TCP)
-    except (socket.gaierror, OSError):
-        return  # 解析失败时放行，httpx 自会报错
+    # 域名：解析后逐个 IP 校验（防 DNS 指向内网）。解析带超时+
+    # 按 host 缓存（修 bug「guoapp未装检测DNS校验无超时拖慢
+    # 一键测试」：225 个模块同几个 host 逐个无超时解析，整轮
+    # 259 秒；缓存后同 host 只解析一次，单次上限 2.5 秒，
+    # 超时按解析失败放行，httpx 自会报错/走代理）。
+    infos = _resolve_host_cached(
+        host, 443 if parts.scheme == "https" else 80)
+    if infos is None:
+        return  # 解析失败/超时时放行，httpx 自会报错
     for info in infos:
         sockaddr = info[4]
         if not sockaddr:
@@ -1246,7 +1327,7 @@ def _is_transient_sidecar_error(exc: BaseException | str) -> bool:
 
 
 def health_probe(keys: list[str] | None = None, *,
-                 per_timeout: float = 5.0,
+                 per_timeout: float = 10.0,
                  budget: float = 90.0, progress=None, stop=None) -> dict:
     """插件探活：并发=sidecar 池-1（默认 3 路，留 1 给前台）。
 
@@ -1259,6 +1340,8 @@ def health_probe(keys: list[str] | None = None, *,
     默认也不删除（2026-12-17 池田改口径：失败排最后不删除），
     仅显式 delete_failed=true 时才走旧自动删除判定。
     guoapp home 超时 15s（旧 30s，慢源拖满整轮；真机 p50≈10.7s）。
+    idj search 默认超时 10s（旧 5s：实测 idj.json 55 个插件 8s
+    口径过 21 个、5s 口径仅约 10 个，5s 把慢源大批误记失败）。
     """
     from concurrent.futures import ThreadPoolExecutor, as_completed
     reg = _read_registry()

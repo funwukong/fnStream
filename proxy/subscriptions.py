@@ -85,6 +85,17 @@ def list_subscriptions() -> list[dict]:
     return sorted(_load().values(), key=lambda x: x.get("url", ""))
 
 
+def reset_all() -> dict:
+    """一键重置：清 CMS 订阅注册表（修 bug「一键重置漏清CMS订阅
+    注册表」）。不清则后台调度查到期订阅（默认 refresh_days=1）
+    把已清掉的 CMS 源自动重新导入，与回到最初安装冲突。
+    去广告订阅（state/ad_rules.json）不在此列，保留。"""
+    with _RMW_LOCK:
+        n = len(_load())
+        _save({})
+    return {"subscriptions_cleared": n}
+
+
 def _mark_success_locked(url: str) -> None:
     items = _load()
     if url not in items:

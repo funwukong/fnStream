@@ -123,6 +123,7 @@ BASELINE_ROUTES = [
     (('POST',), '/v/api/ext/config/restore-preview'),
     (('POST',), '/v/api/ext/config/restore'),
     (('POST',), '/v/api/ext/config/reset'),
+    (('POST',), '/v/api/ext/config/reset-subscriptions'),
     (('GET',), '/v/api/ext/config'),
     (('POST',), '/v/api/ext/config'),
     (('POST',), '/v/api/ext/subscription-proxy'),
@@ -230,6 +231,13 @@ BASELINE_ROUTES = [
     (('POST',), '/v/api/ext/healthcheck/cancel'),
     (('POST',), '/v/api/ext/healthcheck/disable-dead'),
     (('GET',), '/v/api/ext/healthcheck/report.md'),
+    # 本地 .db 独立库（admin_dblib）：上传/列表/启停/删除/改名/浏览
+    (('GET',), '/v/api/ext/dblib/list'),
+    (('POST',), '/v/api/ext/dblib/upload'),
+    (('POST',), '/v/api/ext/dblib/toggle'),
+    (('POST',), '/v/api/ext/dblib/remove'),
+    (('POST',), '/v/api/ext/dblib/update'),
+    (('GET',), '/v/api/ext/dblib/browse'),
     # v1.2.28：Web 版虚拟库 user/getData 本地拦截（必须在 catch_all 之前）
     (('POST',), '/v/api/v1/user/getData'),
     (('DELETE', 'GET', 'HEAD', 'OPTIONS', 'PATCH', 'POST', 'PUT'), '/{full_path:path}'),
@@ -266,7 +274,7 @@ def test_split_modules_import_standalone():
         return sum(_count(r.original_router.routes)
                    if getattr(r, "original_router", None) is not None else 1
                    for r in rs)
-    assert _count(admin_api.admin_router.routes) == 164  # 上游139 +7 zhibo 直播 +1 自定义令牌 +7 guoapp +1 订阅批量 +5 片库健康检查 +1 单脚本URL导入 +2 资源站清理/重复检测（Python 站源 7 路由已下线）
+    assert _count(admin_api.admin_router.routes) == 171  # 上游139 +7 zhibo 直播 +1 自定义令牌 +7 guoapp +1 订阅批量 +5 片库健康检查 +1 单脚本URL导入 +2 资源站清理/重复检测 +6 本地.db独立库（Python 站源 7 路由已下线）
     assert panmatch._pan_match is appmod._pan_match
     assert lib_inject._all_virtual_lib_guids is appmod._all_virtual_lib_guids
     assert hls_race._ensure_playable is appmod._ensure_playable

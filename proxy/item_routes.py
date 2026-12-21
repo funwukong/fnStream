@@ -205,6 +205,7 @@ histmod = _AppProxy("histmod")
 history = _AppProxy("history")
 inj = _AppProxy("inj")
 is_hot_guid = _AppProxy("is_hot_guid")
+make_guid = _AppProxy("make_guid")
 media_guid = _AppProxy("media_guid")
 online_search = _AppProxy("online_search")
 prefetch_folder_binding = _AppProxy("prefetch_folder_binding")
@@ -394,6 +395,7 @@ def _vod_pansou_card(brief: dict, line: str, index: int, parent: str) -> dict:
                     "local_number_of_seasons": 0})
     row.update({
         "guid": item_guid,
+        "poster": row.get("posters") or "",
         "title": f"{PANSOU_LABEL}｜{title}",
         "can_play": 1,
         "play_item_guid": item_guid,
@@ -478,6 +480,7 @@ def _vod_line_card(brief: dict, line: str, index: int, parent: str) -> dict:
     lsb = _line_speed_badge(line)
     row.update({
         "guid": item_guid,
+        "poster": row.get("posters") or "",
         "title": f"{source}｜{title}" + (f" ·{lsb}" if lsb else ""),
         "can_play": 1,
         "play_item_guid": item_guid,
@@ -594,6 +597,21 @@ async def _ensure_idj_folder_detail(parent: str) -> dict | None:
     非 idj 条目返回 None，调用方走原绑定链路。
     """
     brief = store.get_title_by_guid(parent)
+    if not brief:
+        # .db 冷 guid（brief 被淘汰/落盘防抖内重启/历史直达）：
+        # 扫本地库反查重建，否则详情/线路墙/播放全断只能重浏览。
+        try:
+            import dblib as _dblib
+            _t = await asyncio.to_thread(
+                _dblib.find_by_guid, parent, config.all_sources())
+            if _t is not None:
+                await asyncio.to_thread(store.remember_titles, [_t])
+                # 剧集卡成员行旧 guid 直达时 brief 落在整剧 guid 下
+                brief = store.get_title_by_guid(parent) or \
+                    store.get_title_by_guid(make_guid(_t))
+        except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+            _log.debug("dblib cold brief rebuild failed: %s", parent,
+                       exc_info=True)
     if not brief:
         cb = catalog.find_brief_by_guid(parent)
         if cb and (cb.get("locator") or {}).get("kind") in ("idj", "drpy"):
@@ -1026,6 +1044,79 @@ def _item_list_key(request, raw: bytes):
             hashlib.sha256(raw or b"").hexdigest())
 
 
+_DBLIB_TMDB_INFLIGHT: set = set()
+
+
+async def _dblib_tmdb_poster_fill(briefs: list[dict]) -> None:
+    """无海报 .db 海报墙后台 TMDB 补图（限量 8/页、不阻塞出墙）。
+
+    当前墙先出本地占位图；补到的真海报落 dblib 补图缓存，
+    下次进墙/详情直接真图。成人库不外查，TMDB 未启用/无 Key
+    只占位。相似度校验在 tmdb_client 内，配不上不补。
+    """
+    todo = []
+    for b in briefs or []:
+        loc = b.get("locator") or {}
+        if loc.get("kind") != "dblib" or loc.get("adult"):
+            continue
+        if str(b.get("poster") or "").strip() or not b.get("title"):
+            continue
+        guid = str(b.get("guid") or "")
+        if guid and guid not in _DBLIB_TMDB_INFLIGHT:
+            todo.append(b)
+        if len(todo) >= 8:
+            break
+    if not todo:
+        return
+    try:
+        if not config.read("tmdb_enabled", False):
+            return
+        key = os.environ.get("TMDB_API_KEY", "") or config.read(
+            "tmdb_api_key", "")
+        if not key:
+            return
+        import dblib as _dblib
+        import tmdb_client as _tmdb
+        for b in todo:
+            guid = str(b.get("guid") or "")
+            _DBLIB_TMDB_INFLIGHT.add(guid)
+            try:
+                meta = await _tmdb.lookup(
+                    b.get("title", ""), b.get("year") or "",
+                    kind="tv" if inj.is_tv(b) else "movie",
+                    api_key=key,
+                    language=config.read("tmdb_language", "zh-CN"),
+                    timeout=float(config.read("tmdb_timeout", 5)),
+                    api_base=config.read(
+                        "tmdb_api_base",
+                        "https://api.themoviedb.org/3"),
+                    include_adult=False)
+                if meta and meta.get("poster"):
+                    loc = b.get("locator") or {}
+                    vod_id = str(b.get("online_id") or "").split(
+                        ":", 1)[-1]
+                    await asyncio.to_thread(
+                        _dblib.remember_poster,
+                        str(loc.get("source_id") or ""), vod_id,
+                        b.get("title", ""), b.get("year") or "",
+                        meta["poster"])
+                    b["poster"] = meta["poster"]
+            finally:
+                _DBLIB_TMDB_INFLIGHT.discard(guid)
+    except (asyncio.TimeoutError, ValueError, TypeError, OSError,
+            AttributeError, RuntimeError):
+        _log.debug("dblib tmdb poster fill failed", exc_info=True)
+
+
+def _schedule_dblib_tmdb_fill(briefs: list[dict]) -> None:
+    if any((b.get("locator") or {}).get("kind") == "dblib"
+           and not (b.get("locator") or {}).get("adult")
+           and not str(b.get("poster") or "").strip()
+           for b in briefs or []):
+        _managed_task(_dblib_tmdb_poster_fill(list(briefs)),
+                      name="dblib-tmdb-poster-fill")
+
+
 async def item_list_impl(request: Request):
     raw = b""
     if request.method == "GET":
@@ -1287,6 +1378,7 @@ async def _item_list_impl_inner(request: Request):
                 rows.append(_vod_directory_card(row))
             rows = clientmod.normalize_cards(rows, client)
             _schedule_browse_probe(rows, request)
+            _schedule_dblib_tmdb_fill(briefs)
             return JSONResponse({"code": 0, "msg": "", "data": {
                 "mdb_name": lib_name, "mdb_category": mdb_cat,
                 "top_dir": "", "dir": "", "total": total, "list": rows,
@@ -1298,6 +1390,50 @@ async def _item_list_impl_inner(request: Request):
             any(s["id"] == sscope for s in standalone_sources_active()):
         src = next((s for s in config.all_sources() if s["id"] == sscope), {})
         lib_name = standalone_lib_name(src)
+        if str(src.get("kind") or "") == "dblib":
+            # 本地 .db 独立库：按 type_name 分类筛选 + 标题搜索 +
+            # 分页，全部在本地 SQLite 内完成（零网络）。
+            import dblib as _dblib
+            page = max(1, int(body.get("page")
+                              or body.get("page_index") or 1))
+            page_size = max(1, min(int(body.get("page_size") or 22), 100))
+            offset = int(body["offset"]) if body.get("offset") is not None \
+                else (page - 1) * page_size
+            _cat = str(body.get("type_name") or body.get("category")
+                       or body.get("genre") or "").strip()
+            _tags = body.get("tags")
+            if not _cat and isinstance(_tags, dict):
+                _genre = _tags.get("genre") or _tags.get("type_name") or []
+                if isinstance(_genre, (list, tuple)) and _genre:
+                    _cat = str(_genre[0]).strip()
+            _kw = str(body.get("keyword") or body.get("q")
+                      or body.get("title") or "").strip()
+            titles, total = await asyncio.to_thread(
+                _dblib.window, src, max(0, offset), page_size,
+                category=_cat, keyword=_kw)
+            briefs = await asyncio.to_thread(
+                store.remember_merged,
+                [inj.brief_of(t) for t in titles])
+            rows = []
+            for b in briefs:
+                row = inj.search_item(b)
+                row["title"] = (b.get("title") or "") + (
+                    f" ·{b['remarks']}" if b.get("remarks") else "")
+                row["genres"] = [b.get("type_name")] \
+                    if b.get("type_name") else []
+                row["ancestor_guid"] = aguid
+                row["ancestor_name"] = lib_name
+                row["ancestor_category"] = "Mix"
+                row["video_guid"] = video_guid(b["guid"])
+                _apply_marks(row)
+                rows.append(_vod_directory_card(row))
+            rows = clientmod.normalize_cards(rows, client)
+            _schedule_browse_probe(rows, request)
+            _schedule_dblib_tmdb_fill(briefs)
+            return JSONResponse({"code": 0, "msg": "", "data": {
+                "mdb_name": lib_name, "mdb_category": "Mix", "top_dir": "",
+                "dir": "", "total": total, "list": rows,
+                "jump_list": None}})
         if str(src.get("kind") or "") == "zhibo":
             briefs = await asyncio.to_thread(_zhibo_briefs)
             page = max(1, int(body.get("page") or body.get("page_index") or 1))
@@ -1879,6 +2015,11 @@ async def item_detail_impl(guid: str, request: Request):
                                "%s/%s", _cat_sid, _cat, exc_info=True)
                     n = _standalone_libs.standalone_cat_count(
                         _cat_src, _cat)
+            _cps = []
+            if str(_cat_src.get("kind") or "") == "dblib":
+                _cps = [inj._poster(p) for p in await asyncio.to_thread(
+                    _standalone_libs.standalone_cat_posters,
+                    _cat_src, _cat, 8) if p]
             data = inj._base_item(
                 guid=guid, type="MediaDB",
                 title=_standalone_libs.standalone_cat_lib_name(
@@ -1886,7 +2027,10 @@ async def item_detail_impl(guid: str, request: Request):
                 can_play=1, number_of_episodes=n,
                 local_number_of_episodes=n,
                 ancestor_guid="", ancestor_name="",
-                ancestor_category="", poster="", logic_type=0)
+                ancestor_category="",
+                poster=_cps[0] if _cps else "", logic_type=0)
+            data["posters"] = _cps[0] if _cps else ""
+            data["poster_list"] = _cps
             data["play_item_guid"] = ""
             data["play_error"] = ""
             return JSONResponse({"code": 0, "msg": "", "data": data})
@@ -1895,6 +2039,21 @@ async def item_detail_impl(guid: str, request: Request):
     if sscope is not None and \
             any(s["id"] == sscope for s in standalone_sources_active()):
         src = next((s for s in config.all_sources() if s["id"] == sscope), {})
+        if str(src.get("kind") or "") == "dblib":
+            import dblib as _dblib
+            n = await asyncio.to_thread(_dblib.count, src)
+            _ps = [inj._poster(p) for p in await asyncio.to_thread(
+                _dblib.posters, src, 8) if p]
+            data = inj._base_item(
+                guid=guid, type="MediaDB", title=standalone_lib_name(src),
+                can_play=1, number_of_episodes=n, local_number_of_episodes=n,
+                ancestor_guid="", ancestor_name="", ancestor_category="",
+                poster=_ps[0] if _ps else "", logic_type=0)
+            data["posters"] = _ps[0] if _ps else ""
+            data["poster_list"] = _ps
+            data["play_item_guid"] = ""
+            data["play_error"] = ""
+            return JSONResponse({"code": 0, "msg": "", "data": data})
         if str(src.get("kind") or "") == "zhibo":
             import zhibo as _zb
             n = _zb.total()
@@ -2188,6 +2347,9 @@ async def item_detail_impl(guid: str, request: Request):
                              "data": clientmod.normalize_detail(data, client)})
     brief = store.get_title_by_guid(guid)
     if not brief:
+        await _ensure_idj_folder_detail(guid)  # .db 冷 guid 反查重建
+        brief = store.get_title_by_guid(guid)
+    if not brief:
         return await forward_upstream(request)
     if (brief.get("locator") or {}).get("kind") in ("idj", "drpy") and not (brief.get("locator") or {}).get("loaded_at"):
         await _load_idj_detail(guid)
@@ -2196,7 +2358,14 @@ async def item_detail_impl(guid: str, request: Request):
         return JSONResponse({"code": -6, "msg": "此媒体库不存在", "data": None})
     data = inj.detail_item(brief)
     # TMDB is detail-only and bounded; search/catalog/playback never wait on it.
-    if config.read("tmdb_enabled", False):
+    # .db 有真海报时以库内元数据为准不外查；无海报且非成人库时
+    # TMDB 优先补真海报（补不到保留本地占位图），成人库不外查。
+    _loc = brief.get("locator") or {}
+    _is_dblib = _loc.get("kind") == "dblib"
+    _dblib_no_poster = _is_dblib and not _loc.get("adult") and \
+        not str(brief.get("poster") or "").strip()
+    if config.read("tmdb_enabled", False) and \
+            (not _is_dblib or _dblib_no_poster):
         try:
             import os as _os
             import tmdb_client as _tmdb
@@ -2210,7 +2379,7 @@ async def item_detail_impl(guid: str, request: Request):
                                  language=config.read("tmdb_language", "zh-CN"),
                                  timeout=float(config.read("tmdb_timeout", 5)),
                                  api_base=config.read("tmdb_api_base", "https://api.themoviedb.org/3"),
-                                 include_adult=bool(brief.get("adult") or str(brief.get("catalog_cat") or "") in ("adult","ai_adult","jp_adult","domestic","europe_adult"))),
+                                 include_adult=False if _is_dblib else bool(brief.get("adult") or str(brief.get("catalog_cat") or "") in ("adult","ai_adult","jp_adult","domestic","europe_adult"))),
                     timeout=0.8)
                 if meta:
                     if not data.get("original_title"):
@@ -2219,9 +2388,22 @@ async def item_detail_impl(guid: str, request: Request):
                         data["overview"] = meta.get("overview", "")
                     if not str(brief.get("poster") or "").strip() and meta.get("poster"):
                         data["posters"] = inj._poster(meta["poster"])
-                        if not data.get("backdrops"):
-                            data["backdrops"] = data["posters"]
-                    if not data.get("backdrops") and meta.get("backdrop"):
+                        data["backdrops"] = data["posters"]
+                        if _dblib_no_poster:
+                            # 落补图缓存，海报墙下次直接真图
+                            import dblib as _dblib
+                            await asyncio.to_thread(
+                                _dblib.remember_poster,
+                                str(_loc.get("source_id") or ""),
+                                str(brief.get("online_id") or "").split(
+                                    ":", 1)[-1],
+                                brief.get("title", ""),
+                                brief.get("year") or "",
+                                meta["poster"])
+                            brief["poster"] = meta["poster"]
+                    if meta.get("backdrop") and (
+                            not data.get("backdrops")
+                            or _dblib_no_poster):
                         data["backdrops"] = inj._poster(meta["backdrop"])
                     if not data.get("release_date"):
                         data["release_date"] = meta.get("release_date", "")
@@ -2268,6 +2450,9 @@ async def season_list_impl(guid: str, request: Request):
     if parsed_line:
         guid = parsed_line[0]
     brief = store.get_title_by_guid(guid)
+    if not brief:
+        await _ensure_idj_folder_detail(guid)
+        brief = store.get_title_by_guid(guid)
     if not brief:
         return await forward_upstream(request)
     if (brief.get("locator") or {}).get("kind") in ("idj", "drpy") and not (brief.get("locator") or {}).get("loaded_at"):

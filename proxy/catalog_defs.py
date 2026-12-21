@@ -785,7 +785,8 @@ async def _fetch_class_list(client: httpx.AsyncClient, source: dict) -> list[dic
 
 # 非苹果 CMS 协议的源：分类表深翻只认 http(s) 的 CMS 接口，spider://、
 # drpy://、catvod:// 等其它协议源一律不参与。
-_NON_CMS_KINDS = {"t4", "spider", "drpy", "catvod", "xsrc", "idj", "zhibo"}
+_NON_CMS_KINDS = {"t4", "spider", "drpy", "catvod", "xsrc", "idj", "zhibo",
+                  "dblib"}  # dblib=本地 .db 独立库，不进分类路由深翻
 
 
 def _is_non_cms_source(source: dict) -> bool:

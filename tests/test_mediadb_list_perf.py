@@ -68,7 +68,7 @@ class _MediadbListPerfTests(unittest.IsolatedAsyncioTestCase):
         fnusersmod._cache.clear()
         appmod._invalidate_mediadb_list_cache()
         appmod._chart_kick_last = float('-inf')
-     mediadbmod._chart_kick_last = float('-inf')
+        mediadbmod._chart_kick_last = float('-inf')
         self.viewer = dict(ADMIN)
         self.official_data = [{"guid": "local-db", "title": "本地库"}]
         self.chart_cache = _FakeChartCache()
@@ -132,10 +132,10 @@ class _MediadbListPerfTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(set(appmod.CHART_LIB_GUIDS.values()) <= set(guids))
             # 后台刷新已触发且登记在后台任务表
             for _ in range(200):
-                 if self.chart_cache.refresh_calls == 1:
-                          break
-                       await asyncio.sleep(0.01)
-             self.assertEqual(self.chart_cache.refresh_calls, 1)
+                if self.chart_cache.refresh_calls == 1:
+                    break
+                await asyncio.sleep(0.01)
+            self.assertEqual(self.chart_cache.refresh_calls, 1)
             names = {t.get_name() for t in appmod._BACKGROUND_TASKS}
             self.assertIn("charts-refresh:mediadb", names)
             # 短缓存期内第二次请求不重复触发刷新

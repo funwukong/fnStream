@@ -247,6 +247,9 @@ class Episode:
     # zhibo 直播：url 为直出流（m3u8/flv/mp4），走现有 HLS/直链代理；
     # 标记用于不记续播进度与播放模式判定。
     zhibo: bool = False
+    # dblib 本地 .db 独立库：url 为库内 m3u8/mp4 直链，走现有
+    # preset/HLS 代理与去广告链路（不直连）；标记供播放模式判定。
+    dblib: bool = False
 
 
 @dataclass
@@ -791,6 +794,8 @@ def source_is_risky(source: dict) -> bool:
     """判断一个源是否「风险源」（纯函数，不触网）。"""
     if not isinstance(source, dict):
         return False
+    if str(source.get("kind") or "") == "dblib":
+        return False  # 本地 .db 是用户自己的文件，成人标记由用户勾选，不按风险源自动禁用
     if source.get("risk"):
         return True
     name = str(source.get("name") or "").lower()
@@ -911,6 +916,18 @@ async def probe_any_source(source: dict, timeout: float = 8.0,
                 "elapsed_ms": 0}
     kind = _source_kind_of(src)
 
+    if kind == "dblib":
+        # 本地 .db 不走热门词探活（成人库/小众库搜不到热门词会被
+        # 误判失效删除）：文件在且可播条目 >0 即活，文件丢了才失效。
+        import dblib as _dblib
+        t0 = time.monotonic()
+        n = await asyncio.to_thread(_dblib.count, src)
+        return {"ok": True, "alive": n > 0, "reachable": n > 0,
+                "status": 200 if n > 0 else 0, "count": n, "sample": "",
+                "hit": "", "tried": [], "error": "",
+                "reason": f"本地 .db 可播 {n} 条" if n > 0
+                else "本地 .db 文件缺失或无可播条目",
+                "elapsed_ms": int((time.monotonic() - t0) * 1000)}
     if kind in ("", "cms", "t4"):
         return await probe_source_alive(src, timeout=timeout, keywords=keywords)
 
@@ -976,7 +993,8 @@ def _source_kind_of(src: dict) -> str:
     恒为空 → T4 源全部掉进 CMS 分支用空 api 探测，判死误删。
     """
     k = str(src.get("kind") or "").strip().lower()
-    if k in ("t4", "catvod", "drpy", "spider", "dduo", "idj", "zhibo"):
+    if k in ("t4", "catvod", "drpy", "spider", "dduo", "idj", "zhibo",
+             "dblib"):
         return k
     if src.get("spider_src"):
         return "spider"
@@ -2617,6 +2635,19 @@ async def idj_standalone_window(source: dict, offset: int, limit: int,
     精确。等待预算内先回已累积部分，深翻在后台继续（单飞），
     下次翻页命中更多；已累积够当前页时直读不触发取数。
     """
+    # 修 bug「失效插件独立库仍出片」纵深：直达调用也挡，含缓存不
+    # 回放；超时慢源不在 invalid_keys 内不误杀。
+    try:
+        import idj as _idjmod
+        _key = str(source.get("_script_key") or "")
+        if not _key:
+            _sid = str(source.get("id") or "")
+            _key = _sid[4:] if _sid.startswith("idj-") else ""
+        if _key and _key in set(_idjmod.invalid_keys()):
+            return [], 0
+    except (ImportError, OSError, RuntimeError, AttributeError,
+            TypeError, ValueError):
+        _log.debug("idj standalone invalid check failed", exc_info=True)
     offset = max(0, int(offset))
     limit = max(1, int(limit))
     if offset == 0:
@@ -3106,6 +3137,9 @@ async def fetch_title_detail(source: dict, vod_id: str,
             or features.pyspider_source_blocked(source):
         return None
     kind = str(source.get("kind") or "")
+    if kind == "dblib":
+        import dblib as _dblib
+        return await asyncio.to_thread(_dblib.detail, source, vod_id)
     if kind == "idj":
         import idj as _idjmod
         fut = netutil.spawn_blocking_source(
@@ -3553,6 +3587,10 @@ async def standalone_window_cat(source: dict, cat, offset: int,
     _ensure_snapshot_loaded()
     _detail_prefetch.note_foreground()
     kind = str(source.get("kind") or "")
+    if kind == "dblib":
+        import dblib as _dblib
+        return await asyncio.to_thread(
+            _dblib.window, source, offset, limit, category=cat)
     if not cat:
         if kind == "idj":
             return await idj_standalone_window(source, offset, limit,
@@ -3852,6 +3890,20 @@ async def search_all(keyword: str, sources=None,
     # （健康且快的排前面，窗口逐轮推进，人人有机会），其余本轮不提交。
     # 不动总预算/早返回/竞速，只改 idj 的提交方式。
     idj_srcs = [s for s in enabled if s.get("kind") == "idj"]
+    # 修 bug「停用/失效插件影片停在库卡不能播放」纵深：失效插件不进
+    # 搜索；超时慢源不排除。
+    try:
+        import idj as _idjmod
+        _invalid = set(_idjmod.invalid_keys())
+        if _invalid:
+            idj_srcs = [s for s in idj_srcs
+                        if str(s.get("_script_key") or "") not in _invalid]
+            _keep_ids = {id(s) for s in idj_srcs}
+            enabled = [s for s in enabled
+                       if s.get("kind") != "idj" or id(s) in _keep_ids]
+    except (ImportError, OSError, RuntimeError, AttributeError,
+            TypeError, ValueError):
+        _log.debug("search invalid idj filter failed", exc_info=True)
     if len(idj_srcs) > _IDJ_SEARCH_CAP:
         idj_srcs = _select_idj_for_search(idj_srcs)
         keep = {id(s) for s in idj_srcs}
@@ -4123,4 +4175,9 @@ async def _dispatch_search(client, source, keyword,
         return await idj_search_source(client, source, keyword)
     if source.get("kind") == "zhibo":
         return []  # 隔离：直播不进全局搜索
+    if source.get("kind") == "dblib":
+        # 本地 .db 标题搜索（成人库已在聚合层按 adult 源过滤隔离，
+        # 这里只会被非成人库或库内搜索调用）。
+        import dblib as _dblib
+        return await asyncio.to_thread(_dblib.search, source, keyword)
     return await search_source(client, source, keyword)

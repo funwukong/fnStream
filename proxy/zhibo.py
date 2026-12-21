@@ -209,6 +209,34 @@ def _meta_path() -> Path:
     return _state_dir() / "zhibo_meta.json"
 
 
+def reset_subscriptions() -> dict:
+    """一键重置：清直播订阅与频道/EPG/元数据落盘，回到无订阅
+    无频道状态。config.zhibo_subscriptions 由调用方同步清空。"""
+    cleared = []
+    for path in (_subs_path(), _channels_path(), _epg_path(),
+                 _meta_path()):
+        try:
+            if path.exists():
+                path.unlink()
+                cleared.append(path.name)
+        except OSError:
+            _log.debug("zhibo reset unlink failed: %s", path,
+                       exc_info=True)
+    with _LOCK:
+        _cache["pool"] = None
+        _cache["channels_cache"] = {}
+        _cache["subs"] = {}
+        _cache["epg"] = {}
+        _cache["meta_logo"] = {}
+        _cache["meta_epg"] = {}
+        _cache["meta_logo_at"] = 0.0
+        _cache["meta_epg_at"] = 0.0
+        _cache["epg_key"] = None
+        _cache["loaded"] = False
+        _cache["version"] = int(_cache.get("version") or 0) + 1
+    return {"files_cleared": cleared}
+
+
 def _atomic_write_json(path: Path, data: dict) -> None:
     statejson.atomic_write_json(path, data)
 

@@ -536,11 +536,14 @@ def _install_entry(entry: dict) -> dict:
         "id": "guoapp:" + entry["id"],
         "name": str(manifest.get("name") or entry["name"]),
         "version": str(manifest.get("version") or entry["version"]),
-        "adult": _adult,
         "type": _typ,
         "entry": "main.js",
         "permissions": {"http": hosts},
     }
+    # 修 bug「guoapp adult潜伏隐患」：manifest 没写 adult 时
+    # adapted 不写 adult 键，目录回退值经 fallback_adult 传入，
+    # 不得被 _site_for 存成 manifest_adult=true 误带 🔞；
+    # adult 业务值仍按 _resolve_type_adult 回退口径。
     if "adult" in manifest:
         adapted["adult"] = bool(manifest.get("adult"))
     _sub_name = str((_read_catalog().get("subs") or {}).get(
@@ -550,6 +553,8 @@ def _install_entry(entry: dict) -> dict:
         item = _idj._install(
             entry["name"], adapted, source, reg,
             engine="guoapp", default_enabled=True,
+            fallback_type=_entry_type,
+            fallback_adult=bool(entry.get("adult")),
             origin={"kind": "guoapp", "name": _sub_name,
                     "url": entry["sub_url"],
                     "manifest_url": entry.get("manifest_url") or ""},

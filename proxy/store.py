@@ -826,7 +826,8 @@ class Store:
         return [e for e in brief.get("lines", {}).get(line, [])
                 if not e.get("pyspider")
                 and (e.get("direct") or e.get("resolve") or e.get("t4")
-                     or e.get("drpy") or e.get("catvod"))]
+                     or e.get("drpy") or e.get("catvod")
+                     or e.get("dblib"))]
 
     def _t4_rows(self, brief: dict) -> list[dict]:
         rows = {}
@@ -986,6 +987,7 @@ class Store:
                                     "redirect": bool(e.get("redirect")),
                                     "xsrc": bool(e.get("xsrc") or e.get("dduo")),
                                     "idj": bool(e.get("idj")), "zhibo": bool(e.get("zhibo")),
+                                    "dblib": bool(e.get("dblib")),
                                     "series_id": e.get("series_id", ""),
                                     # >>> PRIVATE:CATVOD
                                     "catvod": bool(e.get("catvod")),
@@ -1080,6 +1082,7 @@ class Store:
             "redirect": one.get("redirect", False),
             "xsrc": one.get("xsrc", False),
             "idj": bool(one.get("idj")), "zhibo": bool(one.get("zhibo")),
+            "dblib": bool(one.get("dblib")),
             "series_id": one.get("series_id", ""),
             # >>> PRIVATE:CATVOD
             "catvod": bool(one.get("catvod")),
@@ -1190,6 +1193,7 @@ class Store:
                         "series_id": eps[idx].get("series_id", ""),
                         "play_from": eps[idx].get("play_from", ""),
                         "zhibo": bool(eps[idx].get("zhibo")),
+                        "dblib": bool(eps[idx].get("dblib")),
                         "online_guid": og, "index": idx,
                         "headers": eps[idx].get("headers", {})})
         return out
@@ -1417,6 +1421,38 @@ class Store:
                        self._state,
                        self._state.with_suffix(".json.bak")):
                 _f.unlink(missing_ok=True)
+
+    def forget_provider(self, provider: str) -> int:
+        """移除某 provider 的全部标题 brief（本地 .db 库停用/删除用）。
+
+        停用后影片同步从库/搜索/详情消失；重新启用后浏览/搜索会按
+        同一 guid 重新入库，历史进度按 guid 自然接回。返回移除数。
+        """
+        provider = str(provider or "")
+        if not provider:
+            return 0
+        self._ensure_loaded()
+        prefix = provider + ":"
+        with self._lock:
+            keys = [g for g, b in self._titles.items()
+                    if str(b.get("online_id") or "").startswith(prefix)
+                    or str((b.get("locator") or {}).get("source_id")
+                           or "") == provider]
+            t4_touched = False
+            for g in keys:
+                t4_touched = self._drop_title_index_locked(g) or t4_touched
+                self._titles.pop(g, None)
+                self._orig.pop(g, None)
+            for oid in [k for k in self._detail_cache
+                        if str(k).startswith(prefix)]:
+                self._detail_cache.pop(oid, None)
+            if keys:
+                if t4_touched:
+                    self._rebuild_season_index()
+                self._dirty_keys.update(keys)
+                self._titles_version += 1
+                self._schedule_flush(set(keys))
+            return len(keys)
 
     def remember_titles(self, titles: list[providers.OnlineTitle]) -> list[dict]:
         self._ensure_loaded()
@@ -1737,6 +1773,7 @@ class Store:
                 "redirect": bool(ep.get("redirect")),
                 "xsrc": bool(ep.get("xsrc") or ep.get("dduo")),
                 "idj": bool(ep.get("idj")), "zhibo": bool(ep.get("zhibo")),
+                "dblib": bool(ep.get("dblib")),
                 "series_id": ep.get("series_id", ""),
                 # >>> PRIVATE:CATVOD
                 "catvod": bool(ep.get("catvod")),

@@ -156,6 +156,72 @@ def _mem_cap(key: str, fallback: int) -> int:
         return fallback
 
 
+# 失效判定口径（修 bug「停用/失效插件影片停在库卡不能播放」+
+# 「失效插件独立库仍出片」）：只有非瞬态真失败算失效——空数据/
+# 解析失败/403 拦截。超时与队列拥堵是慢源/调度问题，不算失效、
+# 不移除影片；从未探测的也不算。idj.invalid_keys（A 组）落地后
+# 优先用它；未落地时按同一口径从健康记录派生，合并后自动切换。
+_INVALID_REASONS = frozenset({"空数据", "解析失败", "403 拦截"})
+
+
+def _invalid_plugin_keys() -> set[str]:
+    try:
+        import idj as _idjmod
+        fn = getattr(_idjmod, "invalid_keys", None)
+        if callable(fn):
+            return {str(k) for k in fn()}
+        out = set()
+        for k, v in (_idjmod.health_snapshot() or {}).items():
+            if not isinstance(v, dict) or v.get("ok") is not False:
+                continue
+            reason = str(v.get("reason")
+                         or _idjmod.failure_reason(v.get("error") or ""))
+            if reason in _INVALID_REASONS:
+                out.add(str(k))
+        return out
+    except (ImportError, OSError, RuntimeError, AttributeError,
+            TypeError, ValueError):
+        _log.debug("invalid plugin keys failed", exc_info=True)
+        return set()
+
+
+def blocked_source_ids() -> set[str]:
+    """停用或失效插件的源 id 集合（影片应从库中移除）。
+
+    停用立即生效；失效只认非瞬态真失败，超时慢源不移除。
+    重新启用或健康恢复后不在集合内，缓存影片自动恢复显示
+    （只过滤读侧，缓存不删）。
+    """
+    blocked: set[str] = set()
+    try:
+        from config import config as _cfg
+        for s in _cfg.all_sources():
+            if not s.get("enabled", True):
+                blocked.add(str(s.get("id") or ""))
+    except (ImportError, OSError, RuntimeError, AttributeError,
+            TypeError, ValueError):
+        _log.debug("blocked_source_ids config failed", exc_info=True)
+    for key in _invalid_plugin_keys():
+        blocked.add("idj-" + key)
+    blocked.discard("")
+    return blocked
+
+
+def _brief_visible(brief: dict, blocked: set[str]) -> bool:
+    sid = str(brief.get("catalog_source")
+              or (brief.get("catalog_route") or {}).get("source") or "")
+    return not sid or sid not in blocked
+
+
+def filter_blocked_briefs(briefs: list[dict],
+                          blocked: set[str] | None = None) -> list[dict]:
+    if blocked is None:
+        blocked = blocked_source_ids()
+    if not blocked:
+        return list(briefs)
+    return [b for b in briefs if _brief_visible(b, blocked)]
+
+
 class DenseWindowMixin:
     async def _fetch_pages(self, scope: str, cat: str,
                          pages: list[int],
@@ -495,18 +561,32 @@ class DenseWindowMixin:
         generation = self._cache_generation
         # 注意：不要在这里 setdefault 建键——reset() 之后会把 _dense 清空，
         # 这里新建的空键会让 reset 语义（_dense == {}）失效。
-        dense = self._dense.get(sk) or []
-        if len(dense) < offset + limit:
-            # 同一 (scope, cat) 单飞：网页端超时后继续刷新、TV/App 同时进库
-            # 时，不要让两个协程同时写 _dense/_scanned_page/_seen_guids。
-            async with self._window_lock(sk):
-                cur = self._dense.get(sk) or []
-                if len(cur) < offset + limit:
-                    await self._extend_dense(scope, cat, offset + limit)
+        # 停用/失效源影片不进聚合/独立库卡（缓存保留，恢复后自动
+        # 显示）；过滤后不够一窗就继续深翻补齐，不留空洞。慢源
+        # 超时不在 blocked 内，不误杀。
+        blocked = blocked_source_ids()
+        if scope != AGG_SCOPE and scope in blocked:
+            return []
+        need = offset + limit
+        for _round in range(4):
             dense = self._dense.get(sk) or []
+            if len(filter_blocked_briefs(list(dense), blocked)) >= need:
+                break
+            before = len(dense)
+            # 同一 (scope, cat) 单飞：网页端超时后继续刷新、TV/App
+            # 同时进库时，不要让两个协程同时写 dense 状态。
+            async with self._window_lock(sk):
+                cur = list(self._dense.get(sk) or [])
+                visible = len(filter_blocked_briefs(cur, blocked))
+                if visible < need:
+                    await self._extend_dense(
+                        scope, cat, need + (len(cur) - visible))
+            if len(self._dense.get(sk) or []) <= before:
+                break  # 深翻无新增（到顶/源空），不再空转
         if generation != self._cache_generation:
             return []
-        return dense[offset:offset + limit]
+        dense = list(self._dense.get(sk) or [])
+        return filter_blocked_briefs(dense, blocked)[offset:offset + limit]
 
     def _window_lock(self, sk: str) -> asyncio.Lock:
         lock = self._window_locks.get(sk)
@@ -566,7 +646,9 @@ class DenseWindowMixin:
             if hit:
                 ts, data, ttl = hit
                 if _monotonic() - ts < ttl:
-                    return data
+                    if scope != AGG_SCOPE and scope in blocked_source_ids():
+                        return []
+                    return filter_blocked_briefs(list(data))
                 self._page_cache.pop(key, None)
             fut = self._inflight.get(key)
             if fut is not None and fut.get_loop() is not asyncio.get_running_loop():
@@ -622,7 +704,10 @@ class DenseWindowMixin:
                             self._inflight.pop(key, None)
 
             asyncio.create_task(work())
-        return await asyncio.shield(fut)
+        briefs = await asyncio.shield(fut)
+        if scope != AGG_SCOPE and scope in blocked_source_ids():
+            return []
+        return filter_blocked_briefs(list(briefs or []))
 
     def cached_page_posters(self, cat: str, n: int = 8,
                             scope: str = AGG_SCOPE) -> list[str]:
@@ -637,6 +722,7 @@ class DenseWindowMixin:
                 for b in hit[1]:
                     if b not in pool:
                         pool.append(b)
+            pool = filter_blocked_briefs(pool)
             seen = set()
             for b in pool:
                 p = b.get("poster") or ""
@@ -1224,6 +1310,8 @@ class DenseWindowMixin:
         缓存预取主线：重启后内存缓存为空时先直读落盘快照出墙、
         后台重建刷新；窗口条目后台补 detail（不阻塞首屏）。
         """
+        if scope in blocked_source_ids():
+            return [], 0  # 停用/失效插件独立库不显示影片
         src = self._source_by_id(scope)
         pool = list(dict.fromkeys(CATS + list(WELFARE_CATS))) if (_welfare_on() and src and src.get("adult")) else CATS
         cats = [c for c in pool if self.available(c, scope)]
@@ -1348,6 +1436,8 @@ class DenseWindowMixin:
         cat = str(cat)
         if isinstance(cat, str) and SUBCAT_SEP in cat:
             return [], 0
+        if scope in blocked_source_ids():
+            return [], 0  # 停用/失效插件独立库不显示影片
         if not self.available(cat, scope):
             return [], 0
         rows = await self._source_cat_window(scope, cat, offset, limit)

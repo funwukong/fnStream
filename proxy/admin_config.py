@@ -97,6 +97,116 @@ async def ext_reset_config():
     return JSONResponse({"code": 0, "msg": "", "data": {"reset": True}})
 
 
+def _reset_subscriptions_sync(config) -> dict:
+    """一键重置订阅数据本体（线程内同步执行）。
+
+    只清订阅/插件/独立库/直播订阅，保留管理令牌、账号授权
+    （lib_acl 等）、TMDB Key、去广告订阅（ad_rules.json）与其余
+    设置。.db 独立库是用户上传文件，重置默认保留：源行快照后
+    在重置后原样恢复，state/dblib 文件不动。
+    """
+    detail: dict = {}
+    dblib_rows = [dict(s) for s in config.all_sources()
+                  if str(s.get("kind") or "") == "dblib"]
+    ok, msg = config.reset_subscriptions()
+    if not ok:
+        raise RuntimeError(msg or "config reset failed")
+    detail["dblib_kept"] = len(dblib_rows)
+    # 插件注册表/脚本/订阅记录（idj+guoapp 本体）。优先用模块
+    # 自带 reset 接口；没有时按旧实现同口径清其状态文件（注册表
+    # 置空+孤儿脚本清理+订阅/健康记录置空、guoapp 目录与未装
+    # 检测记录置空），不改 idj.py/guoapp.py。
+    try:
+        import idj as _idjmod
+        fn = getattr(_idjmod, "reset_all_plugins", None)
+        if callable(fn):
+            detail["idj"] = fn()
+        else:
+            n = len(_idjmod._read_registry())
+            _idjmod._write_registry({})
+            _idjmod._prune_orphan_scripts({})
+            for path, data in ((_idjmod._subs_path(),
+                                {"subscriptions": []}),
+                               (_idjmod._health_path(), {})):
+                _idjmod._atomic_write_json(path, data)
+            with _idjmod._HEALTH_LOCK:
+                _idjmod._HEALTH_CACHE = {}
+                _idjmod._HEALTH_WRITTEN_AT.clear()
+            detail["idj"] = {"plugins_cleared": n}
+    except (ImportError, OSError, RuntimeError, AttributeError,
+            TypeError, ValueError):
+        _log.debug("reset idj failed", exc_info=True)
+        detail["idj"] = {"error": "清理失败，见日志"}
+    try:
+        import guoapp as _guo
+        fn = getattr(_guo, "reset_catalog", None)
+        if callable(fn):
+            detail["guoapp"] = fn()
+        else:
+            from pathlib import Path as _Path
+            with _guo._LOCK:
+                _guo._write_catalog({"subs": {}})
+                health = _Path(_guo._catalog_health_path())
+                health.parent.mkdir(parents=True, exist_ok=True)
+                tmp = health.with_suffix(".tmp")
+                tmp.write_text("{}", encoding="utf-8")
+                tmp.replace(health)
+            detail["guoapp"] = {"catalog_cleared": True}
+    except (ImportError, OSError, RuntimeError, AttributeError,
+            TypeError, ValueError):
+        _log.debug("reset guoapp failed", exc_info=True)
+        detail["guoapp"] = {"error": "清理失败，见日志"}
+    try:
+        import zhibo as _zb
+        detail["zhibo"] = _zb.reset_subscriptions()
+    except (ImportError, OSError, RuntimeError, AttributeError,
+            TypeError, ValueError):
+        _log.debug("reset zhibo failed", exc_info=True)
+        detail["zhibo"] = {"error": "清理失败，见日志"}
+    # 修 bug「一键重置漏清CMS订阅注册表」：state/subscriptions.json
+    # 不清，后台刷新会把清掉的 CMS 源自动导回来。去广告订阅
+    # （ad_rules.json）是保留项，不在此列。
+    try:
+        import subscriptions as _subsmod
+        detail["cms_subscriptions"] = _subsmod.reset_all()
+    except (ImportError, OSError, RuntimeError, AttributeError,
+            TypeError, ValueError):
+        _log.debug("reset cms subscriptions failed", exc_info=True)
+        detail["cms_subscriptions"] = {"error": "清理失败，见日志"}
+    return detail
+
+
+@router.post("/v/api/ext/config/reset-subscriptions")
+async def ext_reset_subscriptions(request: Request):
+    """一键重置订阅数据：只清订阅/插件/独立库/直播订阅，保留管理
+    令牌、账号授权、TMDB Key、去广告订阅与用户上传的 .db 独立库。
+    须带 confirm=true（管理台二次确认后发送），防误触。"""
+    from app import (_agg_cache_clear, _schedule_routes_refresh,
+                     config)  # noqa: E402
+    try:
+        body = await request.json()
+    except (ValueError, RuntimeError):
+        _log.debug("reset-subscriptions body parse failed", exc_info=True)
+        body = {}
+    if not isinstance(body, dict) or body.get("confirm") is not True:
+        return JSONResponse({"code": 400,
+                             "msg": "需要二次确认（confirm=true）"})
+    try:
+        detail = await asyncio.to_thread(
+            _reset_subscriptions_sync, config)
+        try:
+            _agg_cache_clear()
+            catalog.reset()
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            _log.debug("reset catalog cache failed", exc_info=True)
+        _schedule_routes_refresh()
+    except Exception as exc:  # noqa: BLE001
+        _log.debug("reset subscriptions failed", exc_info=True)
+        return JSONResponse({"code": 500, "msg": str(exc)[:200]})
+    return JSONResponse({"code": 0, "msg": "",
+                         "data": {"reset": True, "detail": detail}})
+
+
 # 管理页回显用的配置键（只读标量，不含令牌/来源等敏感项）
 _CONFIG_ECHO_KEYS = (
     "cache_budget_profile", "agg_cache_mb", "playlist_cache_mb",

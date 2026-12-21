@@ -1228,10 +1228,16 @@ class Config:
                     for i, old in enumerate(cfg["sources"]):
                         if old.get("id") == sid:
                             merged = dict(old)
+                            # 修 bug「adult存量config行manifest_adult
+                            # 不自愈」：合并白名单须含 manifest_adult
+                            # （三态，None 也要覆盖旧 true）与 engine，
+                            # 否则同 key 重装/重导订阅治不好存量误标。
+                            # standalone/enabled 不在此列：保留用户勾选。
                             merged.update({k: v for k, v in row.items()
                                            if k in ("name", "api", "_script_key",
                                                     "type", "adult", "permissions",
-                                                    "settings", "kind")})
+                                                    "settings", "kind", "engine",
+                                                    "manifest_adult")})
                             cfg["sources"][i] = merged
                             updated += 1
                             break
@@ -1395,6 +1401,8 @@ class Config:
                 return False, "源不存在"
             if target.get("kind") == "t4" and on:
                 return False, "T4 来源统一显示在「T4 选片」，无需逐插件建立独立库"
+            if target.get("kind") == "dblib" and not on:
+                return False, "本地 .db 本身就是独立库，不能取消独立库标记（停用/删除请在虚拟媒体库页操作）"
             target["standalone"] = bool(on)
             self._persist(cfg)
             return True, "ok"
@@ -1513,6 +1521,13 @@ class Config:
                     cfg["removed_ids"].append(sid)
             cfg["sources"] = [s for s in cfg["sources"] if s["id"] != sid]
             self._persist(cfg)
+        if str(target.get("kind") or "") == "dblib":
+            try:
+                import dblib as _dblib
+                _dblib.remove_file(sid)
+            except (ImportError, OSError, ValueError):
+                _log.debug("remove_source dblib cleanup failed",
+                           exc_info=True)
         if str(target.get("kind") or "") == "idj":
             try:
                 import idj as _idjmod
@@ -1542,6 +1557,38 @@ class Config:
             for k in list(old.keys()):
                 if k.startswith("admin_token") or k.startswith("admin_auth_"):
                     cfg[k] = copy.deepcopy(old[k])
+            self._persist(cfg)
+            self.load()
+        # 本地 .db 独立库随重置一并清除文件（源行已回内置列表）。
+        try:
+            import dblib as _dblib
+            _dir = _dblib.state_dir()
+            if _dir.is_dir():
+                for _f in _dir.glob("*.db*"):
+                    _f.unlink(missing_ok=True)
+        except (ImportError, OSError, ValueError):
+            _log.debug("reset_all dblib cleanup failed", exc_info=True)
+        return True, "ok"
+
+    def reset_subscriptions(self) -> tuple[bool, str]:
+        """一键重置订阅数据：只清订阅/插件/独立库/直播订阅。
+
+        资源站只剩内置源、直播订阅清空；管理令牌、账号授权、
+        TMDB Key、去广告订阅及其余设置保留。用户上传的 .db
+        独立库默认保留（源行与 state/dblib 文件都不动）。
+        插件注册表、直播频道、CMS 订阅注册表由调用方同步清理。
+        """
+        with _LOCK:
+            cfg = self._copy_current()
+            _retired_id = "bili" + "bili"
+            dblib_rows = [dict(s) for s in cfg.get("sources") or []
+                          if str(s.get("kind") or "") == "dblib"]
+            cfg["sources"] = [dict(s) for s in DEFAULT_SOURCES
+                              if s.get("id") != _retired_id] + dblib_rows
+            cfg["removed_ids"] = []
+            cfg["zhibo_subscriptions"] = []
+            cfg["source_user_order"] = []
+            cfg["source_priority"] = {}
             self._persist(cfg)
             self.load()
             return True, "ok"

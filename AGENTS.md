@@ -101,6 +101,8 @@ streams / play / media / favorite / history` 等类；`_LIVE_MERGE_PATHS` 是需
 | `source_health.json` | 源健康度/冷却 |
 | `linepredict_fast.json` | 选线预测缓存 |
 | `poster_disk/` | 海报磁盘缓存（可在管理页关闭） |
+| `dblib/<source_id>.db` | 用户上传的本地 .db 独立库文件（源行在 config.sources，kind=dblib） |
+| `dblib_posters.json` | .db 无海报条目 TMDB 补到的真海报缓存（删库按源清理） |
 
 约定：配置文件必须**原子写**（`tmp` + `replace`）；`config.py` 用 `_LOCK` 串行化写操作；
 读取失败要有 `_log.debug` 兜底，不允许静默 `except: pass`（有测试在数宽捕获数量）。
@@ -142,6 +144,7 @@ streams / play / media / favorite / history` 等类；`_LIVE_MERGE_PATHS` 是需
 | 榜单库（4 个） | 豆瓣周榜 + tag 推荐，缓存 6h；展示/播放解耦：点开详情才实时搜索资源站 |
 | 海量分类库（15 类） | `ac=list` 探测子类 → 归并四大类 → 按页直连 `ac=detail&t=&pg=`，22 条/页窗口 + 全局去重 |
 | 独立库 | 单源四类交错成一条流；`standalone_sources_active()` 决定是否出现 |
+| 本地 .db 独立库 | `dblib.py`+`admin_dblib.py`：管理台上传 SQLite .db（或内含单个 .db 的 zip，上限 200MB）落 `state/dblib/<id>.db`，注册 `kind="dblib"`+standalone 源，每份各成一库；同名重传覆盖（id 由库名派生、guid 稳定保进度），字段别名识别、识别不了明示报错；分类（type_name）筛选/库内搜索/分页查本地 SQLite，m3u8 走 preset 代理链路；剧集整理：单行多集（集名$url#集名$url、$$$ 多线路对齐 vod_play_from）、同剧多行（第X集/SxxExx/EPx 按剧名+季分组一张卡）、同 vod_id 多行合并选集，集按集号排序、进度按集序号，计数按卡算；成人标记导入默认不带，导入后管理台已导入库列表勾「启用成人库显示」才带 🔞 并隔离全局搜索，取消恢复；无海报（无列/全空/相对/非 http）导入明示，海报墙/详情/库卡本地占位图不空白（poster_placeholder，成人占位不带标题），TMDB 启用且有 Key 时非成人库优先补真海报落 dblib_posters.json |
 | T4 | 远程 T4 协议接入（见 `docs/T4_*.md`），详情/播放走 `t4_service` |
 | 红果短剧 | `hgdj.py`，只查本地已缓存标题 |
 | 网盘 | `pan*.py`（夸克/UC/阿里），私有特性 |

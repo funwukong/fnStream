@@ -7,6 +7,7 @@ import sys
 
 import base64 as _b64
 
+import poster_placeholder as _placeholder
 import providers
 import skip_marks as _skip_marks
 import t4
@@ -41,6 +42,10 @@ def _poster(url: str, candidates=None) -> str:
     if not url:
         return ""
     url = str(url).strip()
+    if _placeholder.is_placeholder_ref(url):
+        # 本地占位海报引用同样签成 /online token，服务端现生成图片
+        tok = _b64.urlsafe_b64encode(url.encode()).decode().rstrip("=")
+        return _IMG_PREFIX + tok + ".jpg"
     if url.startswith("//"):
         url = "https:" + url  # 协议相对地址补 https 再签 token，否则 App 当相对路径空白
     if url.startswith("http"):
@@ -134,6 +139,9 @@ def media_type_name(primary: str, fallback: str = "") -> str:
 
 def is_tv(b: dict) -> bool:
     typ = (b.get("type_name") or "").strip()
+    if (b.get("locator") or {}).get("kind") == "dblib" \
+            and _ep_count(b) > 1:
+        return True
     # 明确的电影类型（含动画电影、纪录片等）一律作为单部电影点开即播。
     # 苹果 CMS 一部电影在每条线路里也是 1 个“正片”条目，不能因此误判成 TV。
     # 例外：脚本源（drpy/idj）分类名兜底成「电影」但
@@ -141,7 +149,7 @@ def is_tv(b: dict) -> bool:
     # 电影保持原判（多段/上下集不误判 TV，关联推荐口径不变）。
     if any(w in typ for w in _MOVIE_TYPE_WORDS):
         return _ep_count(b) > 1 and (b.get("locator") or {}).get(
-            "kind") in ("drpy", "idj")
+            "kind") in ("drpy", "idj", "dblib")
     # 动漫/综艺：多集才算连载剧集；单集番外/剧场版/动画电影按电影处理，
     # 否则单集动画电影会被当成 TV 的 Episode，播放历史里只能按竖幅展示。
     if "综艺" in typ and _ep_count(b) <= 1:
@@ -353,6 +361,23 @@ def _poster_for_brief(b: dict) -> str:
     if cover.startswith("//"):
         cover = "https:" + cover
     if not cover.startswith("http"):
+        # 主图缺失但候选有真图时用候选；.db 无可用海报（无列/全空/
+        # 相对/非 http）生成本地占位图，墙与详情不空白。成人库
+        # 占位不带真实标题/分类进海报 URL。
+        for cand in cands:
+            cand = str(cand or "").strip()
+            if cand.startswith("//"):
+                cand = "https:" + cand
+            if cand.startswith("http"):
+                return _poster(cand, cands)
+        loc = b.get("locator") or {}
+        if loc.get("kind") == "dblib":
+            if loc.get("adult"):
+                ref = _placeholder.placeholder_ref("本地库", "本地库")
+            else:
+                ref = _placeholder.placeholder_ref(
+                    _f(b, "title"), _f(b, "type_name"), _f(b, "year"))
+            return _poster(ref)
         return _poster(cover, cands)
     pan, hg = _f(b, "_pan"), b.get("_health")
     if (not pan) and hg is None and _badge_provider is not None:
@@ -395,7 +420,9 @@ def search_item(b: dict) -> dict:
         "title": ONLINE_TAG + title + (f" ·{remarks}" if remarks else "") + (
             f" ·{sb}" if sb else ""),
         "type": typ,
-        "genres": [],
+        # 本地 .db 独立库：分类（type_name）进 genres 供客户端筛选展示
+        "genres": [b.get("type_name")] if (b.get("locator") or {}).get(
+            "kind") == "dblib" and b.get("type_name") else [],
         "poster": _poster_for_brief(b),
         "poster_width": 0,
         "poster_height": 0,
@@ -445,12 +472,13 @@ def detail_item(b: dict) -> dict:
         "title": title,
         "logos": "",
         "original_title": "",
-        "backdrops": _poster(_f(b, "poster"), b.get("poster_candidates")),
-        "posters": _poster(_f(b, "poster"), b.get("poster_candidates")),
+        "backdrops": _poster_for_brief(b),
+        "posters": _poster_for_brief(b),
         "poster_width": 0,
         "poster_height": 0,
         "vote_average": _f(b, "score", "0") or "0",
-        "genres": [],
+        "genres": [b.get("type_name")] if (b.get("locator") or {}).get(
+            "kind") == "dblib" and b.get("type_name") else [],
         "content_ratings": "",
         "release_date": year,
         "runtime": int(dur / 60) if dur else 0,
@@ -750,6 +778,9 @@ def history_item(brief: dict, rec: dict, ep: dict | None = None) -> dict:
     # 三个图片字段统一指向 16:9 中心裁切横图（?crop=16x9），保证无论客户端
     # 读 poster / posters / backdrops 都拿到横幅；竖幅封面仍保留在详情/海报墙。
     landscape = _backdrop(_f(brief, "poster"))
+    if not landscape:
+        _ph = _poster_for_brief(brief)
+        landscape = _ph + "?crop=16x9" if _ph else ""
     return {
         "guid": item_guid,
         "lan": "zh-CN", "imdb_id": "",

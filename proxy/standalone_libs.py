@@ -222,6 +222,14 @@ def _standalone_all_cats(src: dict) -> list[str]:
     反查旧卡；其余原生 id 靠分类缓存枚举（md5 不可逆）。
     """
     cats = _standalone_known_cats()
+    if str(src.get("kind") or "") == "dblib":
+        # 本地 .db 原生分类（type_name）：导入时已统计进 config 行，
+        # 这里只读行内缓存不查库（每请求 ACL 查表都会走到）。
+        for row in src.get("db_categories") or []:
+            if isinstance(row, (list, tuple)) and row:
+                cid = str(row[0])
+                if cid not in cats:
+                    cats.append(cid)
     if _is_script_standalone(src):
         for row in _script_cached_cats(src, include_windows=True):
             cid = str(row["id"])
@@ -282,7 +290,8 @@ def standalone_cat_guids(source_id: str,
 def _is_cms_standalone(src: dict) -> bool:
     """与 providers._source_kind_of 同口径的纯 CMS 判定（不改 providers）。"""
     kind = str(src.get("kind") or "").strip().lower()
-    if kind in ("t4", "catvod", "drpy", "spider", "dduo", "idj", "zhibo"):
+    if kind in ("t4", "catvod", "drpy", "spider", "dduo", "idj", "zhibo",
+                "dblib"):
         return False
     if src.get("spider_src") or src.get("drpy") or src.get("catvod") \
             or src.get("xsrc"):
@@ -301,6 +310,9 @@ def standalone_cat_candidates(src: dict) -> list[str]:
     scope = str(src.get("id") or "")
     if not scope:
         return []
+    if str(src.get("kind") or "") == "dblib":
+        return [str(row[0]) for row in (src.get("db_categories") or [])
+                if isinstance(row, (list, tuple)) and row]
     if _is_script_standalone(src):
         return [str(r["id"]) for r in _script_cached_cats(src)]
     if not _is_cms_standalone(src):
@@ -344,7 +356,9 @@ def standalone_cat_plan(sources: list[dict]) -> tuple[dict, int]:
 def standalone_cat_lib_name(src: dict, cat: str) -> str:
     base = standalone_lib_name(src)
     title = ""
-    if _is_script_standalone(src):
+    if str(src.get("kind") or "") == "dblib":
+        title = str(cat)
+    elif _is_script_standalone(src):
         # 原生分类名优先（id 恰为 movie 时也不冒充 catalog 大类）；
         # 缓存未就绪时回退大类名/id 本身，旧卡不显「片库」。
         for row in _script_cached_cats(src, include_windows=True):
@@ -363,7 +377,7 @@ def standalone_cat_lib_name(src: dict, cat: str) -> str:
 
 def standalone_cat_mdb(src: dict, cat: str) -> str:
     """分类库 mdb_category：CMS 大类按 catalog 口径，脚本原生 Mix。"""
-    if _is_script_standalone(src):
+    if _is_script_standalone(src) or str(src.get("kind") or "") == "dblib":
         return "Mix"
     return catalogmod.catalog_mdb(cat)
 
@@ -386,6 +400,12 @@ async def standalone_cat_window(src: dict, cat: str, offset: int,
     与父独立库同形，详情/选集/播放走既有链路。
     """
     scope = str(src.get("id") or "")
+    if str(src.get("kind") or "") == "dblib":
+        import dblib as _dblib
+        titles, total = await asyncio.to_thread(
+            _dblib.window, src, offset, limit, category=cat)
+        briefs = await asyncio.to_thread(_titles_to_briefs, titles)
+        return briefs, int(total or 0)
     if _is_script_standalone(src):
         titles, total = await providers.standalone_window_cat(
             src, cat, offset, limit, wait=wait)
@@ -422,6 +442,10 @@ def standalone_cat_cached(src: dict, cat: str, offset: int,
     scope = str(src.get("id") or "")
     offset = max(0, int(offset))
     limit = max(1, int(limit))
+    if str(src.get("kind") or "") == "dblib":
+        import dblib as _dblib
+        titles, total = _dblib.window(src, offset, limit, category=cat)
+        return _titles_to_briefs(titles), int(total or 0)
     if _is_script_standalone(src):
         titles, total = providers.standalone_cached_cat_window(
             src, cat, offset, limit)
@@ -433,6 +457,12 @@ def standalone_cat_cached(src: dict, cat: str, offset: int,
 
 def standalone_cat_count(src: dict, cat: str) -> int:
     """分类已物化/估算条数（sum/详情根计数，零网络不触发取数）。"""
+    if str(src.get("kind") or "") == "dblib":
+        for row in src.get("db_categories") or []:
+            if isinstance(row, (list, tuple)) and len(row) >= 2 \
+                    and str(row[0]) == str(cat):
+                return int(row[1])
+        return 0
     if _is_script_standalone(src):
         try:
             return int(providers.standalone_cached_cat_count(src, cat))
@@ -451,6 +481,11 @@ def standalone_cat_posters(src: dict, cat: str,
     CMS 取单源作用域已缓存页海报；脚本源只取该分类已缓存
     条目海报，不串混合流。零网络，冷缓存回 [] 后台预暖补。
     """
+    if str(src.get("kind") or "") == "dblib":
+        import dblib as _dblib
+        titles, _total = _dblib.window(src, 0, limit, category=cat)
+        return [_dblib.title_poster_ref(src, t)
+                for t in titles][:limit]
     if _is_script_standalone(src):
         try:
             return list(providers.standalone_cached_cat_posters(
@@ -510,6 +545,21 @@ def standalone_sources_active() -> list[dict]:
            if s.get("standalone")
            and not features.hongguo_source_blocked(s)
            and not features.pyspider_source_blocked(s)]
+    # 修 bug「失效插件独立库仍出片」：仍启用但失效（非瞬态真失败：
+    # 空数据/解析失败/403）的 idj/guoapp 独立库与停用同口径消失
+    # ——库卡、浏览入口、计数都不出；超时慢源不算失效不误杀，
+    # 健康恢复后自动回来。两种引擎同走 kind=idj + 同一健康注册
+    # 表，一并覆盖。缓存不删，恢复即显示。.db 库不走插件健康，
+    # 仅停用时由 enabled_sources 排除。
+    try:
+        blocked = catalogmod.blocked_source_ids()
+    except (AttributeError, TypeError, ValueError, RuntimeError):
+        _log.debug("standalone invalid filter failed", exc_info=True)
+        blocked = set()
+    if blocked:
+        out = [s for s in out
+               if str(s.get("kind") or "") != "idj"
+               or str(s.get("id") or "") not in blocked]
     # 直播无内置频道：关闭或无可用自定义订阅频道时不显示空库卡片。
     if any(s.get("kind") == "zhibo" for s in out):
         show = False
@@ -623,17 +673,22 @@ def standalone_lib_name(src: dict) -> str:
     # CMS 独立库保留用户手动标记限制级带图标。
     adult = bool(src.get("adult"))
     if features.ADULT and str(src.get("kind") or "") == "idj":
+        # 修 bug「adult存量config行manifest_adult不自愈」读侧：注册表
+        # 有此插件时以注册表三态为准（config 行残留旧 true 不再误带
+        # 图标，不必等重装）；孤儿行回退 config 行 manifest_adult。
         adult = src.get("manifest_adult") is True
-        if not adult:
-            try:
-                import idj as _idjmod
-                adult = _idjmod.content_adult_for_key(
-                    str(src.get("_script_key")
-                        or str(src.get("id") or "")[4:])) is True
-            except Exception:
-                _log.debug("standalone_lib_name content adult failed",
-                           exc_info=True)
-                adult = False
+        try:
+            import idj as _idjmod
+            _key = str(src.get("_script_key")
+                       or str(src.get("id") or "")[4:])
+            _exists, _state = _idjmod.manifest_adult_state(_key)
+            if _exists:
+                adult = _state is True
+            elif not adult:
+                adult = _idjmod.content_adult_for_key(_key) is True
+        except Exception:
+            _log.debug("standalone_lib_name manifest adult state failed",
+                       exc_info=True)
     if features.ADULT and adult:
         return "🔞" + base
     # <<< PRIVATE:ADULT

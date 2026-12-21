@@ -921,6 +921,19 @@ body.has-savebar .main{padding-bottom:128px}
         </label>
       </div>
 
+
+      <div class="card">
+        <div class="card-title">本地 .db 独立库</div>
+        <p class="card-sub">上传 SQLite .db（或内含单个 .db 的 .zip，上限 200MB），每份各成一座独立库；同名重传覆盖更新、观看进度保留。默认按文件名命名（去日期前缀），可改名。</p>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <input type="file" id="dblibFile" accept=".db,.sqlite,.sqlite3,.zip" style="flex:2;min-width:200px"/>
+          <input type="text" id="dblibName" placeholder="库名（留空按文件名）" style="flex:1;min-width:140px"/>
+          <button class="small primary" onclick="uploadDblib()">上传导入</button>
+        </div>
+        <div class="hint" id="dblibStatus"></div>
+        <div id="dblibList" style="margin-top:8px"></div>
+      </div>
+
       <div class="card">
         <div class="card-title">④ 虚拟库位置与排序</div>
         <p class="card-sub">虚拟库在飞牛影视媒体库列表里的相对位置与相互顺序。选「插到本地库之后」时需再选一座本地库作锚点（本地库列表从飞牛读取，读不到时该选项不可用）。</p>
@@ -1678,8 +1691,9 @@ body.has-savebar .main{padding-bottom:128px}
 
       <div class="card">
         <div class="card-title">一键重置</div>
-        <p class="card-sub">清空所有设置与已导入的资源站列表，回到初始状态。重置后可在「资源站」里用「恢复内置」找回内置源。</p>
+        <p class="card-sub">「重置订阅数据」只清订阅/插件/独立库/直播订阅，回到最初安装状态，保留管理令牌、账号授权、TMDB Key、去广告订阅与你上传的 .db 独立库。「重置所有设置」清空全部设置与资源站列表（含 .db 独立库）。</p>
         <div class="btn-row">
+          <button class="btn danger small" onclick="resetSubscriptions()">一键重置订阅数据</button>
           <button class="btn danger small" onclick="resetAll()">一键重置所有设置</button>
         </div>
         <div class="hint" id="resetMsg"></div>
@@ -1952,6 +1966,74 @@ document.addEventListener("click", event => {
   if(!mainNav.contains(event.target) && !menuTrigger.contains(event.target)) setMenuOpen(false);
 });
 
+
+/* ---------- 本地 .db 独立库 ---------- */
+async function loadDblibs(){
+  const box=$("dblibList"); if(!box)return;
+  try{
+    const r=await jget("/v/api/ext/dblib/list");
+    const libs=(r.data&&r.data.libs)||[];
+    if(!libs.length){box.innerHTML="";box.style.display="none";return;}
+    box.style.display="";
+    box.innerHTML=libs.map(l=>{
+      const cats=(l.categories||[]).slice(0,6).map(c=>esc(c[0])+" "+c[1]).join(" · ");
+      return '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;padding:6px 0;border-top:1px solid var(--border)">'
+        +'<strong>'+(l.adult?"🔞":"📡")+esc(l.name)+'</strong>'
+        +'<span class="hint">'+l.count+' 条'+(cats?" · "+cats:"")+(l.file_ok?"":" · ⚠ 文件缺失")+(l.poster_notice?" · ⚠ "+esc(l.poster_notice):"")+'</span>'
+        +'<label style="display:flex;gap:4px;align-items:center"><input type="checkbox" '+(l.enabled?"checked":"")+' onchange="toggleDblib(\''+l.id+'\',this.checked)"/>启用</label>'
+        +'<label style="display:flex;gap:4px;align-items:center"><input type="checkbox" '+(l.adult?"checked":"")+' onchange="adultDblib(\''+l.id+'\',this.checked)"/>启用成人库显示</label>'
+        +'<button class="small" onclick="renameDblib(\''+l.id+'\',\''+esc(l.name).replace(/'/g,"\\'")+'\')">改名</button>'
+        +'<button class="small" onclick="removeDblib(\''+l.id+'\',\''+esc(l.name).replace(/'/g,"\\'")+'\')">删除</button>'
+        +'</div>';}).join("");
+  }catch(e){box.innerHTML='<div class="hint">本地库列表加载失败：'+esc(e.message)+'</div>';}
+}
+async function uploadDblib(){
+  const f=$("dblibFile").files[0];
+  if(!f){toast("先选择 .db 文件","fail");return;}
+  if(f.size>200*1024*1024){toast("文件超过 200MB 上限","fail");return;}
+  const st=$("dblibStatus"); st.textContent="上传导入中…";
+  const qs=new URLSearchParams({filename:f.name,name:$("dblibName").value.trim(),adult:"0"});
+  try{
+    const r=await fetch("/v/api/ext/dblib/upload?"+qs,{method:"POST",headers:{"x-fnmedia-ui":"1","Content-Type":"application/octet-stream"},body:f});
+    const j=await r.json();
+    if(j.code===401)showAdminLogin(j.msg||"需要管理令牌登录");
+    if(j.code!==0){st.textContent="导入失败："+(j.msg||r.status);toast("导入失败","fail");return;}
+    const d=j.data;
+    st.textContent=(d.overwritten?"已覆盖更新「":"已导入「")+d.name+"」："+d.count+" 条可播"
+      +(d.skipped?"，跳过 "+d.skipped+" 条无播放地址":"")
+      +"，分类 "+(d.categories||[]).length+" 个"
+      +"，海报列 "+(d.poster_field||"无")+"（可用 "+(d.poster_usable||0)+"/"+d.count+"）"
+      +(d.poster_notice?"，⚠ "+d.poster_notice:"")
+      +"，播放列 "+(d.play_field||"无")+"。";
+    toast("本地库导入成功");
+    $("dblibFile").value="";$("dblibName").value="";
+    loadDblibs(); loadLibs().then(renderLibrary);
+  }catch(e){st.textContent="导入失败："+e.message;}
+}
+async function toggleDblib(id,enabled){
+  const j=await jpost("/v/api/ext/dblib/toggle",{id,enabled});
+  toast(j.code===0?(enabled?"已启用，影片恢复显示":"已停用，影片已从库/搜索移除"):(j.msg||"保存失败"),j.code===0?"ok":"fail");
+  loadDblibs(); loadLibs().then(renderLibrary);
+}
+async function adultDblib(id,adult){
+  if(adult&&!confirm("启用成人库显示后带 🔞 并与全局搜索隔离，确定？")){loadDblibs();return;}
+  const j=await jpost("/v/api/ext/dblib/update",{id,adult});
+  toast(j.code===0?(adult?"已启用成人库显示":"已取消成人库显示"):(j.msg||"保存失败"),j.code===0?"ok":"fail");
+  loadDblibs(); loadLibs().then(renderLibrary);
+}
+async function renameDblib(id,oldName){
+  const name=prompt("库名",oldName); if(name===null||!name.trim())return;
+  const j=await jpost("/v/api/ext/dblib/update",{id,name:name.trim()});
+  toast(j.code===0?"已改名":(j.msg||"保存失败"),j.code===0?"ok":"fail");
+  loadDblibs(); loadLibs().then(renderLibrary);
+}
+async function removeDblib(id,name){
+  if(!confirm("删除本地库「"+name+"」？.db 文件与库内影片一并移除，不可恢复。"))return;
+  const j=await jpost("/v/api/ext/dblib/remove",{id});
+  toast(j.code===0?"已删除":(j.msg||"删除失败"),j.code===0?"ok":"fail");
+  loadDblibs(); loadLibs().then(renderLibrary);
+}
+
 /* ---------- 页面切换 ---------- */
 async function switchPage(page){
   $$(".page").forEach(el=>el.classList.toggle("active",el.id==="page-"+page));
@@ -1965,7 +2047,7 @@ async function switchPage(page){
   try{layoutOnPage(page);}catch(e){}
   if(page==="overview"){renderOverview();startLivePoll();try{loadHealthCheck();}catch(e){}}
   else{stopLivePoll();clearTimeout(catalogTimer);}
-  if(page==="library"){loadLibs().then(renderLibrary);}
+  if(page==="library"){loadLibs().then(renderLibrary);try{loadDblibs();}catch(e){}}
   if(page==="search"){try{loadAdfilter();}catch(e){}try{renderAdvanced();}catch(e){}try{loadCacheMemory();
   loadAutoCacheClear();}catch(e){}try{loadPosterDisk();}catch(e){}}
   if(page==="sources"){try{renderQuality();}catch(e){}try{loadHealth();}catch(e){}try{initSrcProxy();}catch(e){}}
@@ -5001,6 +5083,17 @@ async function resetAll(){
     if(j.code!==0)throw new Error(j.msg||"重置失败");
     $("resetMsg").textContent="✅ 重置完成";
     toast("✅ 重置完成，页面即将刷新");
+    setTimeout(()=>location.reload(),1200);
+  }catch(e){$("resetMsg").textContent="重置失败："+e.message;toast("重置失败："+e.message,"fail");}
+}
+async function resetSubscriptions(){
+  if(!confirm("确定重置订阅数据？\n\n将清空全部订阅、插件、独立库与直播订阅，回到最初安装状态。\n管理令牌、账号授权、TMDB Key、去广告订阅保留。\n你上传的 .db 独立库保留，不会被删。"))return;
+  if(!confirm("再次确认：订阅与插件清空后不可恢复（.db 独立库保留），继续？"))return;
+  try{
+    const j=await jpost("/v/api/ext/config/reset-subscriptions",{confirm:true});
+    if(j.code!==0)throw new Error(j.msg||"重置失败");
+    $("resetMsg").textContent="✅ 订阅数据已重置（.db 独立库已保留）";
+    toast("✅ 订阅数据已重置，页面即将刷新");
     setTimeout(()=>location.reload(),1200);
   }catch(e){$("resetMsg").textContent="重置失败："+e.message;toast("重置失败："+e.message,"fail");}
 }

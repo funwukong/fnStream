@@ -189,6 +189,11 @@ def brief_lib_keys(brief: dict) -> set[str]:
     if isinstance(locator, dict) and locator.get("kind") == "t4":
         # T4 标题不与 CMS 线路合并，唯一归属就是 T4 选片库。
         return {"t4"}
+    if isinstance(locator, dict) and locator.get("kind") == "dblib":
+        # 本地 .db 独立库：唯一归属该独立库，不因 type_name 泄漏进
+        # 聚合分类库/福利库（成人库隔离靠 adult 源过滤 + 本归属门）。
+        sid = str(locator.get("source_id") or "")
+        return {f"standalone:{sid}"} if sid else set()
     if isinstance(locator, dict) and locator.get("kind") == "zhibo":
         # 直播频道与影视库隔离：唯一归属独立「直播频道」库，
         # 不因 type_name="直播" 泄漏进 catalog:live 分类库。
@@ -331,9 +336,68 @@ def title_visible(title, can_open_key) -> bool:
     return brief_visible(brief, can_open_key)
 
 
-def filter_briefs(briefs, can_open_key) -> list:
-    """过滤掉查看者打不开的库的标题（保持原顺序；不改动 brief 本身）。"""
+def _brief_provider_ids(brief: dict) -> set[str]:
+    """brief 的来源源 id 集合（线路 provider / online_id /
+    catalog_source / dblib locator）。"""
+    out: set[str] = set()
+    if not isinstance(brief, dict):
+        return out
+    lines = brief.get("lines") or {}
+    if isinstance(lines, dict):
+        for lname in lines:
+            if isinstance(lname, str) and "::" in lname:
+                out.add(lname.split("::", 1)[0])
+    oid = brief.get("online_id") or ""
+    if isinstance(oid, str) and ":" in oid:
+        out.add(oid.split(":", 1)[0])
+    if brief.get("catalog_source"):
+        out.add(str(brief["catalog_source"]))
+    route = brief.get("catalog_route") or {}
+    if isinstance(route, dict) and route.get("source"):
+        out.add(str(route["source"]))
+    locator = brief.get("locator") or {}
+    if isinstance(locator, dict) and locator.get("kind") == "dblib" \
+            and locator.get("source_id"):
+        out.add(str(locator["source_id"]))
+    out.discard("")
+    return out
+
+
+def filter_blocked_search_briefs(briefs, blocked=None) -> list:
+    """停用/失效插件影片不进搜索结果（修 bug「停用/失效插件影片
+    停在库卡不能播放」搜索面，含搜索缓存回放）。
+
+    brief 的全部来源都在 blocked（停用或非瞬态真失败）时才移除；
+    还有可用来源的标题保留。超时慢源不在 blocked 内不误杀。
+    无来源信号的 brief 不在此层判定（归属门另行处理）。
+    """
     if not briefs:
         return []
-    return [b for b in briefs
+    if blocked is None:
+        try:
+            import catalog as _catalog
+            blocked = _catalog.blocked_source_ids()
+        except (ImportError, AttributeError, TypeError, ValueError,
+                RuntimeError):
+            blocked = set()
+    if not blocked:
+        return list(briefs)
+    out = []
+    for b in briefs:
+        providers = _brief_provider_ids(b)
+        if providers and providers <= blocked:
+            continue
+        out.append(b)
+    return out
+
+
+def filter_briefs(briefs, can_open_key) -> list:
+    """过滤掉查看者打不开的库的标题（保持原顺序；不改动 brief 本身）。
+
+    同时滤掉停用/失效插件的搜索标题（filter_blocked_search_briefs），
+    聚合搜索两处调用（早返回卡片/完整结果）一并覆盖。
+    """
+    if not briefs:
+        return []
+    return [b for b in filter_blocked_search_briefs(briefs)
             if brief_visible(b, can_open_key)]

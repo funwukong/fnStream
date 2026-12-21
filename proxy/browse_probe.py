@@ -185,8 +185,8 @@ def _browse_probe_guids(rows) -> list[str]:
             brief = store.get_title_by_guid(og)
             if brief is None:
                 continue
-            if (brief.get("locator") or {}).get("kind") == "zhibo":
-                continue  # 直播固定地址不做浏览探活/预热
+            if (brief.get("locator") or {}).get("kind") in ("zhibo", "dblib"):
+                continue  # 直播/.db 单线无竞速收益，探活只抢同 host 带宽
             seen.add(og)
             ogs.append(og)
             if len(ogs) >= _BROWSE_PROBE_MAX_TITLES:

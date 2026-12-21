@@ -29,7 +29,8 @@ import netutil
 import providers
 from store import make_guid
 
-from catalog_dense import _PAGE_CACHE_MAX, DenseWindowMixin
+from catalog_dense import (_PAGE_CACHE_MAX, DenseWindowMixin,
+                           blocked_source_ids, filter_blocked_briefs)
 from catalog_routes import (CATALOG_SCHEMA_VERSION, CLASS_REFRESH,
                             DEEP_FETCH_CONCURRENCY, DENSE_STATE, EMPTY_TTL,
                             MAX_PAGES, PAGE_TTL, PROBE_CONCURRENCY,
@@ -432,8 +433,10 @@ class Catalog(RouteRefreshMixin, DenseWindowMixin):
             from config import config
             # 红果已移除：存量红果源不进独立作用域（不建路由/不预热）；
             # idj/guoapp 红果插件（idj-hongguo）不受影响。
+            blocked = blocked_source_ids()
             return [s["id"] for s in config.all_sources()
-                    if s.get("standalone")
+                    if s.get("standalone") and s.get("enabled", True)
+                    and s["id"] not in blocked
                     and not features.hongguo_source_blocked(s)]
         except Exception:
             _log.debug("standalone_scopes failed", exc_info=True)
@@ -663,9 +666,10 @@ class Catalog(RouteRefreshMixin, DenseWindowMixin):
             return min(pc, MAX_PAGES)
 
     def dense_count(self, cat: str, scope: str = AGG_SCOPE) -> int:
-        """已实际找到并去重的条目数（密集列表长度）。"""
+        """已实际找到并去重的可见条目数（停用/失效源影片不计）。"""
         with self._lock:
-            return len(self._dense.get(self._scope_key(scope, cat)) or [])
+            dense = list(self._dense.get(self._scope_key(scope, cat)) or [])
+        return len(filter_blocked_briefs(dense))
 
     def cached_dense(self, cat: str, limit: int = 40,
                      scope: str = AGG_SCOPE) -> list[dict]:
@@ -676,8 +680,8 @@ class Catalog(RouteRefreshMixin, DenseWindowMixin):
         兜底用：新装/未浏览时已浏览池为空，靠它补候选。
         """
         with self._lock:
-            dense = self._dense.get(self._scope_key(scope, cat)) or []
-            return list(dense[:max(0, int(limit))])
+            dense = list(self._dense.get(self._scope_key(scope, cat)) or [])
+        return filter_blocked_briefs(dense)[:max(0, int(limit))]
 
     def search_dense(self, cat: str, keyword: str, limit: int = 40,
                      scope: str = AGG_SCOPE) -> list[dict]:
@@ -704,7 +708,16 @@ class Catalog(RouteRefreshMixin, DenseWindowMixin):
                     cached = cur
         index = cached[1]
         # top-k 截断前置：limit 进索引剪枝，常见词不再全量打分排序后切片。
-        return index.search(keyword, limit=max(0, int(limit)))
+        # 停用/失效源影片不进搜索：有 blocked 时多取候选再过滤补齐，
+        # 慢源（超时）不在 blocked 内不误杀。
+        limit = max(0, int(limit))
+        blocked = blocked_source_ids()
+        if scope != AGG_SCOPE and scope in blocked:
+            return []
+        if not blocked:
+            return index.search(keyword, limit=limit)
+        hits = index.search(keyword, limit=max(limit, len(dense)))
+        return filter_blocked_briefs(hits, blocked)[:limit]
 
     def dense_fingerprint(self, scope: str = AGG_SCOPE) -> tuple[int, ...]:
         """各大类 dense 长度元组（纯本地、零网络）：详情关联缓存的

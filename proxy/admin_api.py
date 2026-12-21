@@ -85,6 +85,7 @@ import admin_import as _admin_import_mod
 import admin_misc as _admin_misc_mod
 import admin_pan as _admin_pan_mod
 import admin_health as _admin_health_mod
+import admin_dblib as _admin_dblib_mod
 from admin_misc import (_admin_page_assets, admin_page, linepredict_config,
                         linepredict_reset, linepredict_status, source_health,
                         source_health_reset)
@@ -136,7 +137,8 @@ from admin_source import ext_source_adult  # noqa: F401
 # <<< PRIVATE:ADULT
 from admin_config import (ext_config_restore, ext_config_restore_preview,
                           ext_get_config, ext_junk_keywords, ext_online,
-                          ext_reset_config, ext_set_config,
+                          ext_reset_config, ext_reset_subscriptions,
+                          ext_set_config,
                           ext_set_source_proxy, ext_set_subscription_proxy)
 from admin_libs import (_virtual_lib_list, ext_account_acl,
                         ext_account_defaults, ext_accounts, ext_lib_order,
@@ -157,6 +159,9 @@ from admin_token import (ext_admin_login, ext_admin_token_custom,
                          ext_admin_token_reveal, ext_admin_token_rotate,
                          ext_admin_token_status,
                          ext_config_export)
+from admin_dblib import (ext_dblib_browse, ext_dblib_list,  # noqa: F401
+                         ext_dblib_remove, ext_dblib_toggle,
+                         ext_dblib_update, ext_dblib_upload)
 from admin_cache import (_cache_sizes, _memory_cache_status,
                          ext_cache_clear, ext_cache_memory,
                          ext_cache_status, ext_titles_cache,
@@ -390,3 +395,5 @@ admin_router.include_router(_admin_import_mod.router)
 admin_router.include_router(_admin_misc_mod.router)
 admin_router.include_router(_admin_pan_mod.router)
 admin_router.include_router(_admin_health_mod.router)
+# 本地 .db 独立库域（admin_dblib）：上传/启停/删除/改名/浏览。
+admin_router.include_router(_admin_dblib_mod.router)

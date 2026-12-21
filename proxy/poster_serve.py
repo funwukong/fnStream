@@ -11,6 +11,7 @@ import urllib.parse
 from fastapi import Request
 from fastapi.responses import Response
 
+import poster_placeholder
 from fnlog import get_logger
 from poster_proxy import (_POSTER_NETWORK_ERRORS, _POSTER_PER_TRY_TIMEOUT_S,
                           _decode_poster_tok, _poster_disk_read,
@@ -282,6 +283,40 @@ async def _load_poster_image(request, url, extra, key):
     return (response.content, ctype), "ok"
 
 
+_POSTER_REFILLING: set = set()
+
+
+async def _poster_refill(request, url, extra, key) -> None:
+    """排队占位后台回填：同 host 冷缓存首屏 22 张只有前 4 张能回源，
+    其余排队超时出占位且不回填，重进每轮只补几张（.db 库 991/1000
+    海报同 host 时整墙占位）。后台错峰重试入正/磁盘缓存，下次进墙
+    直接命中；单 key 单飞，最多 3 轮。"""
+    try:
+        for attempt in range(3):
+            await asyncio.sleep(2.0 + attempt * 3.0
+                                + (hash(key) % 100) / 50.0)
+            if _poster_ok_get(key) is not None:
+                return
+            hit, reason = await poster_queue().load(
+                key,
+                lambda: _load_poster_image(request, url, extra, key),
+                _managed_task)
+            if hit is not None or reason not in ("queue", "circuit"):
+                return
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+        _log.debug("poster refill failed", exc_info=True)
+    finally:
+        _POSTER_REFILLING.discard(key)
+
+
+def _schedule_poster_refill(request, url, extra, key) -> None:
+    if key in _POSTER_REFILLING or len(_POSTER_REFILLING) >= 64:
+        return
+    _POSTER_REFILLING.add(key)
+    _managed_task(_poster_refill(request, url, extra, key),
+                  name="poster-refill")
+
+
 async def _serve_online_poster(tok_path: str, request: Request) -> Response:
     tok_path = tok_path.lstrip("/")
     marker = "online/"
@@ -295,6 +330,20 @@ async def _serve_online_poster(tok_path: str, request: Request) -> Response:
     except Exception:
         _log.debug("_serve_online_poster failed", exc_info=True)
         return _poster_fallback()
+    _qp = getattr(request, "query_params", None)
+    want_landscape = bool(_qp) and _qp.get("crop", "") in (
+        "16x9", "1", "landscape")
+    if poster_placeholder.is_placeholder_ref(u):
+        # 本地占位海报（.db 无海报条目）：服务端现生成，不回源。
+        spec = poster_placeholder.parse_placeholder_ref(u) or {}
+        content, ctype = await asyncio.to_thread(
+            poster_placeholder.render_placeholder,
+            spec.get("title", "本地库"), spec.get("category", ""),
+            spec.get("year", ""), want_landscape)
+        return Response(
+            content=content, status_code=200, media_type=ctype,
+            headers={"Cache-Control": "max-age=86400",
+                     "Access-Control-Allow-Origin": "*"})
     if not u.startswith("http"):
         return _poster_fallback()
     u, _poster_extra = _split_poster_suffix(u)
@@ -302,9 +351,6 @@ async def _serve_online_poster(tok_path: str, request: Request) -> Response:
     # 横幅裁切（播放历史 backdrop，?crop=16x9）：中心裁成 16:9，GIF 不动，
     # 失败回退原图。移植上游 beta.4（B15）；无 Pillow 时 available() 为
     # False，不裁切、原图直出。
-    _qp = getattr(request, "query_params", None)
-    want_landscape = bool(_qp) and _qp.get("crop", "") in (
-        "16x9", "1", "landscape")
     key = u
     if _poster_extra:
         payload = json.dumps([u, _poster_extra], sort_keys=True).encode()
@@ -364,6 +410,9 @@ async def _serve_online_poster(tok_path: str, request: Request) -> Response:
                 _managed_task)
             if hit is None and _reason not in _pp_neg.POSTER_TRANSIENT_REASONS:
                 _pp_neg._poster_neg_put(cand_key)
+            if hit is None and _reason in _pp_neg.POSTER_TRANSIENT_REASONS:
+                _schedule_poster_refill(request, cand_clean, cand_extra,
+                                        cand_key)
             if hit is not None:
                 if cand_key != key:
                     _poster_ok_put(key, *hit)
