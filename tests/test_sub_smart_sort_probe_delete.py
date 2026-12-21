@@ -52,7 +52,8 @@ def test_probe_delete_failed_only_real_failures(monkeypatch):
         {"key": "busy1", "enabled": True}])
     monkeypatch.setattr(idj, "remove_remote",
                         lambda k: removed.append(k) or True)
-    monkeypatch.setattr(admin_api, "_forget_deleted_idj_sources",
+    import admin_idj
+    monkeypatch.setattr(admin_idj, "_forget_deleted_idj_sources",
                         lambda keys: None)
     status = {"state": "running", "done": 0, "total": 0}
     result = asyncio.run(admin_api._run_idj_probe(None, status, True))
@@ -146,7 +147,8 @@ def test_admin_set_standalone_auto_enables(monkeypatch):
 
     monkeypatch.setattr(appmod, "config", FakeCfg())
     monkeypatch.setattr(appmod, "_schedule_routes_refresh", lambda: None)
-    monkeypatch.setattr(admin_api, "_sync_guoapp_live_source", lambda: None)
+    import admin_source
+    monkeypatch.setattr(admin_source, "_sync_guoapp_live_source", lambda: None)
     import idj as idjmod
     monkeypatch.setattr(idjmod, "set_remote_enabled",
                         lambda k, on: calls.append(("registry", k, on)) or True)

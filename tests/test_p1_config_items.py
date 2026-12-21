@@ -207,7 +207,7 @@ def test_migration_logs_when_run_and_when_skipped(monkeypatch, tmp_path, caplog)
                      encoding="utf-8")
     with caplog.at_level(logging.INFO, logger="fnmedia.config"):
         config_mod.Config()
-    assert "no migration needed" in caplog.text
+    assert "config migration skipped" in caplog.text
 
 
 # ---------------- 第 12 项：源健康降级开关 ----------------

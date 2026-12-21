@@ -55,9 +55,9 @@ def test_backup_keeps_only_latest_five(monkeypatch, tmp_path):
 
 
 def test_backup_cleanup_via_save_keeps_newest_five(monkeypatch, tmp_path):
-    # 真实路径：Config.save() × 6 次 → 备份目录只剩最新 5 份，且是最新的 5 个值。
-    # 注意首次 Config() 加载时迁移分支也会落一份备份（hot_limit=300），
-    # 它出现最早，应最先被删。
+    # 真实路径：Config.save() × 6 次 → 备份目录只剩最新 5 份。
+    # 备份是写前备份（P0-6）：6 次保存依次备下保存前的值
+    # 300、101、102、103、104、105，清理后剩最新的 5 份。
     # mtime 钉法：新出现的文件按出现顺序钉到过去递增的时间（base+i），
     # 保证 save 内清理那一刻新文件的真实 mtime（现在）晚于所有已钉时间，
     # 新文件不会被当成最旧误删；也不依赖文件系统 mtime 粒度。
@@ -86,7 +86,7 @@ def test_backup_cleanup_via_save_keeps_newest_five(monkeypatch, tmp_path):
     assert len(backups) == 5
     kept = [json.loads(p.read_text(encoding="utf-8"))["hot_limit"]
             for p in backups]
-    assert kept == [102, 103, 104, 105, 106]  # 最旧的 300 与 101 被删
+    assert kept == [101, 102, 103, 104, 105]  # 最旧的 300 被删，106 是当前值不在备份里
 
 
 def test_backup_cleanup_same_second_keeps_newest(monkeypatch, tmp_path):
@@ -142,15 +142,17 @@ def test_restore_skips_corrupt_newest_backup(monkeypatch, tmp_path):
 
 def test_load_survives_missing_backup_dir(monkeypatch, tmp_path):
     # 备份目录缺失：load 不崩、走默认值；之后 save 能正常建备份。
-    # 首次加载的迁移分支本身也会落一份备份，所以只断言“至少 1 份且含本次保存的值”。
+    # 备份是写前备份（P0-6）：含保存前的值，不含刚写入的新值。
     _patch_state(monkeypatch, tmp_path)
     assert not _backup_dir(tmp_path).exists()
     c = config_mod.Config()
     assert c.get()["config_version"] == config_mod.CONFIG_VERSION
+    before = c.get()["hot_limit"]
     c.save({"hot_limit": 321})
     kept = [json.loads(p.read_text(encoding="utf-8")).get("hot_limit")
             for p in _backup_dir(tmp_path).glob("config-*.json")]
-    assert 321 in kept
+    assert before in kept
+    assert 321 not in kept
 
 
 def test_load_and_save_survive_backup_dir_is_file(monkeypatch, tmp_path):

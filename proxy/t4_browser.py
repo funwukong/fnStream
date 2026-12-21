@@ -10,6 +10,7 @@ from collections import OrderedDict
 from pathlib import Path
 
 import inject
+import statejson
 import t4
 
 LIB_GUID = hashlib.md5(b"fnmedia-t4-browse").hexdigest()
@@ -79,10 +80,7 @@ class T4Browser:
     def _save(self):
         if not self._dirty:
             return
-        _STATE.parent.mkdir(parents=True, exist_ok=True)
-        temp = _STATE.with_suffix(".tmp")
-        temp.write_text(json.dumps(self._nodes, ensure_ascii=False), encoding="utf-8")
-        temp.replace(_STATE)
+        statejson.atomic_write_json(_STATE, self._nodes)
         self._dirty = False
 
     def _trail(self, guid):

@@ -77,6 +77,7 @@ import logging
 import os
 import re
 import threading
+import statejson
 import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
@@ -209,10 +210,7 @@ def _meta_path() -> Path:
 
 
 def _atomic_write_json(path: Path, data: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}")
-    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, path)
+    statejson.atomic_write_json(path, data)
 
 
 def _cfg_read(key, default):

@@ -143,13 +143,13 @@ def test_store_debounce_no_sync_write_then_flush(tmp_path, monkeypatch):
     try:
         s.remember_merged([_brief("g1")])
         # 防抖期内不落盘：搜索热路径零磁盘 IO
-        assert not (tmp_path / "titles.json").exists()
+        assert not (tmp_path / "titles.db").exists()
         assert s._writer_started is True
         # flush(wait=True) 同步写完
         assert s.flush() is True
-        data = json.loads((tmp_path / "titles.json").read_text(
-            encoding="utf-8"))
-        assert "g1" in data["titles"]
+        import titles_db
+        assert "g1" in {k for k, _, _ in
+                        titles_db.load_all(tmp_path / "titles.db")}
     finally:
         s.close()
 
@@ -159,11 +159,11 @@ def test_store_close_flushes_pending(tmp_path, monkeypatch):
     monkeypatch.setattr(storemod, "_cache_cfg",
                         lambda: (4000, 4 * 1024 * 1024, 60.0))
     s.remember_merged([_brief("g1")])
-    assert not (tmp_path / "titles.json").exists()
+    assert not (tmp_path / "titles.db").exists()
     s.close()
-    data = json.loads((tmp_path / "titles.json").read_text(
-        encoding="utf-8"))
-    assert "g1" in data["titles"]
+    import titles_db
+    assert "g1" in {k for k, _, _ in
+                    titles_db.load_all(tmp_path / "titles.db")}
 
 
 def test_store_snapshot_capped_by_entries(tmp_path, monkeypatch):
@@ -172,10 +172,10 @@ def test_store_snapshot_capped_by_entries(tmp_path, monkeypatch):
     try:
         s.remember_merged([_brief("g1"), _brief("g2"), _brief("g3")])
         assert s.flush() is True
-        data = json.loads((tmp_path / "titles.json").read_text(
-            encoding="utf-8"))
+        import titles_db
         # 条数上限只裁剪落盘快照：只留最新的 2 条
-        assert sorted(data["titles"]) == ["g2", "g3"]
+        assert sorted(k for k, _, _ in
+                      titles_db.load_all(tmp_path / "titles.db")) == ["g2", "g3"]
         # 内存不受快照裁剪影响
         assert len(s._titles) == 3
     finally:

@@ -103,8 +103,8 @@ def test_poster_negative_cache_and_limits():
     assert out["poster_neg"] == 1
     assert not poster_proxy._poster_neg_get("https://img.example/x.jpg")
     # 一页 40~57 张同 host 海报：旧 4/12 排队 2s 占位是 2s 簇主因
-    assert poster_proxy._POSTER_HOST_LIMIT == 8
-    assert poster_proxy._POSTER_GLOBAL_LIMIT == 24
+    assert poster_proxy._POSTER_HOST_LIMIT == 4
+    assert poster_proxy._POSTER_GLOBAL_LIMIT == 12
 
 
 def test_playlist_negative_cache_trim():
@@ -123,8 +123,8 @@ def test_segprefetch_join_and_trim():
     assert segprefetch.info()["joins"] == 1
     segprefetch.end("mg", "https://cdn.example/1.ts")
     assert not segprefetch.is_inflight("mg", "https://cdn.example/1.ts")
-    assert segprefetch.CACHE_TTL == 60.0
-    assert segprefetch.CACHE_MAX == 12
+    assert segprefetch.CACHE_TTL == 600.0
+    assert segprefetch.CACHE_MAX == 512
     segprefetch.trim_cache()
     segprefetch.clear()
     assert segprefetch.info()["joins"] == 0

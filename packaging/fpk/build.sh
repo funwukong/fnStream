@@ -149,13 +149,13 @@ echo "[fpk] 构建戳: ${VERSION} ${BUILD_TIME} ${BUILD_SHA} dirty=${BUILD_DIRTY
 MANIFEST_VER="$(echo "${VERSION}" | sed -E 's/([0-9]+\.[0-9]+\.[0-9]+).*/\1/')"
 sed "s/@VERSION@/${MANIFEST_VER}/" "${FPK_DIR}/manifest.in" > "${STAGE}/manifest"
 cp "${FPK_DIR}/ICON.PNG" "${FPK_DIR}/ICON_256.PNG" "${STAGE}/" 2>/dev/null || true
-cp -a "${FPK_DIR}/app/ui/." "${STAGE}/app/ui/"
-cp -a "${FPK_DIR}/cmd" "${STAGE}/cmd"
-cp -a "${FPK_DIR}/config" "${STAGE}/config"
+cp -a --no-preserve=ownership "${FPK_DIR}/app/ui/." "${STAGE}/app/ui/"
+cp -a --no-preserve=ownership "${FPK_DIR}/cmd" "${STAGE}/cmd"
+cp -a --no-preserve=ownership "${FPK_DIR}/config" "${STAGE}/config"
 # 安装向导（安装时展示免责声明，需用户同意）
 if [ -d "${FPK_DIR}/wizard" ]; then
   mkdir -p "${STAGE}/wizard"
-  cp -a "${FPK_DIR}/wizard/." "${STAGE}/wizard/"
+  cp -a --no-preserve=ownership "${FPK_DIR}/wizard/." "${STAGE}/wizard/"
 fi
 chmod +x "${STAGE}"/cmd/*
 

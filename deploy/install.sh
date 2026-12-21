@@ -28,6 +28,8 @@ if [ -f "$ROOT/tools/apply-mem-limits.sh" ]; then
   bash "$ROOT/tools/apply-mem-limits.sh" || echo "[WARN] 内存上限设置失败（不影响运行）" >&2
   systemctl daemon-reload
 fi
+# 预编译字节码：首次启动免逐文件编译（云台实测冷导入 738ms→369ms），失败不阻断。
+"$PY" -m compileall -q "$ROOT/proxy" >/dev/null 2>&1 || true
 systemctl enable fnstream.service
 systemctl restart fnstream.service
 

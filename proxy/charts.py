@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import statejson
 
 try:
     from fnlog import get_logger
@@ -325,7 +326,7 @@ class ChartCache:
                 if isinstance(j, dict) and isinstance(j.get("charts"), dict):
                     self._apply(j)
                     return
-            except Exception:
+            except (OSError, ValueError, TypeError, AttributeError, KeyError):
                 _log.debug("load failed", exc_info=True)
                 pass
             self._charts = {c: [] for c, _, _ in CHART_CATEGORIES}
@@ -387,10 +388,7 @@ class ChartCache:
         return (not ts) or (time.time() - ts) >= interval
 
     def _persist(self, data: dict[str, Any]):
-        tmp = STATE.with_suffix(".tmp")
-        STATE.parent.mkdir(parents=True, exist_ok=True)
-        tmp.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")))
-        tmp.replace(STATE)
+        statejson.atomic_write_json(STATE, data, separators=(",", ":"))
 
     async def refresh(self, force: bool = False) -> dict[str, Any]:
         # single-flight：已有在途刷新时直接复用其 future，不再重复拉取。

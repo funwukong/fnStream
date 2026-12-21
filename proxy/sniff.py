@@ -144,7 +144,7 @@ def _try_b64_media(text: str) -> str:
     for m in _B64_RE.finditer(text):
         try:
             dec = base64.b64decode(m.group(0)).decode("utf-8", "ignore")
-        except Exception:
+        except (ValueError, TypeError):
             _log.debug("_try_b64_media failed", exc_info=True)
             continue
         mm = _MEDIA_EXT.search(dec)
@@ -199,14 +199,14 @@ def _extract_player_aaaa(html_text: str) -> dict | None:
     try:
         j = json.loads(obj_s)
         return j if isinstance(j, dict) else None
-    except Exception:
+    except (ValueError, TypeError):
         # 单引号/尾逗号等宽松修复
         _log.debug("_extract_player_aaaa failed", exc_info=True)
         try:
             fixed = re.sub(r",\s*}", "}", obj_s)
             fixed = re.sub(r",\s*]", "]", fixed).replace("'", '"')
             return json.loads(fixed)
-        except Exception:
+        except (ValueError, TypeError):
             _log.debug("_extract_player_aaaa failed", exc_info=True)
             return None
 

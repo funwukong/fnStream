@@ -127,4 +127,4 @@ def test_real_known_list_is_wellformed():
     entries, expires, problems = ci_gate.parse_known(ci_gate.DEFAULT_KNOWN)
     assert problems == []
     assert expires is not None and expires.isoformat() == "2027-01-15"
-    assert len(entries) >= 50  # v1.5.0 基线 56，防清单被误清空
+    assert entries == set()  # 2026-12-19 已知失败全部清零，清单应保持为空

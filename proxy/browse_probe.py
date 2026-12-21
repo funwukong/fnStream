@@ -1,0 +1,335 @@
+"""浏览探活/竞速（阶段 3 从 app.py 拆出）。"""
+from __future__ import annotations
+
+import asyncio
+import time
+
+from fastapi import Request
+
+from fnlog import get_logger
+
+_log = get_logger("app")
+
+
+class _AppProxy:
+    """经 app 模块全局解析（测试 patch app.config 等仍生效）。"""
+
+    def __init__(self, name):
+        object.__setattr__(self, "_name", name)
+
+    def _target(self):
+        import app as _app
+        return getattr(_app, object.__getattribute__(self, "_name"))
+
+    def __getattr__(self, item):
+        return getattr(self._target(), item)
+
+    def __call__(self, *a, **kw):
+        return self._target()(*a, **kw)
+
+    def __float__(self):
+        return float(self._target())
+
+    def __int__(self):
+        return int(self._target())
+
+    def __add__(self, other):
+        return self._target() + other
+
+    def __radd__(self, other):
+        return other + self._target()
+
+    def __sub__(self, other):
+        return self._target() - other
+
+    def __rsub__(self, other):
+        return other - self._target()
+
+    def __mul__(self, other):
+        return self._target() * other
+
+    def __rmul__(self, other):
+        return other * self._target()
+
+    def __lt__(self, other):
+        return self._target() < other
+
+    def __le__(self, other):
+        return self._target() <= other
+
+    def __gt__(self, other):
+        return self._target() > other
+
+    def __ge__(self, other):
+        return self._target() >= other
+
+    def __eq__(self, other):
+        return self._target() == other
+
+    def __hash__(self):
+        return hash(self._target())
+
+    def __contains__(self, item):
+        return item in self._target()
+
+    def __getitem__(self, item):
+        return self._target()[item]
+
+    def __setitem__(self, item, value):
+        self._target()[item] = value
+
+    def __delitem__(self, item):
+        del self._target()[item]
+
+    def __iter__(self):
+        return iter(self._target())
+
+    def __len__(self):
+        return len(self._target())
+
+    def __bool__(self):
+        return bool(self._target())
+
+    def __str__(self):
+        return str(self._target())
+
+    def __repr__(self):
+        return repr(self._target())
+
+    def __format__(self, spec):
+        return format(self._target(), spec)
+
+
+_BROWSE_PROBE_BUDGET = _AppProxy("_BROWSE_PROBE_BUDGET")
+_BROWSE_PROBE_CONCURRENCY = _AppProxy("_BROWSE_PROBE_CONCURRENCY")
+_BROWSE_PROBE_MAX_TITLES = _AppProxy("_BROWSE_PROBE_MAX_TITLES")
+_BROWSE_PROBE_MAX_WORKERS = _AppProxy("_BROWSE_PROBE_MAX_WORKERS")
+_BROWSE_PROBE_PER_LINE_TIMEOUT = _AppProxy("_BROWSE_PROBE_PER_LINE_TIMEOUT")
+_BROWSE_PROBE_RATE_PER_MIN = _AppProxy("_BROWSE_PROBE_RATE_PER_MIN")
+_BROWSE_PROBE_SEMS = _AppProxy("_BROWSE_PROBE_SEMS")
+_BROWSE_PROBE_STARTS = _AppProxy("_BROWSE_PROBE_STARTS")
+_BROWSE_PROBE_STATS = _AppProxy("_BROWSE_PROBE_STATS")
+_BROWSE_PROBE_TASKS = _AppProxy("_BROWSE_PROBE_TASKS")
+_LINE_BAD = _AppProxy("_LINE_BAD")
+_RACE_CONCURRENCY = _AppProxy("_RACE_CONCURRENCY")
+_SPEED_GOOD = _AppProxy("_SPEED_GOOD")
+_episode_candidates = _AppProxy("_episode_candidates")
+_get_playlist_cached = _AppProxy("_get_playlist_cached")
+_line_bad_key = _AppProxy("_line_bad_key")
+_line_is_bad = _AppProxy("_line_is_bad")
+_line_speed = _AppProxy("_line_speed")
+_managed_task = _AppProxy("_managed_task")
+_mark_line_bad = _AppProxy("_mark_line_bad")
+_parse_line_folder_guid = _AppProxy("_parse_line_folder_guid")
+_probe_latency = _AppProxy("_probe_latency")
+_race_candidates = _AppProxy("_race_candidates")
+_remember_fast = _AppProxy("_remember_fast")
+catalog = _AppProxy("catalog")
+config = _AppProxy("config")
+linepredict = _AppProxy("linepredict")
+import re
+store = _AppProxy("store")
+
+
+def _browse_probe_global_sem() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    sem = _BROWSE_PROBE_SEMS.get(id(loop))
+    if sem is None:
+        # 只保留当前 loop 一份，旧 loop 的信号量直接丢弃防泄漏
+        _BROWSE_PROBE_SEMS.clear()
+        sem = _BROWSE_PROBE_SEMS[id(loop)] = asyncio.Semaphore(
+            _BROWSE_PROBE_CONCURRENCY)
+    return sem
+
+
+def _browse_probe_rate_ok(now: float) -> bool:
+    """速率预算：近 60s 新起探活未超上限才放行（顺带清理过期戳）。"""
+    cutoff = now - 60.0
+    while _BROWSE_PROBE_STARTS and _BROWSE_PROBE_STARTS[0] < cutoff:
+        _BROWSE_PROBE_STARTS.pop(0)
+    return len(_BROWSE_PROBE_STARTS) < _BROWSE_PROBE_RATE_PER_MIN
+
+
+def _browse_probe_stats() -> dict:
+    return {**_BROWSE_PROBE_STATS,
+            "workers": len(_BROWSE_PROBE_TASKS),
+            "starts_last_min": len(_BROWSE_PROBE_STARTS)}
+
+
+def _browse_probe_enabled() -> bool:
+    """浏览探活总开关：browse_probe（默认开）与 linepredict_enabled 均开才探。"""
+    try:
+        cfg = config.get()
+        return bool(cfg.get("browse_probe", True)) and \
+            bool(cfg.get("linepredict_enabled", True))
+    except Exception:
+        _log.debug("_browse_probe_enabled failed", exc_info=True)
+        return True
+
+
+def _browse_probe_guids(rows) -> list[str]:
+    """从已返回的列表行里取前 N 部可探活影片的标题 og。
+
+    目录卡 guid 先还原回标题 og；不在 store 里的行（榜单未绑定片、本地库行、
+    文件夹）直接跳过——没有线路索引可探。"""
+    ogs: list[str] = []
+    seen: set[str] = set()
+    try:
+        for row in rows or []:
+            if not isinstance(row, dict):
+                continue
+            g = row.get("guid") or ""
+            og = _parse_line_folder_guid(g) or g
+            if not og or og in seen:
+                continue
+            brief = store.get_title_by_guid(og)
+            if brief is None:
+                continue
+            if (brief.get("locator") or {}).get("kind") == "zhibo":
+                continue  # 直播固定地址不做浏览探活/预热
+            seen.add(og)
+            ogs.append(og)
+            if len(ogs) >= _BROWSE_PROBE_MAX_TITLES:
+                break
+    except Exception:
+        _log.debug("_browse_probe_guids failed", exc_info=True)
+    return ogs
+
+
+async def _browse_probe_worker(ogs: list[str], request: Request) -> None:
+    """后台探活：对每部片第 0 集的前若干候选线做轻量探测，记最快线。
+
+    只抓播放清单 / Range 首字节（_probe_latency，build_hls=False，不转码不转存）。
+    总预算内完成多少记多少，超时即停；在途标记无论成败/超时/取消都清理。"""
+    try:
+        max_lines = int(config.read("linepredict_max_lines",3) or 3)
+    except (TypeError, ValueError):
+        max_lines = 3
+    max_lines = max(1, min(8, max_lines))
+    jobs: list[tuple[str, list[dict]]] = []
+    for og in ogs:
+        key = linepredict.ep_key(og, 0)
+        if linepredict.ready_or_reprobe(key):
+            continue  # 已有够快预测，不重复探
+        if not linepredict.try_mark_inflight(key):
+            continue  # 同片已有在途探活，跳过
+        try:
+            picked = {"online_guid": og, "index": 0, "line": None,
+                      "kind": "title"}
+            # 修 bug「浏览探活探idj结果无人用」：idj/guoapp 不竞速、
+            # 不走预测直出，探活结果写进 linepredict 也没人消费，
+            # 却占串行 sidecar 拖慢真起播。浏览探活排除 idj 线
+            # （guoapp 同走 kind=idj，play_from=guoapp:* 一并排除），
+            # 释放 sidecar；同集还有 CMS 线时只探 CMS 线。
+            cands = [c for c in _episode_candidates(picked)
+                     if not c.get("zhibo") and not _line_is_bad(c)
+                     and not c.get("idj")
+                     and not str(c.get("play_from") or "").startswith(
+                         "guoapp:")
+                     and str(c.get("engine") or "") != "guoapp"]
+            cands = cands[:max_lines]
+        except Exception:
+            linepredict.clear_inflight(key)
+            _log.debug("_browse_probe_worker failed", exc_info=True)
+            continue
+        if not cands:
+            linepredict.clear_inflight(key)
+            continue
+        jobs.append((key, cands))
+    if not jobs:
+        return
+    # 全局信号量：所有 worker 合计 ≤3 路探活，播放优先（⑥）
+    sem = _browse_probe_global_sem()
+
+    async def _probe_one(key: str, cand: dict):
+        async with sem:
+            if not _browse_probe_rate_ok(time.monotonic()):
+                _BROWSE_PROBE_STATS["skipped_rate"] += 1
+                return key, None, None
+            _BROWSE_PROBE_STARTS.append(time.monotonic())
+            _BROWSE_PROBE_STATS["probes"] += 1
+            try:
+                lat = await asyncio.wait_for(
+                    _probe_latency(cand, request, build_hls=False),
+                    timeout=_BROWSE_PROBE_PER_LINE_TIMEOUT)
+            except Exception:
+                _log.debug("_browse_probe_worker failed", exc_info=True)
+                return key, None, None
+            return key, cand.get("line"), lat
+
+    tasks = [asyncio.ensure_future(_probe_one(key, cand))
+             for key, cands in jobs for cand in cands]
+    try:
+        try:
+            done, pending = await asyncio.wait(
+                tasks, timeout=_BROWSE_PROBE_BUDGET)
+        except asyncio.CancelledError:
+            for t in tasks:
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        if pending:
+            _log.info("browse probe budget exceeded: %d/%d probes cut off",
+                      len(pending), len(tasks))
+            for t in pending:
+                t.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+        best: dict[str, tuple[str, float]] = {}
+        for t in done:
+            try:
+                if t.cancelled() or t.exception() is not None:
+                    continue
+                key, line, lat = t.result()
+            except Exception:
+                _log.debug("_browse_probe_worker failed", exc_info=True)
+                continue
+            if line and lat is not None:
+                cur = best.get(key)
+                if cur is None or lat < cur[1]:
+                    best[key] = (line, lat)
+        for key, (line, lat) in best.items():
+            linepredict.remember(key, line, lat)
+    finally:
+        for key, _cands in jobs:
+            linepredict.clear_inflight(key)
+
+
+def _browse_probe_task_done(task: asyncio.Task) -> None:
+    """后台探活任务结束回调：从跟踪集合摘掉，并取回异常记日志（不留悬空 future）。"""
+    _BROWSE_PROBE_TASKS.discard(task)
+    try:
+        exc = task.exception()
+    except asyncio.CancelledError:
+        return
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return
+    if exc is not None:
+        _log.warning("browse probe failed: %s", type(exc).__name__)
+
+
+def _schedule_browse_probe(rows, request) -> None:
+    """浏览列表返回前调度后台探活：只创建任务、不等待，列表立即返回。
+
+    调用点在各列表 handler 的 return 之前；开关关闭或无可探行时什么都不做。"""
+    try:
+        if not _browse_probe_enabled():
+            return
+        # 建库探测进行中错峰：catalog probe 已占满慢源连接时再叠
+        # 浏览探活会把事件循环/源站一起拖卡（日志探活超时时段）。
+        if getattr(catalog, "_refreshing", False):
+            return
+        # 全局 worker 上限（⑥）：在途已满直接跳过，探活丢弃无害，
+        # 不让连续翻页的 worker 排队叠加抢播放资源。
+        if len(_BROWSE_PROBE_TASKS) >= _BROWSE_PROBE_MAX_WORKERS:
+            _BROWSE_PROBE_STATS["skipped_workers"] += 1
+            return
+        ogs = _browse_probe_guids(rows)
+        if not ogs:
+            return
+        _BROWSE_PROBE_STATS["scheduled"] += 1
+        task = _managed_task(_browse_probe_worker(ogs, request),
+                             name=f"browse-probe:{len(ogs)}")
+        _BROWSE_PROBE_TASKS.add(task)
+        task.add_done_callback(_browse_probe_task_done)
+    except Exception:
+        _log.debug("browse probe schedule failed", exc_info=True)

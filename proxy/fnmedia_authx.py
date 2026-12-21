@@ -49,13 +49,17 @@ def _load_authx_keys() -> tuple[str, str]:
         from pathlib import Path
         _p = Path(__file__).resolve().parent.parent / "state" / "authx_secret.json"
         if _p.is_file():
+            # 敏感文件权限统一 0600（只读加载，best-effort 收紧）
+            import statejson as _sj
+            _sj.tighten_permissions(_p)
             _d = json.loads(_p.read_text(encoding="utf-8"))
             secret = str(_d.get("secret") or secret or "").strip()
             api_key = str(_d.get("api_key") or api_key or "").strip()
-    except Exception:
-        _log.debug("_load_authx_keys failed", exc_info=True)
+    except (OSError, ValueError, AttributeError, TypeError):
+        # 加载失败会回退到已公开的内置密钥，必须 warning 不能 debug 埋没
+        _log.warning("_load_authx_keys failed, falling back", exc_info=True)
     if not secret or not api_key:
-        _log.debug("authx 使用内置回退密钥（建议在 state/authx_secret.json 配置）")
+        _log.warning("authx 使用内置回退密钥（建议在 state/authx_secret.json 配置）")
         secret = secret or _SECRET_FALLBACK
         api_key = api_key or _APIKEY_FALLBACK
     return secret, api_key

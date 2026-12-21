@@ -490,7 +490,7 @@ def _pansou_url_has_pwd(url: str) -> bool:
     """分享链接是否已带提取码参数（pwd/code/passcode 任一）。"""
     try:
         qs = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
-    except Exception:
+    except (ValueError, TypeError, AttributeError):
         _log.debug("_pansou_url_has_pwd failed", exc_info=True)
         return False
     return any(k.lower() in ("pwd", "code", "passcode") for k in qs)

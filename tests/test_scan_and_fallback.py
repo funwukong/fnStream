@@ -51,7 +51,7 @@ class PansouFallbackTests(unittest.TestCase):
         self.app = (PROXY / "app.py").read_text(encoding="utf-8")
         # 播放链已拆到 play_proxy.py：涉及播放菜单/载荷的断言需合并扫描
         self.play = (PROXY / "play_proxy.py").read_text(encoding="utf-8")
-        self.hls = (PROXY / "hls_race.py").read_text(encoding="utf-8")
+        self.hls = (PROXY / "hls_race.py").read_text(encoding="utf-8") + (PROXY / "resolve_line.py").read_text(encoding="utf-8") + (PROXY / "play_routes.py").read_text(encoding="utf-8")
         self.pansou = (PROXY / "pansou.py").read_text(encoding="utf-8")
 
     def test_no_pansou_card_in_line_wall(self):

@@ -62,5 +62,23 @@ def hongguo_source_blocked(source: dict | None) -> bool:
     return "hongguo_web" in api or "18821" in api
 
 
+def pyspider_source_blocked(source: dict | None) -> bool:
+    """该源是否为已移除的 Python Spider 源（存量配置回流时也要拦）。
+
+    Python Spider 模块整体移除：存量 config.sources 里的 py 源行与
+    registry 数据文件只被忽略、不删除（回退旧包仍可恢复），但源
+    枚举（config.enabled_sources/all_sources 等）一律过滤，不进
+    源列表/搜索/独立库。判定：kind 为 pyspider/pyscript、带
+    pyscript 字段，或 api 为 pyspider:// 协议。drpy/idj 源不命中。
+    """
+    if not isinstance(source, dict):
+        return False
+    if str(source.get("kind") or "") in ("pyspider", "pyscript"):
+        return True
+    if source.get("pyscript"):
+        return True
+    return str(source.get("api") or "").startswith("pyspider://")
+
+
 def names() -> tuple[str, ...]:
     return ("DDUO", "ADULT", "DRPY", "IDJ", "HONGGUO")

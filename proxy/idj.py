@@ -22,6 +22,7 @@ import time
 from pathlib import Path
 
 import httpx
+import statejson
 
 from fnlog import get_logger as _get_logger
 
@@ -81,18 +82,14 @@ def _read_registry() -> dict:
 
 
 def _write_registry(reg: dict) -> None:
-    Path(_SUB_DIR).mkdir(parents=True, exist_ok=True)
-    tmp = Path(_REG).with_suffix(".tmp")
-    tmp.write_text(json.dumps(reg, ensure_ascii=False, indent=1), encoding="utf-8")
-    tmp.replace(Path(_REG))
+    # 与降权 sidecar 共享目录，须 0644（见 statejson 盘点）
+    statejson.atomic_write_json(_REG, reg, indent=1,
+                                mode=statejson.MODE_SHARED)
 
 
 def _atomic_write_json(path: str, data) -> None:
-    Path(_SUB_DIR).mkdir(parents=True, exist_ok=True)
-    tmp = Path(path).with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1),
-                   encoding="utf-8")
-    tmp.replace(Path(path))
+    statejson.atomic_write_json(path, data, indent=1,
+                                mode=statejson.MODE_SHARED)
 
 
 def _subs_path() -> str:
@@ -1037,7 +1034,8 @@ def _origin_status(origin: dict, engine: str,
         else:
             # 来源订阅记录已删/从未成功记录：来源可标，更新未检测。
             state = "unchecked"
-    elif origin.get("kind") in ("bundle", "text", "restore"):
+    elif origin.get("kind") in ("bundle", "text", "restore",
+                                "script_url"):
         state = "manual"
     return {
         "source_kind": origin.get("kind") or "",
@@ -1415,7 +1413,7 @@ def import_payload(rows: list[dict], scripts: dict[str, str]) -> int:
             continue
         try:
             data = base64.b64decode(b64, validate=True)
-        except Exception:  # noqa: BLE001
+        except (ValueError, TypeError):
             _log.debug("idj import: bad base64 for %s", key, exc_info=True)
             continue
         if not data or len(data) > _MAX_SCRIPT:

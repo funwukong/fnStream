@@ -38,7 +38,7 @@ class SourceProbeTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(probe.providers, "probe_source_alive", side_effect=fake_alive), \
                 patch.object(probe.sourcehealth, "record",
-                             side_effect=lambda *args: records.append(args)), \
+                             side_effect=lambda *args, **kw: records.append(args)), \
                 patch.object(probe.sourcehealth, "is_dead", return_value=False):
             await probe.start(sources(12), concurrency=4)
             result = await probe.wait()

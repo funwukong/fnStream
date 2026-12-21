@@ -94,14 +94,15 @@ class ImportCleanupTests(unittest.TestCase):
         self.assertTrue(hasattr(cfgmod.config, "remove_sources"))
 
     def test_import_endpoint_reports_deleted(self):
-        src = (PROXY / "admin_api.py").read_text(encoding="utf-8")
+        src = (PROXY / "admin_import.py").read_text(encoding="utf-8")
         self.assertIn('"deleted": len(deleted)', src)
         self.assertIn('"deleted_detail": deleted[:60]', src)
 
     def test_risky_sources_removed_on_import(self):
-        src = (PROXY / "admin_api.py").read_text(encoding="utf-8")
+        src = (PROXY / "admin_import.py").read_text(encoding="utf-8")
         self.assertIn("风险源（网盘类），已自动删除", src)
-        self.assertIn("config.remove_sources(", src)
+        # P1: 落盘移出事件循环，经 to_thread 传引用调用
+        self.assertIn("config.remove_sources", src)
 
 
 class SourceListNoPagingTests(unittest.TestCase):

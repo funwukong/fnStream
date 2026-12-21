@@ -1,6 +1,8 @@
 import asyncio
 
 import catalog
+import catalog_routes
+import catalog_defs
 import libfilter
 
 
@@ -65,6 +67,8 @@ def test_loader_inherits_shortdrama_parent(monkeypatch):
     async def fake_fetch(client, source):
         return classes
     monkeypatch.setattr(catalog, "_fetch_class_list", fake_fetch)
+    monkeypatch.setattr(catalog_routes, "_fetch_class_list", fake_fetch)
+    monkeypatch.setattr(catalog_defs, "_fetch_class_list", fake_fetch)
     asyncio.run(cat._load_source_classes(object(), {
         "id": "ffzy", "api": "https://ffzy.test/api.php", "adult": False}))
     got = {x["type_id"]: x["cat"] for x in cat._classes["ffzy"]}

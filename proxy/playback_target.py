@@ -12,6 +12,9 @@ def mode(target: dict | None) -> str:
         return "none"
     if target.get("drpy"):
         return "drpy"
+    if target.get("pyspider"):
+        # 存量已移除脚本源的集：不可播，不拿 token 当直链打。
+        return "none"
     if target.get("idj"):
         return "idj"
     if target.get("zhibo"):

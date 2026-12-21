@@ -99,6 +99,9 @@ class EarlyReturnVisibleTests(unittest.IsolatedAsyncioTestCase):
             (appmod, "t4_service", t4_service.T4Service(self.store, self.config)),
             (appmod, "t4_media", t4_media.T4Media()),
             (appmod, "_schedule_routes_refresh", lambda: None),
+            # search_rank 会滤掉与关键词不相关的标题（独立测试覆盖）；
+            # 本文件测早返回可见计数，隔离排序层。
+            (appmod, "_rank_briefs", lambda briefs, kw: briefs),
         ]:
             item = patch.object(module, name, value)
             item.start()
@@ -175,13 +178,13 @@ class EarlyReturnVisibleTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(elapsed, 4.5)
 
     async def test_search_all_without_visible_early_returns(self):
-        # 不传 visible：原始总数 30 ≥ 25，0.8s 后即早返回，慢源被取消。
+        # 不传 visible：原始总数 30 ≥ 25 且有同名命中（质量门），0.8s 后即早返回，慢源被取消。
         cancelled = asyncio.Event()
         t0 = time.monotonic()
         with patch.object(providers, "_dispatch_search",
                           new=AsyncMock(
                               side_effect=self._dispatch(30, cancelled))):
-            out = await providers.search_all("原始片", FAST + [SLOW],
+            out = await providers.search_all("快片0", FAST + [SLOW],
                                              budget=BUDGET)
         elapsed = time.monotonic() - t0
         self.assertTrue(cancelled.is_set())
@@ -197,7 +200,7 @@ class EarlyReturnVisibleTests(unittest.IsolatedAsyncioTestCase):
                           new=AsyncMock(
                               side_effect=self._dispatch(30, cancelled))):
             out = await providers.search_all(
-                "全可见片", FAST + [SLOW], budget=BUDGET,
+                "快片0", FAST + [SLOW], budget=BUDGET,
                 visible=lambda t: True)
         elapsed = time.monotonic() - t0
         self.assertTrue(cancelled.is_set())
@@ -245,14 +248,14 @@ class EarlyReturnVisibleTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(elapsed, 6.0)
 
     async def test_online_search_admin_early_return_unchanged(self):
-        # 管理员：快片 30 条全可见，0.8s 即早返回，慢源被取消、慢片不出。
+        # 管理员：快片 30 条全可见且同名命中（质量门），0.8s 即早返回，慢源被取消、慢片不出。
         cancelled = asyncio.Event()
         req = self._viewer(ADMIN, {})
         t0 = time.monotonic()
         with patch.object(providers, "_dispatch_search",
                           new=AsyncMock(
                               side_effect=self._dispatch(30, cancelled))):
-            cards = await appmod.online_search("管理搜片", None, request=req)
+            cards = await appmod.online_search("快片0", None, request=req)
         elapsed = time.monotonic() - t0
         self.assertTrue(cancelled.is_set())
         self.assertFalse(any(t.startswith("慢片") for t in self._titles(cards)))
@@ -274,7 +277,7 @@ class EarlyReturnVisibleTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(providers, "_dispatch_search",
                           new=AsyncMock(
                               side_effect=self._dispatch(1.5, cancelled))):
-            cards = await appmod.online_search("受限截断", None, request=req)
+            cards = await appmod.online_search("快片0", None, request=req)
         elapsed = time.monotonic() - t0
         self.assertTrue(cancelled.is_set())
         self.assertFalse(any(t.startswith("慢片") for t in self._titles(cards)))

@@ -11,6 +11,8 @@
   （该检查只在 classify 返回 None 时才走到）。
 """
 import catalog
+import catalog_routes
+import catalog_defs
 import libfilter
 from catalog import Catalog, classify, classify_source_class, is_redline
 
@@ -56,6 +58,8 @@ def test_classified_names_bypass_neutral_kw(monkeypatch):
     # _NEUTRAL_KW 检查不再走到——即使“直播/体育/音乐/MV”都在中性表里。
     # 福利开关开 + 源显式勾选成人也不应把它们送进成人库。
     monkeypatch.setattr(catalog, "_welfare_on", lambda: True)
+    monkeypatch.setattr(catalog_routes, "_welfare_on", lambda: True)
+    monkeypatch.setattr(catalog_defs, "_welfare_on", lambda: True)
     assert classify_source_class("直播", adult_allowed=True) == "live"
     assert classify_source_class("电视直播", adult_allowed=True) == "live"
     assert classify_source_class("现场直播", adult_allowed=True) == "live"
@@ -64,6 +68,8 @@ def test_classified_names_bypass_neutral_kw(monkeypatch):
     assert classify_source_class("音乐纪录片", adult_allowed=True) == "music"
     # 开关关时同样直通（classify 成功在福利检查之前返回）。
     monkeypatch.setattr(catalog, "_welfare_on", lambda: False)
+    monkeypatch.setattr(catalog_routes, "_welfare_on", lambda: False)
+    monkeypatch.setattr(catalog_defs, "_welfare_on", lambda: False)
     assert classify_source_class("电视直播", adult_allowed=False) == "live"
     assert classify_source_class("音乐", adult_allowed=False) == "music"
 
@@ -71,6 +77,8 @@ def test_classified_names_bypass_neutral_kw(monkeypatch):
 def test_neutral_kw_still_blocks_uncategorized(monkeypatch):
     # 对照：没有新分类可归的中性噪音名，仍被 _NEUTRAL_KW 拦在成人库之外。
     monkeypatch.setattr(catalog, "_welfare_on", lambda: True)
+    monkeypatch.setattr(catalog_routes, "_welfare_on", lambda: True)
+    monkeypatch.setattr(catalog_defs, "_welfare_on", lambda: True)
     for name in ("电台", "新闻", "解说"):
         assert classify(name) is None
         assert classify_source_class(name, adult_allowed=True) is None
@@ -80,6 +88,8 @@ def test_redline_first_even_for_live_music_names(monkeypatch):
     # 任务 3：红线不受新关键词影响。红线在 classify_source_class 开头
     # 拦截，且先于一切分类。
     monkeypatch.setattr(catalog, "_welfare_on", lambda: True)
+    monkeypatch.setattr(catalog_routes, "_welfare_on", lambda: True)
+    monkeypatch.setattr(catalog_defs, "_welfare_on", lambda: True)
     assert is_redline("换脸直播") is True
     assert classify_source_class("换脸直播", adult_allowed=True) is None
     assert classify_source_class("萝莉音乐", adult_allowed=True) is None
@@ -98,11 +108,15 @@ def test_adult_routing_unaffected(monkeypatch):
     assert classify("福利") is None  # 成人向名从不进常规分类
     assert classify("伦理") is None
     monkeypatch.setattr(catalog, "_welfare_on", lambda: True)
+    monkeypatch.setattr(catalog_routes, "_welfare_on", lambda: True)
+    monkeypatch.setattr(catalog_defs, "_welfare_on", lambda: True)
     assert classify_source_class("福利", adult_allowed=False) == catalog.ADULT_CAT
     assert classify_source_class("伦理", adult_allowed=False) == catalog.ADULT_CAT
     assert classify_source_class("写真", adult_allowed=False) == catalog.ADULT_CAT
     # 开关关时成人路由仍关闭（与新分类无关的既有行为）。
     monkeypatch.setattr(catalog, "_welfare_on", lambda: False)
+    monkeypatch.setattr(catalog_routes, "_welfare_on", lambda: False)
+    monkeypatch.setattr(catalog_defs, "_welfare_on", lambda: False)
     assert classify_source_class("福利", adult_allowed=True) is None
     assert classify_source_class("伦理", adult_allowed=True) is None
 

@@ -58,7 +58,7 @@ def _decode_poster_tok(tok: str) -> tuple[str, str, int | None, list]:
                 if isinstance(j.get("c"), list):
                     cands = [str(x) for x in j["c"]
                              if str(x).startswith("http")][:3]
-        except Exception:
+        except (ValueError, TypeError, AttributeError, KeyError):
             _log.debug("_decode_poster_tok failed", exc_info=True)
             url = raw
     return url, pan_label, grade, cands
@@ -85,7 +85,7 @@ def _poster_fallback() -> Response:
         if data[:2] == b"\xff\xd8":
             return Response(data, media_type="image/jpeg",
                             headers={"Cache-Control": "max-age=20"})
-    except Exception:  # noqa: BLE001
+    except (ValueError, TypeError):
         _log.debug("_poster_fallback failed", exc_info=True)
         pass
     svg = """<svg xmlns="http://www.w3.org/2000/svg" width="300" height="450" viewBox="0 0 300 450">
@@ -170,8 +170,8 @@ _POSTER_OK_TTL = 6 * 3600
 _POSTER_DEADLINE_S = 4.0
 _POSTER_PER_TRY_TIMEOUT_S = 3.0
 _POSTER_QUEUE_WAIT_S = 1.2
-_POSTER_GLOBAL_LIMIT = 24
-_POSTER_HOST_LIMIT = 8
+_POSTER_GLOBAL_LIMIT = 12
+_POSTER_HOST_LIMIT = 4
 _POSTER_SLOW_S = 3.0
 _POSTER_CIRCUIT_THRESHOLD = 3
 _POSTER_CIRCUIT_COOLDOWN_S = 20.0
@@ -464,7 +464,7 @@ def _poster_disk_enabled() -> bool:
         return int(cfgmod.config.read("poster_disk_cache_mb",
                                _POSTER_DISK_MAX_BYTES_DEFAULT
                                // (1024 * 1024)) or 0) > 0
-    except Exception:
+    except (TypeError, ValueError, OverflowError):
         _log.debug("_poster_disk_enabled failed", exc_info=True)
         return False
 
@@ -475,7 +475,7 @@ def _poster_disk_max_bytes() -> int:
                              _POSTER_DISK_MAX_BYTES_DEFAULT
                              // (1024 * 1024)) or 0)
         return max(0, min(4096, mb)) * 1024 * 1024
-    except Exception:
+    except (TypeError, ValueError, OverflowError):
         _log.debug("_poster_disk_max_bytes failed", exc_info=True)
         return _POSTER_DISK_MAX_BYTES_DEFAULT
 

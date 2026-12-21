@@ -73,7 +73,7 @@ def test_concurrent_distinct_tokens_not_serialized(monkeypatch):
 def test_cached_resolve_not_blocked_by_inflight_lookup(monkeypatch):
     # 已缓存的 token 在另一个 token 的慢查库进行时必须立刻返回：
     # 这正是“持锁做 SQLite I/O”的反模式——缓存快路径不再等锁。
-    fnusersmod._cache["tok-cached"] = (time.time(), _user("u-cached"))
+    fnusersmod._cache[fnusersmod._cache_key("tok-cached")] = (time.time(), _user("u-cached"))  # 缓存键现为 token 的 SHA-256
     entered = threading.Event()
     release = threading.Event()
 
@@ -103,19 +103,19 @@ def test_ttl_semantics_unchanged(monkeypatch):
                         lambda tok: calls.append(tok) or _user("u-new"))
     now = time.time()
     # 新鲜正缓存（30s 内）：不查库
-    fnusersmod._cache["tok-p"] = (now, _user("u-old"))
+    fnusersmod._cache[fnusersmod._cache_key("tok-p")] = (now, _user("u-old"))
     assert fnusersmod.resolve(_req("tok-p"))["guid"] == "u-old"
     assert calls == []
     # 过期正缓存（>30s）：重新查库
-    fnusersmod._cache["tok-p"] = (now - 31, _user("u-old"))
+    fnusersmod._cache[fnusersmod._cache_key("tok-p")] = (now - 31, _user("u-old"))
     assert fnusersmod.resolve(_req("tok-p"))["guid"] == "u-new"
     assert calls == ["tok-p"]
     # 新鲜负缓存（10s 内）：不查库，仍未知
-    fnusersmod._cache["tok-n"] = (now, None)
+    fnusersmod._cache[fnusersmod._cache_key("tok-n")] = (now, None)
     assert fnusersmod.resolve(_req("tok-n"))["known"] is False
     assert calls == ["tok-p"]
     # 过期负缓存（>10s）：重新查库
-    fnusersmod._cache["tok-n"] = (now - 11, None)
+    fnusersmod._cache[fnusersmod._cache_key("tok-n")] = (now - 11, None)
     assert fnusersmod.resolve(_req("tok-n"))["guid"] == "u-new"
     assert calls == ["tok-p", "tok-n"]
 
@@ -139,18 +139,20 @@ def test_cache_eviction_at_2000_cap(monkeypatch):
     monkeypatch.setattr(fnusersmod, "_lookup",
                         lambda tok: calls.append(tok) or _user("u-" + tok))
     now = time.time()
+    # 时间戳须在正缓存 TTL 内递增：写缓存时先清理过期条目，
+    # 用过期时间戳会被 prune 先清掉、测不到 2000 cap 淘汰本身。
     for i in range(2000):
-        fnusersmod._cache["tok-%04d" % i] = (now - 2000 + i,
-                                             _user("u-old-%d" % i))
+        fnusersmod._cache[fnusersmod._cache_key("tok-%04d" % i)] = (
+            now - (2000 - i) * 0.01, _user("u-old-%d" % i))
     assert len(fnusersmod._cache) == 2000
     assert fnusersmod.resolve(_req("tok-new"))["guid"] == "u-tok-new"
     assert calls == ["tok-new"]
     assert len(fnusersmod._cache) == 1001
-    assert "tok-new" in fnusersmod._cache
+    assert fnusersmod._cache_key("tok-new") in fnusersmod._cache
     for i in range(1000):
-        assert "tok-%04d" % i not in fnusersmod._cache
+        assert fnusersmod._cache_key("tok-%04d" % i) not in fnusersmod._cache
     for i in range(1000, 2000):
-        assert "tok-%04d" % i in fnusersmod._cache
+        assert fnusersmod._cache_key("tok-%04d" % i) in fnusersmod._cache
     # 被淘汰的旧 token 再次解析会重新查库（不再命中已清掉的缓存）。
     assert fnusersmod.resolve(_req("tok-0000"))["guid"] == "u-tok-0000"
     assert calls == ["tok-new", "tok-0000"]
@@ -173,8 +175,8 @@ def test_double_check_does_not_overwrite_fresher_cache(monkeypatch):
                                        fnusersmod.resolve(_req("tok-x"))))
     t.start()
     assert entered.wait(timeout=5)
-    fnusersmod._cache["tok-x"] = (time.time(), _user("u-fresh"))
+    fnusersmod._cache[fnusersmod._cache_key("tok-x")] = (time.time(), _user("u-fresh"))
     release.set()
     t.join(timeout=5)
     assert done["r"]["guid"] == "u-fresh"
-    assert fnusersmod._cache["tok-x"][1]["guid"] == "u-fresh"
+    assert fnusersmod._cache[fnusersmod._cache_key("tok-x")][1]["guid"] == "u-fresh"

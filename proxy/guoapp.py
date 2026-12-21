@@ -35,6 +35,7 @@ from pathlib import Path
 import httpx
 
 import idj as _idj
+import statejson
 import zhibo as _zhibo_live
 
 from fnlog import get_logger as _get_logger
@@ -102,11 +103,7 @@ def _read_catalog() -> dict:
 
 
 def _write_catalog(data: dict) -> None:
-    Path(_STATE_DIR).mkdir(parents=True, exist_ok=True)
-    tmp = Path(_catalog_path()).with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1),
-                   encoding="utf-8")
-    tmp.replace(Path(_catalog_path()))
+    statejson.atomic_write_json(_catalog_path(), data, indent=1)
 
 
 def _entry_urls(entry: dict, sub_url: str) -> tuple[str, str]:
@@ -316,11 +313,7 @@ def _save_catalog_health(rows: dict) -> None:
     with _LOCK:
         data = catalog_health()
         data.update(rows)
-        Path(_STATE_DIR).mkdir(parents=True, exist_ok=True)
-        tmp = Path(_catalog_health_path()).with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1),
-                       encoding="utf-8")
-        tmp.replace(Path(_catalog_health_path()))
+        statejson.atomic_write_json(_catalog_health_path(), data, indent=1)
 
 
 def _probe_catalog_entry(entry: dict, timeout: float = 8.0) -> dict:

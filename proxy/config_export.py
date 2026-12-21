@@ -28,7 +28,8 @@ RESTORE_KEYS = {
     "hls_reg_cache_mb", "poster_cache_mb", "poster_disk_cache_mb",
     "poster_mirror_hosts", "source_sort_mode", "playlist_ttl_vod",
     "playlist_ttl_live", "auto_cache_clear_enabled", "auto_cache_clear_hours",
-    "source_user_order", "pan_lib_enabled",
+    "source_user_order", "source_pinned", "source_tags", "pan_lib_enabled",
+    "standalone_cat_libs_enabled", "standalone_cat_libs_max",
     "extension_enabled",
     "sources", "removed_ids",
     # 注意：与 admin_api.ext_set_config 的 allowed 集对齐（P1-B6），

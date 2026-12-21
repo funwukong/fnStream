@@ -33,7 +33,13 @@ def _all_virtual_lib_guids() -> set[str]:
     from app import CATALOG_LIB_GUIDS, CHART_LIB_GUIDS, HOT_LEGACY_GUID, HOT_LIB_GUIDS, config, hgdj_enabled, standalone_lib_guid  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
     guids = set(CHART_LIB_GUIDS.values()) | set(CATALOG_LIB_GUIDS.values())
     guids |= set(HOT_LIB_GUIDS.values()) | {HOT_LEGACY_GUID}
-    guids |= {standalone_lib_guid(s["id"]) for s in config.all_sources()}
+    # 独立库父 guid + 按分类建库的分类 guid：sum 隐藏集/mediadb
+    # 残留过滤靠本集合认全虚拟库，分类卡不漏。
+    import standalone_libs as _standalone_libs
+    for s in config.all_sources():
+        guids.add(standalone_lib_guid(s["id"]))
+        guids.update(guid for _cat, guid in
+                     _standalone_libs.standalone_cat_guids(s["id"], s))
     # >>> PRIVATE:CATVOD
     try:
         import xlib

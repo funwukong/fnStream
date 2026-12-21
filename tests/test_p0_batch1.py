@@ -27,7 +27,7 @@ class AggregateSingleflightTests(unittest.TestCase):
 
     def test_source_catches_base_exception(self):
         """leader 的异常处理必须捕获 BaseException（覆盖 CancelledError）。"""
-        src = (PROXY / "app.py").read_text(encoding="utf-8")
+        src = (PROXY / "aggregate_search.py").read_text(encoding="utf-8")
         i = src.index("async def _aggregate_briefs(")
         seg = src[i:i + 4000]
         self.assertIn("except BaseException as exc:", seg)
@@ -120,7 +120,7 @@ class FetchPlaylistTimeoutTests(unittest.TestCase):
     """P0-2：网盘线路的 45s 超时必须真正生效。"""
 
     def setUp(self):
-        self.src = (PROXY / "hls_race.py").read_text(encoding="utf-8")
+        self.src = (PROXY / "play_routes.py").read_text(encoding="utf-8")
 
     def test_uses_computed_timeout(self):
         i = self.src.index("async def _fetch_playlist(")

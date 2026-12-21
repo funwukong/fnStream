@@ -11,6 +11,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "proxy"))
 
 import catalog
+import catalog_defs
+import catalog_routes
 import config as cfgmod
 import idj as idjmod
 
@@ -25,6 +27,8 @@ def _src(sid, **kw):
 
 def _welfare(monkeypatch, on=True):
     monkeypatch.setattr(catalog, "_welfare_on", lambda: on)
+    monkeypatch.setattr(catalog_routes, "_welfare_on", lambda: on)
+    monkeypatch.setattr(catalog_defs, "_welfare_on", lambda: on)
 
 
 def _set_config_sources(monkeypatch, sources):
@@ -89,7 +93,10 @@ def _refresh_setup(monkeypatch, tmp_path, page_map):
     _welfare(monkeypatch, True)
     monkeypatch.setattr(catalog, "ROUTE_STATE",
                         tmp_path / "catalog_routes.json")
+    monkeypatch.setattr(catalog_routes, "ROUTE_STATE",
+                        tmp_path / "catalog_routes.json")
     monkeypatch.setattr(catalog, "_ai_adult_health_snapshot", lambda: {})
+    monkeypatch.setattr(catalog_routes, "_ai_adult_health_snapshot", lambda: {})
 
     async def fake_class_list(client, source):
         return [{"type_id": 10, "type_pid": 0, "type_name": "成人黄剧"},
@@ -99,7 +106,11 @@ def _refresh_setup(monkeypatch, tmp_path, page_map):
         return page_map.get(type_id, ([], 0))
 
     monkeypatch.setattr(catalog, "_fetch_class_list", fake_class_list)
+    monkeypatch.setattr(catalog_routes, "_fetch_class_list", fake_class_list)
+    monkeypatch.setattr(catalog_defs, "_fetch_class_list", fake_class_list)
     monkeypatch.setattr(catalog, "_fetch_category_page", fake_page)
+    monkeypatch.setattr(catalog_routes, "_fetch_category_page", fake_page)
+    monkeypatch.setattr(catalog_defs, "_fetch_category_page", fake_page)
     cms = {"id": "s1", "name": "CMS源", "enabled": True, "adult": True,
            "api": "http://example.invalid/api.php/provide/vod/at/json"}
     sources = [cms, _src("adult-idj"), _src("adult-guo", engine="guoapp"),
@@ -163,6 +174,8 @@ def test_probe_partial_retains_old_routes(monkeypatch, tmp_path):
         return [], 0
 
     monkeypatch.setattr(catalog, "_fetch_category_page", empty_page)
+    monkeypatch.setattr(catalog_routes, "_fetch_category_page", empty_page)
+    monkeypatch.setattr(catalog_defs, "_fetch_category_page", empty_page)
     real_gather = catalog._gather_partial
     calls = {"n": 0}
 
@@ -172,6 +185,7 @@ def test_probe_partial_retains_old_routes(monkeypatch, tmp_path):
         return results, calls["n"] == 1
 
     monkeypatch.setattr(catalog, "_gather_partial", partial_gather)
+    monkeypatch.setattr(catalog_routes, "_gather_partial", partial_gather)
     asyncio.run(cat.refresh_routes(sources, force=True))
     after = {r["source_id"] for r in cat._routes[key]}
     assert {"s1", "adult-idj", "adult-guo"} <= after
@@ -181,6 +195,7 @@ def test_probe_partial_retains_old_routes(monkeypatch, tmp_path):
 def test_disabled_plugin_removed_dynamically(monkeypatch):
     _welfare(monkeypatch, True)
     monkeypatch.setattr(catalog, "_ai_adult_health_snapshot", lambda: {})
+    monkeypatch.setattr(catalog_routes, "_ai_adult_health_snapshot", lambda: {})
     cat = catalog.Catalog()
     cat._dense.clear()
     _set_config_sources(monkeypatch, [_src("adult-idj")])
@@ -199,6 +214,7 @@ def test_disabled_plugin_removed_dynamically(monkeypatch):
 def test_cursor_self_heal_and_empty_page_no_advance(monkeypatch):
     _welfare(monkeypatch, True)
     monkeypatch.setattr(catalog, "_ai_adult_health_snapshot", lambda: {})
+    monkeypatch.setattr(catalog_routes, "_ai_adult_health_snapshot", lambda: {})
     _set_config_sources(monkeypatch, [_src("adult-idj")])
     cat = catalog.Catalog()
     cat._dense.clear()
@@ -230,6 +246,7 @@ def test_merged_page_budget_partial_and_early_stop(monkeypatch):
     """单插件失败跳过、攒够提前收手、预算内部分返回。"""
     _welfare(monkeypatch, True)
     monkeypatch.setattr(catalog, "_ai_adult_health_snapshot", lambda: {})
+    monkeypatch.setattr(catalog_routes, "_ai_adult_health_snapshot", lambda: {})
     sources = [_src("bad"), _src("good"), _src("never")]
     _set_config_sources(monkeypatch, sources)
     cat = catalog.Catalog()
@@ -303,6 +320,7 @@ def test_dense_fallback_on_window_timeout(monkeypatch):
     """首屏超时降级出已物化 dense，不回空墙（app 层同口径）。"""
     _welfare(monkeypatch, True)
     monkeypatch.setattr(catalog, "_ai_adult_health_snapshot", lambda: {})
+    monkeypatch.setattr(catalog_routes, "_ai_adult_health_snapshot", lambda: {})
     _set_config_sources(monkeypatch, [_src("adult-idj")])
     cat = catalog.Catalog()
     sk = cat._scope_key(catalog.AGG_SCOPE, "ai_adult")

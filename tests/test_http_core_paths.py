@@ -522,7 +522,10 @@ class HttpCorePathsTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(payload["build"])
         self.assertEqual(payload["cached_titles"], 1)
         self.assertIsInstance(payload["source_priority"], dict)
-        self.assertNotIn("admin_token", payload["config"])
+        # P0-3 起 status 的 config 走 redact()：敏感键保留键名、值脱敏
+        # （旧实现只删 admin_token 一个键，会漏 admin_token_previous 等）。
+        self.assertEqual(payload["config"]["admin_token"], "<REDACTED>")
+        self.assertEqual(payload["config"]["admin_token_previous"], "<REDACTED>")
         self.assertNotIn("test-only-token-123", r.text)
 
     async def test_extension_service_switch_defaults_on_and_bypasses_plugin_when_off(self):

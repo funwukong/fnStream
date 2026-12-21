@@ -23,6 +23,7 @@ import time
 import urllib.parse
 import urllib.request
 from typing import Optional
+import statejson
 
 import httpx
 
@@ -394,11 +395,8 @@ class XiaoyaLibrary:
             return
         with self._poster_lock:
             self._posters[show_id] = {"poster": poster, "overview": overview}
-            tmp = self._poster_path + ".tmp"
             try:
-                with open(tmp, "w", encoding="utf-8") as fh:
-                    json.dump(self._posters, fh, ensure_ascii=False)
-                os.replace(tmp, self._poster_path)
+                statejson.atomic_write_json(self._poster_path, self._posters)
             except Exception:
                 _log.debug("save_poster failed", exc_info=True)
                 pass
@@ -470,6 +468,8 @@ class XiaoyaLibrary:
         if fut is not None and not fut.done():
             return await fut
         fut = asyncio.get_running_loop().create_future()
+        fut.add_done_callback(
+            lambda f: None if f.cancelled() else f.exception())
         self._transfer_fut[path] = fut
         try:
             url: Optional[str] = None
@@ -763,10 +763,7 @@ class XiaoyaLibrary:
 
     def _save_queue(self, cat_id: str, q: list[str]) -> None:
         try:
-            tmp = self._queue_path(cat_id) + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump(q, fh, ensure_ascii=False)
-            os.replace(tmp, self._queue_path(cat_id))
+            statejson.atomic_write_json(self._queue_path(cat_id), q)
         except Exception:
             _log.debug("_save_queue failed", exc_info=True)
             pass

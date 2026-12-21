@@ -2,7 +2,8 @@
 """在线资源会话存储（持久化）。
 
 注入的 item guid 为 md5("on_<provider>_<vodid>")。标题/线路等播放所需数据
-持久化到 state/titles.json，服务重启后历史搜索卡片仍可点击播放。
+持久化到 state/titles.db（SQLite，旧 titles.json 启动时自动迁移并留 .bak），
+服务重启后历史搜索卡片仍可点击播放。
 """
 from __future__ import annotations
 
@@ -10,6 +11,7 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import threading
 import time
 import uuid
@@ -18,6 +20,7 @@ from typing import Optional
 
 import providers
 import t4
+import titles_db
 
 try:
     from fnlog import get_logger
@@ -68,7 +71,8 @@ def _compact_brief(brief: dict) -> dict:
                 all_have_headers = False
                 continue
             ce = {k: v for k, v in e.items()
-                  if not (k in _EP_BOOL_FIELDS and v is False)}
+                  if not (k in _EP_BOOL_FIELDS and v is False)
+                  and not (k == "pyspider" and not v)}
             h = ce.pop("headers", None)
             if h:
                 header_jsons.add(json.dumps(h, ensure_ascii=False,
@@ -88,6 +92,15 @@ def _compact_brief(brief: dict) -> dict:
     out = dict(brief)
     out["lines"] = new_lines
     return out
+
+
+def _ledger_entry(brief_json: str, orig: str) -> tuple[int, bytes]:
+    """已落盘账本条目：(UTF-8 字节数, 16B 内容指纹)。指纹含 orig，
+    任一变化都判为变化行；账本只存这点，不存 brief_json 全文。"""
+    raw = brief_json.encode("utf-8")
+    orig_raw = (orig or "").encode("utf-8")
+    fp = hashlib.blake2b(raw + b"\0" + orig_raw, digest_size=16).digest()
+    return (len(raw) + len(orig_raw), fp)
 
 
 def _expand_brief(brief: dict) -> dict:
@@ -242,10 +255,26 @@ def is_online_guid(guid: str) -> bool:
 
 
 class Store:
+    """标题池存储。构造不读盘（懒加载）：首次访问标题数据时同步
+    载入，或由 lifespan 调 start_background_load() 后台载入。
+
+    旧实现 __init__ 同步 _load()：4006 条 titles 让 import app
+    多花约 0.4s。懒加载后构造近零成本，数据语义不变——所有读/
+    写入口与 _titles 等属性访问都先 _ensure_loaded()，并发首次
+    访问只有一个线程真载入、其余等待，载入完成前任何写入都进
+    不来，不会被载入结果覆盖丢数据。载入失败沿用 _load 的降级
+    （空库启动不崩），且只降级一次、不反复重试卡请求。
+    """
+
     def __init__(self):
         self._lock = threading.RLock()
-        self._titles: dict[str, dict] = {}
-        self._orig: dict[str, str] = {}
+        # 懒加载状态机：pending -> loading -> ready（单向）。
+        self._load_lock = threading.Lock()
+        self._load_state = "pending"
+        self._load_event = threading.Event()
+        self._loader_ident: int | None = None
+        self._titles_data: dict[str, dict] = {}
+        self._orig_data: dict[str, str] = {}
         # 标题池代际（内存工人 3）：_titles 内容每次真实变化 +1，
         # 供详情关联缓存（related_cache）作失效依据。直接改 _titles
         # 的调用方（管理页清缓存）须同步调 bump_titles_version()。
@@ -261,10 +290,173 @@ class Store:
         self._dirty_at = 0.0
         self._writer_started = False
         self._closing = False
-        self._state: Path = _STATE    # 缓存文件路径（实例级，便于测试/端点引用）
-        self._ep_index: dict[str, dict] = {}   # episode guid -> 定位信息（含多线路）
-        self._media_index: dict[str, str] = {} # media/video guid -> ("t:"|"e:") + JSON
-        self._load()
+        self._state: Path = _STATE    # 旧 JSON 路径（迁移源；实例级便于测试）
+        # 已落盘账本 {key: (字节数, 内容指纹)}：只存整数+16B 指纹，
+        # 不再留第二份全量 JSON 快照（4000 条时旧账本与 _titles 等量）。
+        self._persisted_data: dict = {}
+        # 容量淘汰行：内存仍在、db 已删。账本保留其指纹并在此登记，
+        # 否则下轮 flush 把淘汰行当新行以最新 seq 重新插入、再淘汰
+        # 次新行，db 在两组标题间振荡（复核确证）。显式变脏（重新
+        # 入库/更新）才强制写回；全量对账指纹未变不写回。
+        self._evicted_keys: set = set()
+        # flush 互斥：防抖线程与 flush()/close()/清缓存并发时，
+        # 旧快照不得后落盘覆盖新数据（复核确证 T1/T2）。
+        self._flush_lock = threading.Lock()
+        # 真增量落盘：mutator 只报变化 key，flush 只序列化/写这些行；
+        # 无 key 的旧调用（原地改 brief 后 _schedule_flush()）置
+        # _dirty_full，走指纹对账（全量 dumps 比指纹、只写变化行）。
+        self._dirty_keys: set = set()
+        self._dirty_full = False
+        self._ep_index_data: dict[str, dict] = {}   # episode guid -> 定位信息（含多线路）
+        self._media_index_data: dict[str, str] = {} # media/video guid -> ("t:"|"e:") + JSON
+        # T4/季索引（_rebuild_index 填充；懒加载前先给空表，访问
+        # 路径经 _titles/_ep_index 属性触发载入后才读它们）。
+        self._t4_episode_guids: dict[str, list] = {}
+        self._season_index: dict[str, dict] = {}
+        self._t4_seasons: dict[str, list] = {}
+        # 不在此 _load()：构造零读盘，首次访问/后台线程再载入。
+
+    # ---- 懒加载 ----
+    def _init_load_state(self) -> None:
+        # 兼容 __new__ 绕过 __init__ 手工拼装的 Store（既有测试）：
+        # 状态字段缺失时补 pending，赋值/访问再走正常状态机。
+        if "_load_lock" not in self.__dict__:
+            self._load_lock = threading.Lock()
+            self._load_state = "pending"
+            self._load_event = threading.Event()
+            self._loader_ident = None
+            self.__dict__.setdefault("_titles_data", {})
+            self.__dict__.setdefault("_orig_data", {})
+            self.__dict__.setdefault("_persisted_data", {})
+            self.__dict__.setdefault("_ep_index_data", {})
+            self.__dict__.setdefault("_media_index_data", {})
+
+    def _ensure_loaded(self) -> None:
+        """确保标题池已载入。并发首次访问单飞：一个线程载入，
+        其余等事件；载入线程自身重入（建索引读 _titles）直通。
+        载入线程全程不取 _lock（best_line 走无锁捷径），等待者
+        即使持 _lock 等待也不会与载入线程死锁。"""
+        self._init_load_state()
+        if self._load_state == "ready":
+            return
+        ident = threading.get_ident()
+        with self._load_lock:
+            if self._load_state == "ready":
+                return
+            if self._load_state == "loading":
+                if self._loader_ident == ident:
+                    return
+                event = self._load_event
+                claim = False
+            else:
+                self._load_state = "loading"
+                self._loader_ident = ident
+                event = self._load_event
+                claim = True
+        if not claim:
+            event.wait()
+            return
+        try:
+            self._load()
+        except (KeyError, TypeError, ValueError, AttributeError,
+                RuntimeError, OSError):
+            # _load 内部已兜底大部分失败（空库启动）；这里只防
+            # _rebuild_index 等尾部异常把状态机卡在 loading。
+            # 已载入的标题保留不丢，索引不完整时读路径自然 miss。
+            _log.warning("titles lazy load degraded", exc_info=True)
+        finally:
+            with self._load_lock:
+                self._load_state = "ready"
+                self._loader_ident = None
+                if self._titles_data:
+                    # 载入前按空池算的关联缓存靠代际变化失效。
+                    self._titles_version += 1
+            event.set()
+
+    def start_background_load(self) -> bool:
+        """后台线程载入（lifespan 启动时调）：请求到来前大概率
+        已就绪；未就绪时首次访问在 _ensure_loaded 等待剩余时间，
+        不丢数据。已载入/载入中返回 False。"""
+        self._init_load_state()
+        if self._load_state != "pending":
+            return False
+        threading.Thread(target=self._ensure_loaded,
+                         name="titles-load", daemon=True).start()
+        return True
+
+    @property
+    def is_loaded(self) -> bool:
+        """标题池是否已载入（不触发载入，供状态展示/测试）。"""
+        return getattr(self, "_load_state", "pending") == "ready"
+
+    def _set_loaded_attr(self, backing: str, value) -> None:
+        # 外部整体赋值（测试/清缓存）语义：pending 时视为已接管
+        # 数据、取消待载入（不让磁盘数据随后复活覆盖赋值）；
+        # loading 时等载入完成再赋值；载入线程自身赋值直通。
+        self._init_load_state()
+        ident = threading.get_ident()
+        with self._load_lock:
+            if self._load_state == "pending":
+                setattr(self, backing, value)
+                self._load_state = "ready"
+                self._load_event.set()
+                return
+            wait = (self._load_state == "loading"
+                    and self._loader_ident != ident)
+            if not wait:
+                setattr(self, backing, value)
+                return
+        self._ensure_loaded()
+        setattr(self, backing, value)
+
+    @property
+    def _titles(self) -> dict:
+        self._ensure_loaded()
+        return self._titles_data
+
+    @_titles.setter
+    def _titles(self, value) -> None:
+        self._set_loaded_attr("_titles_data", value)
+
+    @property
+    def _orig(self) -> dict:
+        self._ensure_loaded()
+        return self._orig_data
+
+    @_orig.setter
+    def _orig(self, value) -> None:
+        self._set_loaded_attr("_orig_data", value)
+
+    @property
+    def _persisted(self) -> dict:
+        self._ensure_loaded()
+        return self._persisted_data
+
+    @_persisted.setter
+    def _persisted(self, value) -> None:
+        self._set_loaded_attr("_persisted_data", value)
+
+    @property
+    def _ep_index(self) -> dict:
+        self._ensure_loaded()
+        return self._ep_index_data
+
+    @_ep_index.setter
+    def _ep_index(self, value) -> None:
+        self._set_loaded_attr("_ep_index_data", value)
+
+    @property
+    def _media_index(self) -> dict:
+        self._ensure_loaded()
+        return self._media_index_data
+
+    @_media_index.setter
+    def _media_index(self, value) -> None:
+        self._set_loaded_attr("_media_index_data", value)
+
+    def _db_path(self) -> Path:
+        """SQLite 路径由 _state 派生（同目录 titles.db），测试改 _state 即隔离。"""
+        return self._state.with_suffix(".db")
 
     @property
     def titles_version(self) -> int:
@@ -299,15 +491,19 @@ class Store:
                 if since < debounce:
                     continue
                 self._flush_now()
-            except Exception:
+            except (OSError, RuntimeError, ValueError, TypeError,
+                    KeyError, AttributeError):
+                # _flush_now/_cache_cfg 内部已兜底，这里只防循环本身
+                # 意外退出（窄捕获：宽捕获计数已顶格，见 memguard）。
                 _log.debug("_flush_loop failed", exc_info=True)
-                pass
 
-    def _schedule_flush(self):
+    def _schedule_flush(self, keys=None):
         """标记脏并请求后台合并写；搜索热路径不做任何磁盘 IO。
 
         P1-18：调用方只在内容真实变化时调这里（见 remember_* 的
         changed 判断）；无变化的重复写入不再记脏、不再排队写盘。
+        keys 为本批变化 key（真增量：flush 只写这些行）；keys=None
+        表示变化范围未知（外部原地改 brief），flush 走指纹对账。
         调用时须已持 _lock（各 mutator 内调用，RLock 可重入）。"""
         now = time.time()
         with self._lock:
@@ -315,35 +511,99 @@ class Store:
                 self._dirty_at = now
             self._dirty = True
             self._dirty_seq += 1
+            if keys is None:
+                self._dirty_full = True
+            else:
+                self._dirty_keys.update(keys)
         self._ensure_writer()
 
     def _load(self):
-        """载入 titles.json：形状校验 + 与落盘相同的截断。
+        """载入 titles：优先 SQLite（titles.db）；无 db 且有旧 titles.json
+        时走旧校验/裁剪载入并迁移落 db，成功后 json 改名 .bak 保留。
+        形状校验/裁剪与旧实现一致；db 或 json 损坏均空库启动不崩。
 
-        旧实现只包读盘/解析：超限文件全量进内存（8000 条/116MB），且
-        titles 为 list、条目为数字等形状错误会让随后的 _rebuild_index
-        抛 AttributeError，Store() 构造失败（模块级 store = Store()，
-        即启动即崩溃）。现在：非 dict 的 titles/orig、非 dict 的条目、
-        非 str 的 orig 值逐一丢弃并记日志；超限内容按落盘规则裁剪后
-        才进内存与索引；大文件走流式解析。
-        """
+        损坏自愈（旧 JSON 落盘天然具备，SQLite 须显式做）：db 读失败时
+        把 db/-wal/-shm 隔离为 .corrupt 后缀（不删，留排障），再从
+        titles.json、其次 .bak 迁移恢复；无备份则空库启动，后续落盘
+        重建新 db，而不是每次 flush 都撞在坏文件上。空 db + 仍有
+        titles.json 视为迁移中断，继续迁移而不是把 json 永久挡在门外。
+        .bak 只在 db 损坏时用作恢复源：正常清空缓存后 db/json 都不在、
+        .bak 若被当迁移源会把已清数据复活。"""
         try:
-            try:
-                size = self._state.stat().st_size
-            except OSError:
-                size = 0
-            if size > _STREAM_LOAD_MIN_BYTES:
-                titles, orig = self._load_streaming()
-            else:
-                j = json.loads(self._state.read_text(encoding="utf-8"))
-                if not isinstance(j, dict):
-                    raise ValueError("titles.json top level is not an object")
-                titles, orig = self._validate_loaded(j.get("titles"),
-                                                      j.get("orig"), size)
-            self._titles, self._orig = titles, orig
+            db = self._db_path()
+            bak = self._state.with_suffix(".json.bak")
+            source = None     # 待迁移的 JSON 路径（titles.json 或 .bak）
+            loaded = False
+            if db.exists():
+                try:
+                    rows = titles_db.load_all(db)
+                except (sqlite3.Error, OSError):
+                    _log.warning("titles.db 损坏，隔离后尝试从 JSON 恢复",
+                                 exc_info=True)
+                    for p in (db, Path(str(db) + "-wal"),
+                              Path(str(db) + "-shm")):
+                        try:
+                            os.replace(p, Path(str(p) + ".corrupt"))
+                        except OSError:
+                            _log.debug("_load: quarantine %s failed", p,
+                                       exc_info=True)
+                    if self._state.exists():
+                        source = self._state
+                    elif bak.exists():
+                        source = bak
+                else:
+                    if rows or not self._state.exists():
+                        self._persisted = {k: _ledger_entry(b, o)
+                                           for k, b, o in rows}
+                        raw_titles, raw_orig = {}, {}
+                        for k, b, o in rows:
+                            try:
+                                raw_titles[k] = json.loads(b)
+                            except ValueError:
+                                _log.warning(
+                                    "_load: dropping corrupt brief row %r", k)
+                                continue
+                            if o:
+                                raw_orig[k] = o
+                        titles, orig = self._validate_loaded(
+                            raw_titles, raw_orig, db.stat().st_size)
+                        self._titles, self._orig = titles, orig
+                        loaded = True
+                    else:
+                        source = self._state   # 空 db：迁移中断，续迁
+            elif self._state.exists():
+                source = self._state
+            if source is not None:
+                size = source.stat().st_size
+                if size > _STREAM_LOAD_MIN_BYTES:
+                    titles, orig = self._load_streaming(source)
+                else:
+                    j = json.loads(source.read_text(encoding="utf-8"))
+                    if not isinstance(j, dict):
+                        raise ValueError("titles.json top level is not an object")
+                    titles, orig = self._validate_loaded(j.get("titles"),
+                                                          j.get("orig"), size)
+                self._titles, self._orig = titles, orig
+                # 迁移落 db（紧凑形态，与落盘快照同形）；json 留 .bak。
+                rows = [(k, json.dumps(_compact_brief(b), ensure_ascii=False),
+                         orig.get(k, "")) for k, b in titles.items()]
+                titles_db.apply_changes(db, rows, [])
+                self._persisted = {k: _ledger_entry(b, o)
+                                   for k, b, o in rows}
+                if source == self._state:
+                    try:
+                        os.replace(self._state, bak)
+                    except OSError:
+                        _log.debug("_load: rename titles.json to .bak failed",
+                                   exc_info=True)
+                _log.info("%s 已迁移到 SQLite（%d 条），原文件留 .bak",
+                          source.name, len(rows))
+            elif not loaded:
+                self._titles, self._orig = {}, {}
         except Exception:
             _log.debug("_load failed", exc_info=True)
             self._titles, self._orig = {}, {}
+            self._persisted = {}
         self._rebuild_index()
 
     @staticmethod
@@ -381,7 +641,7 @@ class Store:
         # _select_capped 返回紧凑形态；内存要完整形态，展开回去。
         return {k: _expand_brief(v) for k, v in capped.items()}, capped_o
 
-    def _load_streaming(self) -> tuple[dict, dict]:
+    def _load_streaming(self, source: Path | None = None) -> tuple[dict, dict]:
         """大文件流式载入（P1-C10）：按 64KB 块增量读文件并逐条解析
         titles/orig，边读边按条数/字节上限裁剪；任意时刻内存里最多
         只有上限内的条目 + 一个 64KB 读块 + 当前正在解析的值，不再把
@@ -401,7 +661,7 @@ class Store:
         buf = ""
         pos = 0
         eof = False
-        f = open(self._state, encoding="utf-8")
+        f = open(source or self._state, encoding="utf-8")
 
         def _fill() -> bool:
             nonlocal buf, pos, eof
@@ -559,9 +819,14 @@ class Store:
 
 
     def _direct_eps(self, brief: dict, line: str) -> list[dict]:
-        # 可直接播放，或可按需解析的播放页（/share/<id>）
+        # 可直接播放，或可按需解析的播放页（/share/<id>）。
+        # 存量 pyspider 标记集（模块已移除，url 是 playerContent
+        # token、详情集 direct=True）一律排除：不可播、不进选集，
+        # brief 本身保留不崩；drpy/idj 等其它标记不受影响。
         return [e for e in brief.get("lines", {}).get(line, [])
-                if e.get("direct") or e.get("resolve") or e.get("t4")]
+                if not e.get("pyspider")
+                and (e.get("direct") or e.get("resolve") or e.get("t4")
+                     or e.get("drpy") or e.get("catvod"))]
 
     def _t4_rows(self, brief: dict) -> list[dict]:
         rows = {}
@@ -722,6 +987,12 @@ class Store:
                                     "xsrc": bool(e.get("xsrc") or e.get("dduo")),
                                     "idj": bool(e.get("idj")), "zhibo": bool(e.get("zhibo")),
                                     "series_id": e.get("series_id", ""),
+                                    # >>> PRIVATE:CATVOD
+                                    "catvod": bool(e.get("catvod")),
+                                    # <<< PRIVATE:CATVOD
+                                    # >>> PRIVATE:DRPY
+                                    "drpy": bool(e.get("drpy")),
+                                    # <<< PRIVATE:DRPY
                                     "play_from": e.get("play_from", "")}
             if drop:
                 self._ep_index.pop(eg, None)
@@ -856,6 +1127,7 @@ class Store:
         return sorted(rows, key=lambda row: (row["season"] == 0, row["season"]))
 
     def get_season(self, sg: str) -> Optional[dict]:
+        self._ensure_loaded()
         meta = self._season_index.get(sg)
         if meta is not None:
             return dict(meta)
@@ -931,7 +1203,7 @@ class Store:
         resolve 走到已淘汰标题上（甚至抛 KeyError）。"""
         max_n, _, _ = _cache_cfg()
         ceiling = int(max_n * 1.5)
-        pruned = False
+        pruned: list = []
         if len(self._titles) > ceiling:
             keys = [k for k in self._titles.keys() if k not in keep_keys]
             drop_n = len(self._titles) - max_n
@@ -941,61 +1213,154 @@ class Store:
                 t4_touched = self._drop_title_index_locked(k) or t4_touched
                 self._titles.pop(k, None)
                 self._orig.pop(k, None)
+                pruned.append(k)
             if t4_touched:
                 self._rebuild_season_index()
-            pruned = True
-        self._prune_detail_cache_locked()
+            # 淘汰 key 入脏集：下次落盘删对应行（单独淘汰不触发
+            # 写盘，与旧语义一致，避免淘汰即写盘风暴）。
+            self._dirty_keys.update(pruned)
+        if getattr(self, "_load_state", "ready") == "ready":
+            self._prune_detail_cache_locked()
         return pruned
+
+    def trim_memory(self, level: int = 1) -> dict:
+        """memguard 回调：只裁可重建的详情缓存/过期起播凭证，
+        不动 _titles 本体（历史卡片数据，淘汰走既有内存软上限）；
+        level>=2 额外触发一次软上限淘汰（超 1.5 倍上限才真删，
+        淘汰行随下次落盘删除）。"""
+        now = time.time()
+        with self._lock:
+            detail_before = len(self._detail_cache)
+            if level >= 2:
+                self._detail_cache.clear()
+            else:
+                for k in list(self._detail_cache)[:detail_before // 2]:
+                    self._detail_cache.pop(k, None)
+            play_before = len(self._play)
+            expired = [k for k, v in self._play.items()
+                       if now - v.get("ts", 0) >= _TTL]
+            for k in expired:
+                self._play.pop(k, None)
+            if level >= 2 and len(self._play) > 1:
+                oldest = sorted(self._play,
+                                key=lambda k: self._play[k].get("ts", 0))
+                for k in oldest[:len(oldest) // 2]:
+                    self._play.pop(k, None)
+            # 未载入时不为裁剪强行载入全池（内存压力下更不该）：
+            # detail/play 是内存态可裁，标题本体等载入后下轮再裁。
+            pruned = (self._prune_memory_locked(set())
+                      if level >= 2 and getattr(self, "_load_state", "ready") == "ready"
+                      else [])
+            if pruned:
+                self._titles_version += 1
+                self._schedule_flush(set())
+            return {"detail_dropped": detail_before - len(self._detail_cache),
+                    "play_dropped": play_before - len(self._play),
+                    "titles_pruned": len(pruned)}
 
     def _snapshot_capped(self) -> tuple[dict, dict]:
         """在锁内只拷贝条目列表，条数/字节裁剪与逐条 json.dumps 算字节
         都在锁外做（旧实现持锁算字节，4000 条约 0.3 秒阻塞搜索/读）。
         返回落盘用快照：titles 为紧凑形态（见 _compact_brief）。
-        只裁剪落盘内容，不动内存；按插入顺序丢最旧（dict 保序，最近搜索在后）。"""
+        只裁剪落盘内容，不动内存；按插入顺序丢最旧（dict 保序，最近搜索在后）。
+        真增量落盘后本方法只剩载入裁剪/测试用途，flush 不再走它。"""
+        self._ensure_loaded()
         with self._lock:
             g_items = list(self._titles.items())
             o_items = list(self._orig.items())
         return _select_capped(g_items, o_items)
 
     def _flush_now(self) -> bool:
-        """实际落盘：锁内取裁剪快照，锁外序列化+原子替换（写盘不阻塞搜索/读）。
+        with self._flush_lock:
+            return self._flush_now_locked()
 
-        P1-18：快照时记下 _dirty_seq；落盘后只有代际未变才清脏——
-        写盘期间若又有新变化，脏标记保留，后台防抖线程会再写一次，
-        不丢数据。无变化时直接返回 False，不碰磁盘。
+    def _flush_now_locked(self) -> bool:
+        """实际落盘（真增量）：只序列化/写变化行，锁外做 IO。
 
-        代际在锁内取，快照（_snapshot_capped，含逐条算字节）在锁外做，
-        避免落盘裁剪阻塞搜索/读；快照与写盘之间进来的新变化会计入
-        新一代，落盘后脏标记保留、由防抖线程补写。"""
-        if not self._dirty:
-            return False
+        变化范围：mutator 报的 _dirty_keys + key 集差发现的外部
+        增删（集合运算 O(n) 无序列化，4000 条可忽略）；_dirty_full
+        （外部原地改 brief、范围未知）才全量 dumps 比指纹，仍只
+        写指纹变化的行。容量上限由 titles_db 同事务按 seq 淘汰，
+        不再每轮全量快照裁剪+全行 seq 校准。
+
+        P1-18：快照时记下 _dirty_seq 并摘走脏集；写盘期间的新
+        变化进新脏集、代际变化，落盘后脏标记保留由防抖线程补写。
+        失败把摘走的脏集放回，下轮重试。无变化返回 False 不碰盘。"""
         with self._lock:
             if not self._dirty:
                 return False
-            # 代际必须在快照之前取：快照期间的变脏要计入新一代，
-            # 落盘后才不被误清（先快照后取代际会让保护失效）。
             seq = self._dirty_seq
-        titles, orig = self._snapshot_capped()
+            keys = self._dirty_keys
+            full = self._dirty_full
+            self._dirty_keys = set()
+            self._dirty_full = False
+            if not keys and not full:
+                full = True     # 手工置脏/旧调用：范围未知，对账
+            if self._persisted and not self._db_path().exists():
+                # db 被外部删除而账本还在：全量对账重建，避免账本
+                # 以为已落盘、实际只写变化行丢其余数据。
+                full = True
+                self._persisted = {}
+                self._evicted_keys = set()
+            evicted_snapshot = set(self._evicted_keys)
+            title_keys = set(self._titles)
+            persisted = dict(self._persisted)
+            # 外部直接增删 _titles（管理页清缓存/强制刷新 pop）靠
+            # key 集差兜底，不依赖调用方报脏键。
+            deletes = sorted(set(persisted) - title_keys)
+            if full:
+                candidates = list(self._titles.items())
+            else:
+                want = (keys | (title_keys - set(persisted))) & title_keys
+                # 按 _titles 插入序（seq 追加序即新近度，批内保序）
+                candidates = [(k, v) for k, v in self._titles.items()
+                              if k in want]
+            orig_map = {k: self._orig.get(k, "") for k, _ in candidates}
         try:
-            self._state.parent.mkdir(parents=True, exist_ok=True)
-            data = json.dumps({"titles": titles, "orig": orig},
-                              ensure_ascii=False)
-            tmp = self._state.with_suffix(".tmp")
-            tmp.write_text(data, encoding="utf-8")
-            os.replace(tmp, self._state)
-            with self._lock:
-                if self._dirty_seq == seq:
-                    self._dirty = False
-            return True
+            upserts: list = []
+            ledger: dict = {}
+            for k, brief in candidates:
+                brief_json = json.dumps(_compact_brief(brief),
+                                        ensure_ascii=False)
+                entry = _ledger_entry(brief_json, orig_map[k])
+                if persisted.get(k) == entry and not (
+                        k in keys and k in evicted_snapshot):
+                    continue    # 指纹未变：不写（淘汰行显式变脏除外）
+                upserts.append((k, brief_json, orig_map[k]))
+                ledger[k] = entry
+            max_n, max_bytes, _ = _cache_cfg()
+            result = titles_db.apply_changes(
+                self._db_path(), upserts, deletes,
+                max_n=max_n, max_bytes=max_bytes)
         except Exception:
             _log.debug("_flush_now failed", exc_info=True)
+            with self._lock:
+                self._dirty_keys |= keys
+                self._dirty_full = self._dirty_full or full
+                self._dirty = True
             return False
+        with self._lock:
+            for k in deletes:
+                self._persisted.pop(k, None)
+                self._evicted_keys.discard(k)
+            self._persisted.update(ledger)
+            # 淘汰行保留账本指纹（见 _evicted_keys 注释）；本轮写回
+            # 且未再被淘汰的行解除淘汰登记。
+            evicted_now = set(result.get("evicted", []))
+            self._evicted_keys |= evicted_now
+            self._evicted_keys -= (set(ledger) - evicted_now)
+            if self._dirty_seq == seq:
+                self._dirty = False
+            # 代际变了：写盘期间有新脏数据，_dirty 保持 True 补写。
+        return True
 
     def flush(self, wait: bool = True) -> bool:
         """对外的立即落盘（关闭进程时调用）。wait=True 时同步写完。
 
         P1-18：写盘期间若又有新变化落进来，补写一次（最多 3 轮），
         避免刚落盘的快照丢新数据；无变化时直接返回 True，不碰磁盘。"""
+        if getattr(self, "_load_state", None) == "loading":
+            self._ensure_loaded()
         with self._lock:
             if not self._dirty:
                 return True
@@ -1013,6 +1378,10 @@ class Store:
         """进程关闭：停掉防抖线程并尽力把最后一批脏数据写盘。
 
         P1-18：写盘期间若又有新变化，补写（最多 3 轮）；无变化时不碰磁盘。"""
+        if getattr(self, "_load_state", None) == "loading":
+            # 等在飞载入落定（迁移/隔离坏 db 不被关机打断一半）；
+            # pending 且无脏数据时不为关机强行载入。
+            self._ensure_loaded()
         self._closing = True
         try:
             for _ in range(3):
@@ -1023,7 +1392,34 @@ class Store:
             _log.debug("close failed", exc_info=True)
             pass
 
+    def clear_all(self) -> None:
+        """清缓存：等在飞 flush 落完再清内存删 db，防在飞快照
+        在 unlink 后重建 titles.db 复活已清数据（复核确证 T2）。
+        全程持 _flush_lock，防抖线程的下一轮 flush 只能排在其后，
+        且清后 _dirty=False、内存为空，不会再写回。"""
+        # 懒加载未完成时先等载入落定再清，否则后台载入会在清
+        # 完之后把磁盘数据写回内存（甚至迁移重建 db）复活。
+        self._ensure_loaded()
+        self._closing = True
+        with self._flush_lock:
+            with self._lock:
+                self._titles, self._orig = {}, {}
+                self._ep_index, self._media_index = {}, {}
+                self._dirty = False
+                self._dirty_keys = set()
+                self._dirty_full = False
+                self._persisted = {}
+                self._evicted_keys = set()
+                self._titles_version += 1
+            for _f in (self._db_path(),
+                       self._db_path().with_suffix(".db-wal"),
+                       self._db_path().with_suffix(".db-shm"),
+                       self._state,
+                       self._state.with_suffix(".json.bak")):
+                _f.unlink(missing_ok=True)
+
     def remember_titles(self, titles: list[providers.OnlineTitle]) -> list[dict]:
+        self._ensure_loaded()
         import inject
         now = time.time()
         briefs = []
@@ -1035,12 +1431,14 @@ class Store:
             # 的索引，不再每次全量 _rebuild_index（4000 条下 10 秒级，
             # 且全程持锁阻塞搜索）。
             changed = False
+            changed_keys: set = set()
             t4_touched = False
             for t in titles:
                 g = make_guid(t)
                 b = inject.brief_of(t)
                 if self._titles.get(g) != b or self._orig.get(g) != t.online_id:
                     changed = True
+                    changed_keys.add(g)
                 if self._titles.get(g) is not None:
                     t4_touched = self._drop_title_index_locked(g) or t4_touched
                 self._titles[g] = b
@@ -1052,7 +1450,7 @@ class Store:
             if changed or pruned:
                 self._titles_version += 1
             if changed:
-                self._schedule_flush()
+                self._schedule_flush(changed_keys)
             # 同一批里同一 guid 出现多次时只索引最后一份，避免旧份残留。
             index_targets: dict = {}
             for b in briefs:
@@ -1070,19 +1468,40 @@ class Store:
         会拖慢每次搜索。替换前先用旧 brief 摘除索引项，避免线路/集数变化后
         残留指向旧线路的死链。
         """
+        self._ensure_loaded()
         with self._lock:
             t4_touched = False
             # P1-18：只有标题/来源真实变化才记脏；T4 分支先按旧线路归一化
             # 再比较，避免“线路沿用旧值”这种无实质变化也触发写盘。
             changed = False
-            for b in briefs:
+            changed_keys = set()
+            for _bi, b in enumerate(briefs):
                 old = self._titles.get(b["guid"])
                 if b.get("locator", {}).get("kind") == "t4" and old and old.get("lines"):
                     # A search card must not erase loaded detail or historical episode IDs.
                     locator = dict(b["locator"], loaded_at=0)
                     b = dict(b, lines=old["lines"], locator=locator)
+                    briefs[_bi] = b
+                elif old and old.get("lines"):
+                    _loc = b.get("locator") or {}
+                    _oloc = old.get("locator") or {}
+                    if (_loc.get("kind") in ("idj", "drpy")
+                            and _oloc.get("kind") == _loc.get("kind")
+                            and _oloc.get("loaded_at")
+                            and not _loc.get("loaded_at")
+                            and str(_oloc.get("vod_id") or "")
+                            == str(_loc.get("vod_id") or "")):
+                        # 独立库列表每次刷新都 remember 占位 brief（1 集、
+                        # loaded_at=0）：不得擦掉已懒加载的真实选集，
+                        # 否则详情/选集墙又变回无集（山楂4K 真机）。
+                        b = dict(b, lines=old["lines"],
+                                 locator=dict(_oloc),
+                                 type_name=old.get("type_name")
+                                 or b.get("type_name", ""))
+                        briefs[_bi] = b
                 if b["guid"] not in self._orig or old is None or old != b:
                     changed = True
+                    changed_keys.add(b["guid"])
                 if old is not None:
                     if old.get("locator", {}).get("kind") == "t4":
                         self._drop_t4(b["guid"])
@@ -1095,7 +1514,7 @@ class Store:
             if changed or pruned:
                 self._titles_version += 1
             if changed:
-                self._schedule_flush()
+                self._schedule_flush(changed_keys)
             for b in briefs:
                 if b.get("locator", {}).get("kind") == "t4":
                     self._media_index[media_guid(b["guid"])] = "t:" + json.dumps(
@@ -1111,6 +1530,7 @@ class Store:
         return briefs
 
     def replace_t4_detail(self, guid: str, title: providers.OnlineTitle) -> dict:
+        self._ensure_loaded()
         import inject
         with self._lock:
             brief = dict(inject.brief_of(title), guid=guid)
@@ -1125,15 +1545,21 @@ class Store:
             self._prune_memory_locked({guid})
             if changed:
                 self._titles_version += 1
-                self._schedule_flush()
+                self._schedule_flush({guid})
             t4_touched = self._index_title_locked(brief) or t4_touched
             if t4_touched:
                 self._rebuild_season_index()
             return brief
 
     def get_title_by_guid(self, guid: str) -> Optional[dict]:
+        # 载入线程建索引时经 best_line 走这里：直读 backing 不取
+        # _lock，等待载入且持 _lock 的线程才不会与载入死锁。
+        if getattr(self, "_load_state", None) == "loading" \
+                and self._loader_ident == threading.get_ident():
+            return self._titles_data.get(guid)
+        self._ensure_loaded()
         with self._lock:
-            return self._titles.get(guid)
+            return self._titles_data.get(guid)
 
     def search_titles(self, q: str, limit: int = 40) -> list[dict]:
         """按片名子串在内存标题池里检索（O(标题数)，上限 4000 条）。
@@ -1144,6 +1570,7 @@ class Store:
         needle = (q or "").strip().lower()
         if not needle:
             return []
+        self._ensure_loaded()
         limit = max(1, int(limit))
         exact: list[dict] = []
         partial: list[dict] = []
@@ -1152,7 +1579,12 @@ class Store:
                 t = str(b.get("title") or "").lower()
                 if needle not in t:
                     continue
-                (exact if t == needle else partial).append(b)
+                if t == needle:
+                    exact.append(b)
+                elif len(partial) < limit:
+                    # partial 只需前 limit 条（exact 占位后更少），
+                    # 截断前置不再收集全部包含命中再切片。
+                    partial.append(b)
                 if len(exact) >= limit:
                     break
         return (exact + partial)[:limit]
@@ -1163,6 +1595,7 @@ class Store:
         guid，避免静默退回第一条死链。"""
         if not title or not line:
             return None
+        self._ensure_loaded()
         best, best_n = None, -1
         disp = line.split("::", 1)[1] if "::" in line else line
         with self._lock:
@@ -1179,10 +1612,12 @@ class Store:
 
     def provider_of(self, online_guid: str) -> str:
         """guid 对应标题所属资源源 id（来自 online_id "<provider>:<vod_id>"）。"""
+        self._ensure_loaded()
         with self._lock:
             return (self._orig.get(online_guid, "") or "").split(":", 1)[0]
 
     def remember_detail(self, t: providers.OnlineTitle) -> str:
+        self._ensure_loaded()
         import inject
         with self._lock:
             g = make_guid(t)
@@ -1200,7 +1635,7 @@ class Store:
             if changed or pruned:
                 self._titles_version += 1
             if changed:
-                self._schedule_flush()
+                self._schedule_flush({g})
             t4_touched = self._index_title_locked(brief) or t4_touched
             if t4_touched:
                 self._rebuild_season_index()
@@ -1211,6 +1646,7 @@ class Store:
             return self._detail_cache.get(online_id)
 
     def online_guid_by_media(self, mg: str) -> Optional[str]:
+        self._ensure_loaded()
         with self._lock:
             for g in self._titles:
                 if media_guid(g) == mg or video_guid(g) == mg:
@@ -1220,7 +1656,9 @@ class Store:
     # ---- 季 / 集（原生 TV 选集）----
     @staticmethod
     def _playable(eps: list[dict]) -> list[dict]:
-        return [e for e in eps if e.get("direct") or e.get("resolve") or e.get("t4")]
+        # 存量 pyspider 标记集不可播（见 _direct_eps 说明）
+        return [e for e in eps if not e.get("pyspider")
+                and (e.get("direct") or e.get("resolve") or e.get("t4"))]
 
     def best_line(self, guid: str) -> str | None:
         brief = self.get_title_by_guid(guid)
@@ -1350,3 +1788,6 @@ class Store:
 
 
 store = Store()
+# 导入即后台载入：与后续模块导入重叠（marks 等导入期读 store
+# 时只等剩余时间）；lifespan 还会再 kick 一次（幂等）。
+store.start_background_load()

@@ -106,14 +106,14 @@ def test_report_includes_install_and_health(client):
     assert d["steps"][0] == "首页加载"
 
 
-def test_admin_ui_has_acceptance_card():
-    # v1.2.8 起管理页 HTML 外置到 proxy/assets/admin.html
+def test_admin_ui_has_no_acceptance_card():
+    # 安装验收卡已在管理页删减中移除（f8aba60），残留孤儿 JS 一并清掉；
+    # 后端 install-check 接口仍在，由本文件其他用例覆盖。
     ui = (ROOT / "proxy" / "assets" / "admin.html").read_text(encoding="utf-8")
-    assert "安装验收" in ui
     for fn in ("runInstallCheck", "startAcceptance",
-               "downloadAcceptanceReport", "copyAcceptanceReport"):
-        assert f"onclick=\"{fn}()\"" in ui, fn
-    assert 'id="installCheckResult"' in ui
+               "downloadAcceptanceReport", "copyAcceptanceReport",
+               "installCheckResult"):
+        assert fn not in ui, fn
 
 
 def test_install_check_reports_feature_status(client):
@@ -138,8 +138,8 @@ def test_report_includes_feature_status(client):
 
 
 def test_admin_ui_shows_feature_lines():
+    # 验收卡删减后，features 文案行随孤儿 JS 一并移除；管理页仍保留
+    # 分片直连/清单缓存的配置控件，后端 features 段由上面的接口用例覆盖。
     ui = (ROOT / "proxy" / "assets" / "admin.html").read_text(encoding="utf-8")
-    assert "分片直连: " in ui
-    assert "清单缓存: 点播 " in ui
-    assert "白名单为空（等于没开）" in ui
+    assert 'id="segDirectEnabled"' in ui
     assert 'id="playlistTtlVod"' in ui

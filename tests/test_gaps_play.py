@@ -33,7 +33,9 @@ GOOD = {"id": "good-src", "name": "Good",
 DEAD = {"id": "dead-src", "name": "Dead",
         "api": "https://dead.test/api.php/provide/vod/at/json", "enabled": True}
 
-RACE_FASTEST_SHA256 = "ff1960828bb7c82e3e7fb262b4d4b13497ef64f105168c267b598f9018620399"
+# 第一阶段授权改动后更新：竞速结果写回取流健康度、全失败只标
+# 确定性坏线；并发/超时/first-success-wins 与四常量仍冻结。
+RACE_FASTEST_SHA256 = "1e94696340f21169b55088a0a593224a67f61bfbed84d1adbb86b3f963c29175"
 
 
 def _title(vod_id, name, src, play_url, year="2024"):
@@ -421,7 +423,7 @@ class GapsPlayTests(unittest.IsolatedAsyncioTestCase):
     def test_turbo_freeze_fast_memory_only_written_by_race_winner(self):
         # P2 拆分：竞速代码已移入 proxy/hls_race.py（_race_fastest 本体仍在
         # app.py，哈希断言见上）；冻结本意不变，改查 hls_race 模块源码。
-        import hls_race as racemod
+        import line_state as racemod  # 阶段 3 后最快线记忆在 line_state
         mod_src = inspect.getsource(racemod)
         # _remember_fast 全模块只有定义 + _race_fastest.finish 内一次调用
         #（finish 在 app.py 的 _race_fastest 内，故本模块内只有定义 1 次）

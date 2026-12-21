@@ -23,6 +23,7 @@ import config as configmod
 import linepredict
 import providers
 import store as storemod
+import vlibs as vlibsmod
 from config import config
 
 
@@ -329,7 +330,10 @@ def test_item_list_chart_schedules_probe_without_blocking(tmp_path, monkeypatch)
 
     with patch.object(configmod, "_STATE", tmp_path / "config.json"):
         fresh_cfg = configmod.Config()
-        fresh_cfg.save({"sources": [], "removed_ids": []})
+        # 新装 ACL 默认 fail-closed；本用例测探活不测 ACL，显式放行可见性。
+        fresh_cfg.save({"sources": [], "removed_ids": [],
+                        "acl_default_visible": True,
+                        "acl_default_online": True})
         fresh_store = storemod.Store()
         try:
             src = {"id": "probe-src", "name": "Probe",
@@ -352,6 +356,7 @@ def test_item_list_chart_schedules_probe_without_blocking(tmp_path, monkeypatch)
                 return 0.2
 
             with patch.object(appmod, "config", fresh_cfg), \
+                    patch.object(vlibsmod, "config", fresh_cfg), \
                     patch.object(appmod, "store", fresh_store), \
                     patch.object(appmod, "chart_cache", fake_cache), \
                     patch.object(appmod, "_probe_latency", _slow_probe):

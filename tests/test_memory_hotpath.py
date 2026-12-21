@@ -11,6 +11,8 @@ import time
 
 import pytest
 
+import catalog_dense as densemod
+
 
 def _b(guid, title, **kw):
     d = {"guid": guid, "title": title, "poster": "http://x/p.jpg",
@@ -36,6 +38,7 @@ def _pool(n=500):
 def test_prewarm_concurrent_bounded_and_fast(monkeypatch):
     import app as appmod
     import catalog as catalogmod
+    import catalog_dense as densemod
 
     state = {"cur": 0, "max": 0}
     orig_get_window = catalogmod.catalog.get_window
@@ -120,6 +123,7 @@ def test_refresh_routes_probe_bounded_concurrency(monkeypatch):
         return None
 
     monkeypatch.setattr(catalogmod, "_fetch_category_page", slow_probe)
+    monkeypatch.setattr(densemod, "_fetch_category_page", slow_probe)
     monkeypatch.setattr(catalogmod.Catalog, "_load_source_classes", noop_load)
     monkeypatch.setattr(catalogmod.netutil, "async_client",
                         lambda timeout=None: _DummyClient())
@@ -244,6 +248,7 @@ def _standalone_cat():
 
 def test_standalone_window_cached_within_merged_range():
     import catalog as catalogmod
+    import catalog_dense as densemod
     cat, scope, calls = _standalone_cat()
     rows1, _ = asyncio.run(cat.standalone_window(scope, 0, 22))
     assert len(rows1) == 22
@@ -263,6 +268,7 @@ def test_standalone_window_bounds_retained_merged_prefix(monkeypatch):
     import catalog as catalogmod
     cat, scope, calls = _standalone_cat()
     monkeypatch.setattr(catalogmod, "_STANDALONE_MERGED_MAX", 10)
+    monkeypatch.setattr(densemod, "_STANDALONE_MERGED_MAX", 10)
 
     rows, _ = asyncio.run(cat.standalone_window(scope, 20, 22))
     assert len(rows) == 22

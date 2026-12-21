@@ -65,7 +65,7 @@ def _clean_token(tok: str) -> str:
     try:
         from urllib.parse import unquote
         tok = unquote(tok).strip().strip('"').strip("'")
-    except Exception:
+    except (ValueError, TypeError, AttributeError):
         _log.debug("token unquote failed", exc_info=True)
     return tok
 

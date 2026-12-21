@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "proxy"))
 
+import config as configmod
 import updater
 
 
@@ -51,7 +52,12 @@ class VersionKeyTests(unittest.TestCase):
 class FetchReleaseTests(unittest.TestCase):
     def _fetch(self, releases):
         seen = []
-        with patch.object(updater, "_proxy_candidates", return_value=[None]), \
+        # 预发布现为 opt-in（updater_include_prerelease，默认不提示）；
+        # 本文件测的是开启后列表择优逻辑，显式打开。
+        with patch.object(configmod.config, "read",
+                          side_effect=lambda k, d=None: True
+                          if k == "updater_include_prerelease" else d), \
+                patch.object(updater, "_proxy_candidates", return_value=[None]), \
                 patch.object(updater.httpx, "Client",
                              side_effect=lambda **kw: _Client(releases, seen)):
             return updater._fetch_release_sync(), seen

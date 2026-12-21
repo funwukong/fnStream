@@ -9,6 +9,16 @@ hls_seg 网盘 Cookie/Referer 注入）。
 """
 from __future__ import annotations
 
+def _all_paths(rs):
+    out = set()
+    for r in rs:
+        if getattr(r, "path", None):
+            out.add(r.path)
+        sub = getattr(r, "original_router", None)
+        if sub is not None:
+            out |= _all_paths(sub.routes)
+    return out
+
 import asyncio
 import importlib.util
 import inspect
@@ -75,6 +85,15 @@ class _PansouBase(unittest.TestCase):
             side_effect=lambda key: self.fakes.get(key))
         self._patcher.start()
         self.addCleanup(self._patcher.stop)
+        # _pansou_available 现在要求开关开 + 已填 PanSou 实例地址
+        # （默认留空不挂线）；状态机用例显式给一个假实例地址。
+        cfg_patch = patch.object(
+            pansou, "_pansou_cfg",
+            side_effect=lambda k, d: {"pansou_enabled": True,
+                                      "pansou_url": "https://pansou.test"}
+            .get(k, d))
+        cfg_patch.start()
+        self.addCleanup(cfg_patch.stop)
         # 搜索适配器已接通线上实例：_pansou_run 测试默认不联网，
         # 搜索行为本身由 tests/test_pansou_search.py 用 MockTransport 覆盖。
         self._search_patch = patch.object(
@@ -310,7 +329,7 @@ class PansouWiringTests(_PansouBase):
 
     def test_pansou_routes_mounted(self):
         import app as appmod
-        routes = {getattr(r, "path", None) for r in appmod.app.routes}
+        routes = _all_paths(appmod.app.routes)
         for p in ("/v/api/ext/pansou/share", "/v/api/ext/pansou/status",
                   "/v/api/ext/pan/play", "/v/api/ext/pan/uc/play",
                   "/v/api/ext/pan/ali/play"):
@@ -348,7 +367,7 @@ class PanP3RegressionTests(unittest.TestCase):
     def test_hls_seg_pan_cookie_injection_present(self):
         # 仅完整构建断言：注入代码在私有剥离块内，公开构建按设计剥离。
         text = (Path(__file__).resolve().parents[1] / "proxy"
-                / "hls_race.py").read_text(encoding="utf-8")
+                / "seg_serve.py").read_text(encoding="utf-8")
         self.assertIn("drive.quark.cn", text)
         self.assertIn(".uc.cn", text)
         self.assertIn("pan.quark.cn", text)

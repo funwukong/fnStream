@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
 from pathlib import Path
+import statejson
 
 try:
     from fnlog import get_logger
@@ -24,6 +26,9 @@ _log = get_logger("subscriptions")
 
 _STATE = Path(__file__).resolve().parent.parent / "state" / "subscriptions.json"
 _REFRESH_TASK: asyncio.Task | None = None
+# 读-改-写互斥：后台刷新 mark_* 与 admin register/set_refresh_days
+# 并发时原先无锁互覆丢更新（P1 写移入线程后更易发生，复核确证）。
+_RMW_LOCK = threading.Lock()
 
 
 def _load() -> dict:
@@ -32,17 +37,13 @@ def _load() -> dict:
             data = json.loads(_STATE.read_text(encoding="utf-8"))
             if isinstance(data, dict):
                 return data.get("subscriptions") or {}
-    except Exception:
+    except (OSError, ValueError, TypeError, AttributeError):
         _log.debug("subscriptions _load failed", exc_info=True)
     return {}
 
 
 def _save(items: dict) -> None:
-    _STATE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = _STATE.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps({"subscriptions": items}, ensure_ascii=False, indent=1),
-                   encoding="utf-8")
-    tmp.replace(_STATE)
+    statejson.atomic_write_json(_STATE, {"subscriptions": items}, indent=1)
 
 
 def _days(value) -> int:
@@ -53,7 +54,7 @@ def _days(value) -> int:
         return 1
 
 
-def register(url: str, *, name: str = "", refresh_days=1) -> dict:
+def _register_locked(url: str, *, name: str = "", refresh_days=1) -> dict:
     url = str(url or "").strip()
     if not url:
         return {}
@@ -68,7 +69,7 @@ def register(url: str, *, name: str = "", refresh_days=1) -> dict:
     return rec
 
 
-def set_refresh_days(url: str, days) -> dict:
+def _set_refresh_days_locked(url: str, days) -> dict:
     items = _load()
     rec = items.get(url) or {"url": url, "last_sync": 0, "fail_streak": 0,
                              "last_error": ""}
@@ -84,7 +85,7 @@ def list_subscriptions() -> list[dict]:
     return sorted(_load().values(), key=lambda x: x.get("url", ""))
 
 
-def mark_success(url: str) -> None:
+def _mark_success_locked(url: str) -> None:
     items = _load()
     if url not in items:
         return
@@ -94,13 +95,33 @@ def mark_success(url: str) -> None:
     _save(items)
 
 
-def mark_failure(url: str, message: str) -> None:
+def _mark_failure_locked(url: str, message: str) -> None:
     items = _load()
     if url not in items:
         return
     items[url]["fail_streak"] = int(items[url].get("fail_streak", 0)) + 1
     items[url]["last_error"] = str(message)[:300]
     _save(items)
+
+
+def register(url: str, *, name: str = "", refresh_days=1) -> dict:
+    with _RMW_LOCK:
+        return _register_locked(url, name=name, refresh_days=refresh_days)
+
+
+def set_refresh_days(url: str, days) -> dict:
+    with _RMW_LOCK:
+        return _set_refresh_days_locked(url, days)
+
+
+def mark_success(url: str) -> None:
+    with _RMW_LOCK:
+        _mark_success_locked(url)
+
+
+def mark_failure(url: str, message: str) -> None:
+    with _RMW_LOCK:
+        _mark_failure_locked(url, message)
 
 
 def due(now: float | None = None, *, limit: int = 5) -> list[dict]:

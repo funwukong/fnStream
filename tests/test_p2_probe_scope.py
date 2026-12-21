@@ -9,7 +9,7 @@ sys.path.insert(0, str(ROOT / "proxy"))
 
 
 def test_probe_scope_suspect_filtering():
-    src = (ROOT / "proxy" / "admin_api.py").read_text(encoding="utf-8")
+    src = (ROOT / "proxy" / "admin_source.py").read_text(encoding="utf-8")
     assert 'scope == "suspect"' in src
     # 疑似判定：样本 >= 3 且从未成功
     assert '(v.get("samples") or 0) >= 3' in src
@@ -19,7 +19,7 @@ def test_probe_scope_suspect_filtering():
 
 
 def test_probe_all_scope_unchanged():
-    src = (ROOT / "proxy" / "admin_api.py").read_text(encoding="utf-8")
+    src = (ROOT / "proxy" / "admin_source.py").read_text(encoding="utf-8")
     # 全源探活保持原语义：删失效/风险源
     assert "config.remove_source(sid)" in src
 

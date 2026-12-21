@@ -76,7 +76,7 @@ BASELINE_ROUTES = [
     (('POST',), '/v/api/ext/admin/token/rotate'),
     (('POST',), '/v/api/ext/admin/token/custom'),
     (('POST',), '/v/api/ext/admin/token/reveal'),
-    (('POST',), '/v/api/ext/admin/token/setup'),
+    (('POST',), '/v/api/ext/admin/token/display'),
     (('GET',), '/v/api/ext/config/export'),
     (('GET',), '/v/api/ext/cache/auto-clear'),
     (('GET',), '/v/api/ext/source-quality'),
@@ -143,6 +143,8 @@ BASELINE_ROUTES = [
     (('POST',), '/v/api/ext/source/probe/start'),
     (('GET',), '/v/api/ext/source/probe/status'),
     (('POST',), '/v/api/ext/source/probe/cancel'),
+    (('POST',), '/v/api/ext/source/cleanup-dead'),
+    (('POST',), '/v/api/ext/source/duplicates'),
     (('GET',), '/v/api/ext/source/export'),
     # idj1 插件导入与启停（实际注册在 CMS 导入之前）
     (('POST',), '/v/api/ext/source/import-idj'),
@@ -167,12 +169,14 @@ BASELINE_ROUTES = [
     (('POST',), '/v/api/ext/source/update'),
     (('POST',), '/v/api/ext/source/import-tvbox'),
     (('POST',), '/v/api/ext/source/import-subscription'),
+    (('POST',), '/v/api/ext/source/import-script-url'),
     (('GET',), '/v/api/ext/subscriptions'),
     (('POST',), '/v/api/ext/subscriptions/refresh-days'),
     (('POST',), '/v/api/ext/subscriptions/refresh'),
     (('GET',), '/v/api/ext/adfilter/status'),
     (('POST',), '/v/api/ext/adfilter/toggle'),
     (('POST',), '/v/api/ext/adfilter/rules'),
+    (('POST',), '/v/api/ext/adfilter/user-rules'),
     (('GET',), '/v/online-admin'),
     (('GET',), '/v/api/ext/catvod/credentials'),
     (('POST',), '/v/api/ext/catvod/credentials'),
@@ -220,6 +224,12 @@ BASELINE_ROUTES = [
     (('GET', 'HEAD'), '/v/api/ext/pan/play'),
     (('GET', 'HEAD'), '/v/api/ext/pan/uc/play'),
     (('GET', 'HEAD'), '/v/api/ext/pan/ali/play'),
+    # 片库健康检查域（admin_health，挂在网盘域之后）
+    (('GET',), '/v/api/ext/healthcheck/status'),
+    (('POST',), '/v/api/ext/healthcheck/run'),
+    (('POST',), '/v/api/ext/healthcheck/cancel'),
+    (('POST',), '/v/api/ext/healthcheck/disable-dead'),
+    (('GET',), '/v/api/ext/healthcheck/report.md'),
     # v1.2.28：Web 版虚拟库 user/getData 本地拦截（必须在 catch_all 之前）
     (('POST',), '/v/api/v1/user/getData'),
     (('DELETE', 'GET', 'HEAD', 'OPTIONS', 'PATCH', 'POST', 'PUT'), '/{full_path:path}'),
@@ -251,7 +261,12 @@ def test_split_modules_import_standalone():
     import lib_inject
     assert admin_api.admin_router is not None
     assert len(hls_race.hls_router.routes) == 6
-    assert len(admin_api.admin_router.routes) == 155  # 上游139 +7 zhibo 直播 +1 自定义令牌 +7 guoapp +1 订阅批量
+    # admin_router 含 admin_cache 子路由（_IncludedRouter 占位），展平后计数
+    def _count(rs):
+        return sum(_count(r.original_router.routes)
+                   if getattr(r, "original_router", None) is not None else 1
+                   for r in rs)
+    assert _count(admin_api.admin_router.routes) == 164  # 上游139 +7 zhibo 直播 +1 自定义令牌 +7 guoapp +1 订阅批量 +5 片库健康检查 +1 单脚本URL导入 +2 资源站清理/重复检测（Python 站源 7 路由已下线）
     assert panmatch._pan_match is appmod._pan_match
     assert lib_inject._all_virtual_lib_guids is appmod._all_virtual_lib_guids
     assert hls_race._ensure_playable is appmod._ensure_playable
@@ -282,10 +297,19 @@ def test_turbo_freeze_after_split():
     assert appmod._RACE_CONCURRENCY == 4
     assert appmod._SPEED_PRIOR == 150.0
     assert appmod._SPEED_GOOD == 200.0
-    # _race_fastest 本体留在 app.py、源码哈希不变（见 test_gaps_play）
+    # _race_fastest 本体留在 app.py（第一阶段授权改动：竞速结果写回
+    # 取流健康度 + 全失败只标确定性坏线；P1 授权改动：排队候选按波次
+    # 切片轮转 + prefer 宽限等待，总预算/并发/first-success 不变，
+    # 哈希随之更新，见 test_gaps_play 与 test_p1_async_save_race）
     assert appmod._race_fastest.__module__ == "app"
     digest = hashlib.sha256(
         inspect.getsource(appmod._race_fastest).encode()).hexdigest()
-    assert digest == "ff1960828bb7c82e3e7fb262b4d4b13497ef64f105168c267b598f9018620399"
+    assert digest == "1e94696340f21169b55088a0a593224a67f61bfbed84d1adbb86b3f963c29175"
     import hls_race
     assert hls_race.ONLINE_PREFIX == appmod.ONLINE_PREFIX
+
+
+def test_upstream_sock_is_plain_str():
+    """lifespan 把 UPSTREAM_SOCK 传给 httpx uds=，必须是真 str（代理对象会 TypeError，v6 真机 502）。"""
+    import app_lifespan
+    assert isinstance(app_lifespan.UPSTREAM_SOCK, str)

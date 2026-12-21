@@ -190,7 +190,7 @@ def test_vlibs_guid_roundtrip_new_cats():
 
 def test_vlibs_labels_new_cats_and_ted():
     assert vlibsmod.CATALOG_CAT_LABEL["sports"] == "体育节目"
-    assert vlibsmod.CATALOG_CAT_LABEL["live"] == "直播"
+    assert vlibsmod.CATALOG_CAT_LABEL["live"] == "直播视频"
     assert vlibsmod.CATALOG_CAT_LABEL["kids"] == "少儿"
     assert vlibsmod.CATALOG_CAT_LABEL["opera"] == "戏曲"
     assert vlibsmod.CATALOG_CAT_LABEL["music"] == "音乐MV"
@@ -203,7 +203,7 @@ def test_ted_guid_unchanged_and_renamed():
     assert vlibsmod.CATALOG_LIB_GUIDS["ted"] == TED_GUID
     assert appmod.CATALOG_GUID_CAT[TED_GUID] == "ted"
     assert vlibsmod.key_of_guid(TED_GUID) == "catalog:ted"
-    assert catalogmod.catalog_title("ted") == "🎓教育"
+    assert catalogmod.catalog_title("ted") == "教育"
 
 
 # ---------- total()：空分类返回实际数量 0 ----------
@@ -247,7 +247,7 @@ def test_admin_virtual_lib_list_shows_new_cats():
         assert row["enabled"] is False
     ted = by_key["catalog:ted"]
     assert ted["guid"] == TED_GUID
-    assert ted["title"] == "🎓教育"
+    assert ted["title"] == "教育"
 
 
 def test_injection_pools_include_new_cats():

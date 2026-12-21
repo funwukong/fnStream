@@ -24,6 +24,7 @@ from unittest.mock import AsyncMock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "proxy"))
 
 import catalog as catalog_mod
+import catalog_routes as routes_mod
 import inject as inj
 import libfilter
 import providers
@@ -34,6 +35,7 @@ SRC = {"id": "cms", "api": "https://x.test/api.php/provide/vod/at/json"}
 
 def _stub_catalog(monkeypatch, tmp_path, load):
     monkeypatch.setattr(catalog_mod, "ROUTE_STATE", tmp_path / "routes.json")
+    monkeypatch.setattr(routes_mod, "ROUTE_STATE", tmp_path / "routes.json")
 
     @asynccontextmanager
     async def client(**kwargs):
@@ -64,7 +66,7 @@ def test_budget_constants_single_definition():
     assert catalog_mod.REFRESH_FULL_WAIT_TIMEOUT > total
     # 调用方不再写死 90/600，统一引用 catalog 常量。
     root = Path(__file__).resolve().parents[1] / "proxy"
-    for name in ("app.py", "admin_api.py"):
+    for name in ("app_lifespan.py", "admin_api.py"):
         text = (root / name).read_text(encoding="utf-8")
         assert "catalogmod.REFRESH_WAIT_TIMEOUT" in text, name
         assert "refresh_routes(config.enabled_sources()), timeout=90" not in text
@@ -114,6 +116,7 @@ def test_caller_wait_timeout_does_not_cancel_owner(monkeypatch, tmp_path):
 
 def test_class_list_total_timeout_keeps_partial(monkeypatch, tmp_path):
     monkeypatch.setattr(catalog_mod, "REFRESH_CLASS_LIST_TIMEOUT", 0.1)
+    monkeypatch.setattr(routes_mod, "REFRESH_CLASS_LIST_TIMEOUT", 0.1)
     slow = {"id": "slow", "api": "https://slow.test/api"}
 
     async def load(_client, source):
@@ -285,11 +288,11 @@ def test_rank_parses_query_once(monkeypatch):
 
 
 def test_aggregate_remembers_once():
-    text = (Path(__file__).resolve().parents[1] / "proxy" / "app.py") \
+    text = (Path(__file__).resolve().parents[1] / "proxy" / "aggregate_search.py") \
         .read_text(encoding="utf-8")
     outer = text[text.index("async def _aggregate_briefs("):
                  text.index("async def __aggregate_briefs_inner(")]
     inner = text[text.index("async def __aggregate_briefs_inner("):
                  text.index("async def online_search(")]
     assert outer.count("store.remember_merged(") == 0
-    assert inner.count("store.remember_merged(") == 1
+    assert inner.count("store.remember_merged") == 1

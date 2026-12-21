@@ -22,6 +22,7 @@ import sys
 import time
 
 import httpx
+import statejson
 
 try:
     from fnlog import get_logger
@@ -66,16 +67,8 @@ def _load() -> dict:
 
 
 def _save(st: dict) -> None:
-    os.makedirs(os.path.dirname(_STATE_PATH), exist_ok=True)
-    tmp = _STATE_PATH + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(st, f, ensure_ascii=False)
-    os.replace(tmp, _STATE_PATH)
-    try:
-        os.chmod(_STATE_PATH, 0o600)
-    except Exception:
-        _log.debug("_save failed", exc_info=True)
-        pass
+    # 含网盘凭据：0600 写前定权（此前 replace 后 chmod 有竞态窗口）
+    statejson.atomic_write_json(_STATE_PATH, st)
 
 
 def qr_png(text: str, scale: int = 9) -> bytes:
@@ -209,7 +202,7 @@ def set_cookie(raw: str) -> dict:
             if j.get("client_id"):
                 set_credentials(j.get("client_id", ""),
                                 j.get("client_secret", ""))
-        except Exception:
+        except (ValueError, TypeError, AttributeError, OSError):
             _log.debug("set_cookie failed", exc_info=True)
             pass
     if not rt:

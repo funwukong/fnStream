@@ -21,6 +21,7 @@ from pathlib import Path
 import httpx
 
 import features
+import statejson
 import sidecar_io
 from runner_errors import RunnerTransportError, from_envelope
 
@@ -86,6 +87,41 @@ def _available_uncached() -> bool:
 
 class SidecarBusy(RuntimeError):
     """入队等待超过截止时间：快速失败，不再无限排队拖死调用方。"""
+
+
+# sidecar 环境白名单：插件是第三方代码，宿主环境里可能有代理凭据、
+# NODE_OPTIONS（可注入任意模块）等，绝不整表继承。只放行运行必需项。
+_ENV_ALLOW = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ",
+              "DRPY_HTTP_DEBUG", "DRPY_SYNC_DEBUG", "SystemRoot", "windir")
+
+
+def _sidecar_env(engine: str, base: dict | None = None) -> dict:
+    src = os.environ if base is None else base
+    env = {k: src[k] for k in _ENV_ALLOW if src.get(k)}
+    env.update({"DRPY_ENGINE": engine, "PYTHONUTF8": "1",
+                "HOME": "/tmp", "TMPDIR": "/tmp"})
+    if sys.platform == "win32":
+        env["NODEIOENCODING"] = "utf8"
+    return env
+
+
+def _apply_rlimits() -> None:
+    """preexec 钩子：给插件进程上资源上限（仅 POSIX）。
+
+    只设不会误伤常驻进程的项：禁 core dump、文件描述符与单文件大小
+    上限。CPU 秒数/进程数对长驻池进程不适用（会累积触发/误伤同 uid
+    其它进程），内存由 Node --max-old-space-size 管。
+    """
+    try:
+        import resource
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        cap = min(soft, 1024)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (cap, hard))
+        fsize = 256 * 1024 * 1024
+        resource.setrlimit(resource.RLIMIT_FSIZE, (fsize, fsize))
+    except Exception:
+        pass
 
 
 def _pool_size() -> int:
@@ -170,17 +206,11 @@ class Sidecar:
         if self.heap_mb:
             cmd.append(f"--max-old-space-size={int(self.heap_mb)}")
         cmd += ["--import", "./register.mjs", "sidecar.mjs"]
-        env = {**os.environ, "DRPY_ENGINE": engine}
-        env.setdefault("NODE_OPTIONS", "")
-        env.setdefault("PYTHONUTF8", "1")
-        if sys.platform == "win32":
-            # Node writes UTF-8, but Windows pipes default to the ANSI codepage.
-            env["PYTHONUTF8"] = "1"
-            env["NODEIOENCODING"] = "utf8"
+        env = _sidecar_env(engine)
         # 降权：第三方插件在 sidecar 内执行，root 运行等于导入订阅即
         # 授予 root 代码执行。root 启动时降到 nobody，只把插件状态目录
-        # 交给它写；拉起失败回退 root 并告警（FNMEDIA_SIDECAR_ROOT=1
-        # 可强制 root，排障用）。
+        # 交给它写；降权失败 fail-closed 拒绝启动，绝不静默回退 root
+        # （FNMEDIA_SIDECAR_ROOT=1 可显式强制 root，排障用）。
         spawn_kw: dict = {}
         self._deprivileged = False
         if (sys.platform != "win32" and os.geteuid() == 0
@@ -198,29 +228,27 @@ class Sidecar:
                                 os.chown(os.path.join(root_d, fn), 65534, 65534)
                             except OSError:
                                 pass
-                env["HOME"] = "/tmp"
-                env["TMPDIR"] = "/tmp"
                 spawn_kw = {"user": 65534, "group": 65534}
                 self._deprivileged = True
-            except OSError:
-                _log.warning("sidecar deprivilege prepare failed, run as root",
-                             exc_info=True)
-                spawn_kw = {}
+            except OSError as exc:
+                raise RuntimeError(
+                    "sidecar 降权准备失败，已拒绝以 root 运行第三方插件；"
+                    "确需排障可设 FNMEDIA_SIDECAR_ROOT=1") from exc
+        if sys.platform != "win32":
+            spawn_kw["preexec_fn"] = _apply_rlimits
+            spawn_kw["start_new_session"] = True
         try:
             self._proc = subprocess.Popen(
                 cmd, cwd=_ASSET, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE, text=True, bufsize=1, env=env,
                 encoding="utf-8", errors="replace", **spawn_kw)
-        except OSError:
-            if not spawn_kw:
-                raise
-            _log.warning("sidecar deprivileged spawn failed, fallback root",
-                         exc_info=True)
-            self._deprivileged = False
-            self._proc = subprocess.Popen(
-                cmd, cwd=_ASSET, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE, text=True, bufsize=1, env=env,
-                encoding="utf-8", errors="replace")
+        except OSError as exc:
+            if self._deprivileged:
+                self._deprivileged = False
+                raise RuntimeError(
+                    "sidecar 降权启动失败，已拒绝回退 root 运行第三方插件；"
+                    "确需排障可设 FNMEDIA_SIDECAR_ROOT=1") from exc
+            raise
         self._engine = engine
         # stderr 不再 DEVNULL：排空线程只留最后 20 行，崩溃时可查，写满也不阻塞。
         self._stderr_tail = sidecar_io.StderrTail(self._proc.stderr).start()
@@ -504,10 +532,9 @@ def _read_remote_registry() -> dict:
 
 
 def _write_remote_registry(reg: dict) -> None:
-    Path(_SUB_DIR).mkdir(parents=True, exist_ok=True)
-    tmp = Path(_SUB_REG).with_suffix(".tmp")
-    tmp.write_text(json.dumps(reg, ensure_ascii=False, indent=1), encoding="utf-8")
-    tmp.replace(Path(_SUB_REG))
+    # sidecar（nobody）工作目录内共享文件，须 0644（见 statejson 盘点）
+    statejson.atomic_write_json(_SUB_REG, reg, indent=1,
+                                mode=statejson.MODE_SHARED)
 
 
 def _script_path(key: str) -> str:

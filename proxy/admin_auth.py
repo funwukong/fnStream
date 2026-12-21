@@ -39,8 +39,9 @@ TOKEN_BYTES = 32
 # 常量时间比较处理（不因长度单独放行或拒绝，是否有效只看是否相等）。
 LEGACY_MIN_HEX_LEN = 16
 
-# 默认管理令牌（owner 2026-12-16 决定：鉴权别太麻烦）：首次/未设置时用它，
-# 登录后可在管理台自定义修改。它是公开的，页面会提示建议改自定义。
+# 历史公开默认令牌：仅用于识别存量配置（token_info 的 is_default）与
+# 保留，首次/未设置时使用默认令牌（见 config_stages），
+# 自定义令牌也不允许再设回这个公开值。
 DEFAULT_TOKEN = "fnstream"
 DEFAULT_GRACE_HOURS = 24
 DEFAULT_MAX_AGE_DAYS = 0  # 0 = 不按年龄强制过期

@@ -51,12 +51,14 @@ CATALOG_CAT_LABEL = {
     "jp_adult": "日韩成人", "domestic": "国产系列", "europe_adult": "欧美专区",
     "ai_adult": "AI成人短剧",
     "sports": "体育节目", "live": "直播视频", "kids": "少儿",
-"music": "音乐MV",
+    "opera": "戏曲", "music": "音乐MV",
 }
 
 _STANDALONE_PREFIX = "fnmedia-standalone:"
 _XLIB_LIB_PREFIX = "fnmedia-xlib:"
 _T4_GUID = hashlib.md5(b"fnmedia-t4-browse").hexdigest()
+# 与 hgdj.HGDJ_LIB_GUID 同式（此处不 import hgdj，避免循环依赖）。
+_HGDJ_GUID = "on" + hashlib.md5(b"fnv-hgdj-lib").hexdigest()[:30]
 
 # 库类型（固定/组开关）与 key 前缀
 K_CHART = "chart"        # 豆瓣真实榜单四库
@@ -65,6 +67,16 @@ K_STANDALONE = "standalone"
 K_XLIB = "xlib"
 K_T4 = "t4"
 K_HGDJ = "hgdj"          # 本 fork 扩展：红果短剧库
+
+# 限制级分类：子账号/未知身份默认不勾选、不可见（管理员默认全开；
+# 管理员可在账号 ACL 里显式勾选放行某个子账号）。
+RESTRICTED_CATS = frozenset(
+    {"adult", "jp_adult", "domestic", "europe_adult", "ai_adult"})
+
+
+def is_restricted_key(key: str) -> bool:
+    return (isinstance(key, str) and key.startswith("catalog:")
+            and key.split(":", 1)[1] in RESTRICTED_CATS)
 
 
 def standalone_guid(source_id: str) -> str:
@@ -85,6 +97,8 @@ def key_of_guid(guid: str) -> str | None:
         return None
     if guid == _T4_GUID:
         return K_T4
+    if guid == _HGDJ_GUID:
+        return K_HGDJ
     for cat, g in CHART_LIB_GUIDS.items():
         if g == guid:
             return make_key(K_CHART, cat)
@@ -321,13 +335,14 @@ class ViewerContext:
         if key in self.hidden:
             return False
         user = self.user
-        if not user or not user.get("known"):
-            return self.default_visible
-        if user.get("is_admin"):
+        if user and user.get("is_admin"):
             return True
+        if not user or not user.get("known"):
+            # 未知身份按子账号默认：一般库按默认开关，限制级不放行。
+            return self.default_visible and not is_restricted_key(key)
         allow = self.acl.get(user.get("guid", ""))
         if allow is None:
-            return self.default_visible
+            return self.default_visible and not is_restricted_key(key)
         return key in allow
 
     def can_see_any(self, keys) -> bool:

@@ -66,7 +66,7 @@ class ErrHeaderTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.src = (ROOT / "proxy" / "hls_race.py").read_text(encoding="utf-8")
+        cls.src = (ROOT / "proxy" / "hls_race.py").read_text(encoding="utf-8") + (ROOT / "proxy" / "seg_serve.py").read_text(encoding="utf-8") + (ROOT / "proxy" / "play_routes.py").read_text(encoding="utf-8")
 
     def test_helper_exists(self):
         self.assertIn("def _err_response(", self.src)
@@ -95,7 +95,7 @@ class ProbeAllSourcesTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.api = (ROOT / "proxy" / "admin_api.py").read_text(encoding="utf-8")
+        cls.api = (ROOT / "proxy" / "admin_source.py").read_text(encoding="utf-8")
         cls.probe = (ROOT / "proxy" / "source_probe.py").read_text(
             encoding="utf-8")
         cls.prov = (ROOT / "proxy" / "providers.py").read_text(

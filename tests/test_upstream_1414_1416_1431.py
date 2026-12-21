@@ -146,7 +146,7 @@ def test_seg_chain_carries_next_dec_params():
     assert segprefetch.put("mg1", url, 200, {}, b"x" * 200)
     hit = segprefetch.take("mg1", url)
     assert hit and hit[2] == b"x" * 200
-    assert segprefetch.take("mg1", url) is None  # 单次取用
+    assert segprefetch.take("mg1", url) is not None  # 多读共享，不弹出
     segprefetch.clear()
 
 

@@ -54,6 +54,6 @@ def test_host_hits_mirror_semantics():
 
 
 def test_mirror_config_validation():
-    src = (ROOT / "proxy" / "admin_api.py").read_text(encoding="utf-8")
+    src = (ROOT / "proxy" / "admin_config.py").read_text(encoding="utf-8")
     assert '"poster_mirror_hosts"' in src
     assert "://\" not in src" in src.replace("'", '"') or '://' in src

@@ -15,6 +15,16 @@ import pytest
 import chartbind
 import linepredict
 import app as appmod
+
+def _all_paths(rs):
+    out = set()
+    for r in rs:
+        if getattr(r, "path", None):
+            out.add(r.path)
+        sub = getattr(r, "original_router", None)
+        if sub is not None:
+            out |= _all_paths(sub.routes)
+    return out
 from admin_requests import post_admin
 from config import config
 
@@ -142,7 +152,7 @@ def test_config_defaults():
 # ---------------- 管理端点 ----------------
 
 def test_linepredict_routes_registered():
-    paths = {getattr(r, "path", "") for r in appmod.app.routes}
+    paths = _all_paths(appmod.app.routes)
     for p in ("/v/api/ext/linepredict", "/v/api/ext/linepredict/config",
               "/v/api/ext/linepredict/reset"):
         assert p in paths, f"missing route {p}"

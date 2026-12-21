@@ -28,6 +28,7 @@ import app as appmod
 from admin_requests import post_admin
 import config as config_mod
 import hls_race as racemod
+import resolve_line as resolvmod
 
 
 @pytest.fixture(autouse=True)
@@ -80,7 +81,7 @@ def test_manual_direct_returns_picked_without_probe_or_race(monkeypatch):
     """开关开：手动选线直接返回该线，不探活、不竞速。"""
     _patch_switch(monkeypatch, True)
     probe = AsyncMock(return_value=True)
-    monkeypatch.setattr(racemod, "_probe_target", probe)
+    monkeypatch.setattr(resolvmod, "_probe_target", probe)
     race_calls, fake_race = _counting_race(
         {"line": "竞速胜者", "url": "http://x/y.m3u8"})
     monkeypatch.setattr(appmod, "_race_fastest", fake_race)
@@ -99,7 +100,7 @@ def test_manual_known_bad_fails_over_to_available(monkeypatch):
     racemod._mark_line_bad(picked)
     assert racemod._line_is_bad(picked) is True
     probe = AsyncMock(return_value=True)
-    monkeypatch.setattr(racemod, "_probe_target", probe)
+    monkeypatch.setattr(resolvmod, "_probe_target", probe)
     race_calls, fake_race = _counting_race(
         {"line": "竞速胜者", "url": "http://x/y.m3u8"})
     monkeypatch.setattr(appmod, "_race_fastest", fake_race)
@@ -109,7 +110,7 @@ def test_manual_known_bad_fails_over_to_available(monkeypatch):
     async def _find(p, request, skip_current=False):
         return alt
 
-    monkeypatch.setattr(racemod, "_find_playable", _find)
+    monkeypatch.setattr(resolvmod, "_find_playable", _find)
     out = asyncio.run(appmod._ensure_playable(picked, None, auto=False))
     assert out is alt
     assert probe.call_count == 0
@@ -125,7 +126,7 @@ def test_manual_known_bad_no_alternative_returns_picked(monkeypatch):
     async def _find_none(p, request, skip_current=False):
         return None
 
-    monkeypatch.setattr(racemod, "_find_playable", _find_none)
+    monkeypatch.setattr(resolvmod, "_find_playable", _find_none)
     out = asyncio.run(appmod._ensure_playable(picked, None, auto=False))
     assert out is picked
 
@@ -136,7 +137,7 @@ def test_switch_off_probes_current_line(monkeypatch):
     """开关关：手动选线先探当前线，探活成功直接返回该线。"""
     _patch_switch(monkeypatch, False)
     probe = AsyncMock(return_value=True)
-    monkeypatch.setattr(racemod, "_probe_target", probe)
+    monkeypatch.setattr(resolvmod, "_probe_target", probe)
     race_calls, fake_race = _counting_race(
         {"line": "竞速胜者", "url": "http://x/y.m3u8"})
     monkeypatch.setattr(appmod, "_race_fastest", fake_race)
@@ -151,14 +152,14 @@ def test_switch_off_probe_fail_fails_over(monkeypatch):
     """开关关：探活失败 → 记坏线 → 故障切换到可用线（旧行为）。"""
     _patch_switch(monkeypatch, False)
     probe = AsyncMock(return_value=False)
-    monkeypatch.setattr(racemod, "_probe_target", probe)
+    monkeypatch.setattr(resolvmod, "_probe_target", probe)
     alt = {"online_guid": "og", "index": 0, "line": "暴风线",
            "title": "测试片", "url": "https://y.test/m.m3u8"}
 
     async def _find(p, request, skip_current=False):
         return alt
 
-    monkeypatch.setattr(racemod, "_find_playable", _find)
+    monkeypatch.setattr(resolvmod, "_find_playable", _find)
     picked = _picked()
     out = asyncio.run(appmod._ensure_playable(picked, None, auto=False))
     assert out is alt
@@ -175,7 +176,7 @@ def test_auto_path_still_races_with_switch_on(monkeypatch):
     race_calls, fake_race = _counting_race(winner)
     monkeypatch.setattr(appmod, "_race_fastest", fake_race)
     probe = AsyncMock(return_value=True)
-    monkeypatch.setattr(racemod, "_probe_target", probe)
+    monkeypatch.setattr(resolvmod, "_probe_target", probe)
     picked = _picked()
     out = asyncio.run(appmod._ensure_playable(picked, None, auto=True))
     assert out is winner
@@ -190,7 +191,7 @@ def test_auto_path_race_all_fail_falls_back_to_probe(monkeypatch):
     race_calls, fake_race = _counting_race(None)
     monkeypatch.setattr(appmod, "_race_fastest", fake_race)
     probe = AsyncMock(return_value=True)
-    monkeypatch.setattr(racemod, "_probe_target", probe)
+    monkeypatch.setattr(resolvmod, "_probe_target", probe)
     picked = _picked()
     out = asyncio.run(appmod._ensure_playable(picked, None, auto=True))
     assert out is picked

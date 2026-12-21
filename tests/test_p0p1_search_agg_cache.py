@@ -99,6 +99,9 @@ class AggCacheTests(unittest.IsolatedAsyncioTestCase):
             (appmod, "t4_service", t4_service.T4Service(self.store, self.config)),
             (appmod, "t4_media", t4_media.T4Media()),
             (appmod, "_schedule_routes_refresh", lambda: None),
+            # search_rank 会滤掉与关键词不相关的标题（独立测试覆盖）；
+            # 本文件测聚合缓存/路由，隔离排序层。
+            (appmod, "_rank_briefs", lambda briefs, kw: briefs),
         ]:
             item = patch.object(module, name, value)
             item.start()

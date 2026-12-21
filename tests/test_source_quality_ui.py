@@ -11,7 +11,7 @@ import catalog  # noqa: E402
 
 
 def test_sort_mode_and_order_whitelisted():
-    src = (ROOT / "proxy" / "admin_api.py").read_text(encoding="utf-8")
+    src = (ROOT / "proxy" / "admin_config.py").read_text(encoding="utf-8")
     assert '"source_sort_mode"' in src
     assert '"source_user_order"' in src
     # 校验：非法 mode 回落 auto；user order 只保留已知源 id
@@ -20,8 +20,9 @@ def test_sort_mode_and_order_whitelisted():
 
 
 def test_source_quality_endpoint_exists():
-    src = (ROOT / "proxy" / "admin_api.py").read_text(encoding="utf-8")
-    assert '@admin_router.get("/v/api/ext/source-quality")' in src
+    # 阶段 3 后状态域在 admin_status.py
+    src = (ROOT / "proxy" / "admin_status.py").read_text(encoding="utf-8")
+    assert '@router.get("/v/api/ext/source-quality")' in src
     # 标签映射齐全
     for label in ("流畅", "偶发卡顿", "易失效", "未知", "可用"):
         assert f'"{label}"' in src
@@ -30,7 +31,7 @@ def test_source_quality_endpoint_exists():
 
 
 def test_user_sort_wired_in_aggregate():
-    src = (ROOT / "proxy" / "app.py").read_text(encoding="utf-8")
+    src = (ROOT / "proxy" / "aggregate_search.py").read_text(encoding="utf-8")
     assert 'config.read("source_sort_mode", "auto") == "user"' in src
     assert "user_order.get(g[\"rep\"].provider)" in src
     # user 模式下未列出的源用大序号兜底（排后）

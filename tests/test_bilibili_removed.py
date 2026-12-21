@@ -63,10 +63,10 @@ class CommonEnhancementsKeptTests(unittest.TestCase):
 
     def setUp(self):
         self.play = (PROXY / "play_proxy.py").read_text(encoding="utf-8")
-        self.app = (PROXY / "app.py").read_text(encoding="utf-8")
-        self.hls = (PROXY / "hls_race.py").read_text(encoding="utf-8")
+        self.app = (PROXY / "app.py").read_text(encoding="utf-8") + (PROXY / "app_lifespan.py").read_text(encoding="utf-8")
+        self.hls = (PROXY / "hls_race.py").read_text(encoding="utf-8") + (PROXY / "line_state.py").read_text(encoding="utf-8") + (PROXY / "probe.py").read_text(encoding="utf-8") + (PROXY / "playlist_build.py").read_text(encoding="utf-8") + (PROXY / "resolve_line.py").read_text(encoding="utf-8") + (PROXY / "play_routes.py").read_text(encoding="utf-8") + (PROXY / "seg_serve.py").read_text(encoding="utf-8")
         self.ui = (PROXY / "assets" / "admin.html").read_text(encoding="utf-8")
-        self.api = (PROXY / "admin_api.py").read_text(encoding="utf-8")
+        self.api = (PROXY / "admin_api.py").read_text(encoding="utf-8") + (PROXY / "admin_config.py").read_text(encoding="utf-8") + (PROXY / "admin_pan.py").read_text(encoding="utf-8")
         self.cfg = (PROXY / "config.py").read_text(encoding="utf-8")
 
     # —— 网盘 ——

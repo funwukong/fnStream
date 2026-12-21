@@ -18,6 +18,7 @@ import json
 import threading
 import time
 from pathlib import Path
+import statejson
 
 try:
     from fnlog import get_logger
@@ -72,7 +73,7 @@ class ChartBindStore:
                         str(k): v for k, v in data.items()
                         if isinstance(v, dict) and v.get("brief")
                     }
-            except Exception:
+            except (OSError, ValueError, TypeError, AttributeError):
                 _log.debug("load failed", exc_info=True)
                 self._data = {}
             self._bytes = sum(_entry_bytes(v)
@@ -90,18 +91,15 @@ class ChartBindStore:
                 self._dirty = True
                 self._schedule_flush_locked()
 
-    def _persist_locked(self) -> None:
+    def _persist_locked(self) -> bool:
         try:
-            STATE.parent.mkdir(parents=True, exist_ok=True)
-            tmp = STATE.with_suffix(".tmp")
             payload = {"updated_at": time.time(), "bindings": self._data}
-            tmp.write_text(
-                json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
-                encoding="utf-8")
-            tmp.replace(STATE)
-        except Exception:
-            _log.debug("_persist_locked failed", exc_info=True)
-            pass
+            statejson.atomic_write_json(STATE, payload,
+                                        separators=(",", ":"))
+            return True
+        except (OSError, TypeError, ValueError):
+            _log.warning("chartbind persist failed", exc_info=True)
+            return False
 
     def _schedule_flush_locked(self) -> None:
         # P2-20：_flush_at 是死变量（除赋值外无任何读取），已有计时器时
@@ -118,8 +116,10 @@ class ChartBindStore:
                 self._flusher = None
                 if not self._dirty:
                     return
-                self._persist_locked()
-                self._dirty = False
+                if self._persist_locked():
+                    self._dirty = False
+                # 落盘失败保留 _dirty，下轮计时器重试（原无条件清
+                # 脏标记，失败即丢且不重试，复核确证）
             # 顺延期间又变脏：再起一轮
             with self._lock:
                 if self._dirty:
@@ -132,8 +132,7 @@ class ChartBindStore:
 
     def flush(self) -> None:
         with self._lock:
-            if self._dirty:
-                self._persist_locked()
+            if self._dirty and self._persist_locked():
                 self._dirty = False
 
     # ---------- 读写 ----------

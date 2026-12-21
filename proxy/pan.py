@@ -30,6 +30,7 @@ import time
 import uuid
 
 import httpx
+import statejson
 
 try:
     from fnlog import get_logger
@@ -131,16 +132,8 @@ def _load() -> dict:
 
 
 def _save(st: dict) -> None:
-    os.makedirs(os.path.dirname(_STATE_PATH), exist_ok=True)
-    tmp = _STATE_PATH + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(st, f, ensure_ascii=False)
-    os.replace(tmp, _STATE_PATH)
-    try:
-        os.chmod(_STATE_PATH, 0o600)
-    except Exception:
-        _log.debug("_save failed", exc_info=True)
-        pass
+    # 含网盘凭据：0600 写前定权（此前 replace 后 chmod 有竞态窗口）
+    statejson.atomic_write_json(_STATE_PATH, st)
 
 
 # __puus（取链/CDN checkplay 必需，约 3 小时过期）：网页扫码/复制的 cookie 常
@@ -771,7 +764,8 @@ def _created_ts(item: dict, now: int | None = None) -> int | None:
                 try:
                     ts = _dt.datetime.fromisoformat(
                         s.replace("Z", "+00:00")).timestamp()
-                except Exception:
+                except (ValueError, TypeError, OverflowError, AttributeError,
+                        OSError):
                     _log.debug("_created_ts failed", exc_info=True)
                     continue
         else:

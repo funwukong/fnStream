@@ -10,6 +10,7 @@ import logging
 import os
 import time
 import httpx
+import statejson
 
 _log = logging.getLogger("fnmedia")
 _PRIVATE_CONF = os.path.join(os.path.dirname(os.path.abspath(__file__)), "catvod.local.json")
@@ -34,10 +35,8 @@ XIAOYA = {
 }
 
 def _save_private(data: dict):
-    tmp = _PRIVATE_CONF + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(data, fh, ensure_ascii=False, indent=1)
-    os.replace(tmp, _PRIVATE_CONF)
+    # 含小雅密码：0600 写前定权（此前默认 0644）
+    statejson.atomic_write_json(_PRIVATE_CONF, data, indent=1)
 
 def private_status() -> dict:
     return {"available": available(), "server": XIAOYA["server"],

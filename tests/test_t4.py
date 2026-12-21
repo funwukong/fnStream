@@ -325,7 +325,9 @@ class T4StateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls[-1]["flag"], "B")
         self.assertEqual(result.headers, {"Cookie": "runtime-secret"})
         self.store.flush()
-        state = storemod._STATE.read_text(encoding="utf-8")
+        import titles_db
+        state = "".join(b for _, b, _ in
+                        titles_db.load_all(self.store._db_path()))
         self.assertNotIn("runtime-secret", state)
         self.assertNotIn("secret=runtime", state)
 

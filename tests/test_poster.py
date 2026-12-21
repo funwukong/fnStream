@@ -167,10 +167,10 @@ def test_poster_mirror_and_global_limits(monkeypatch):
 
     monkeypatch.setattr(appmod, "_poster_get_retry", fetch)
     asyncio.run(run())
-    # 单层信号量：全局 24 + 单 host 8（2026-12-16 日志优化：一页同 host
-    # 40~57 张时旧 4/12 排队 2s 占位是 2s 簇主因）
-    assert peaks.pop("all") == 24
-    assert len(peaks) == 6 and max(peaks.values()) == 8
+    # 单层信号量：全局 12 + 单 host 4（2026-12-20 真机日志：24/8 与
+    # 深翻/探活叠加把事件循环占满、探活连败，收回 12/4）
+    assert peaks.pop("all") == 12
+    assert len(peaks) == 6 and max(peaks.values()) == 4
 
 
 def test_poster_cooldown_is_short_and_host_local(monkeypatch):
@@ -436,8 +436,8 @@ def test_poster_budget_and_cache_constants():
     assert appmod._POSTER_DEADLINE_S == 4.0
     assert appmod._POSTER_PER_TRY_TIMEOUT_S == 3.0
     assert poster_proxy._POSTER_QUEUE_WAIT_S == 1.2
-    assert poster_proxy._POSTER_GLOBAL_LIMIT == 24
-    assert poster_proxy._POSTER_HOST_LIMIT == 8
+    assert poster_proxy._POSTER_GLOBAL_LIMIT == 12
+    assert poster_proxy._POSTER_HOST_LIMIT == 4
     assert poster_proxy._POSTER_SLOW_S == 3.0
     assert poster_proxy._POSTER_OK_MAX_ITEMS == 2048
     assert poster_proxy._POSTER_DISK_MAX_BYTES_DEFAULT == 512 * 1024 * 1024
@@ -512,9 +512,9 @@ def test_poster_queue_wait_over_limit_returns_placeholder(monkeypatch):
             return _Resp()
 
         tasks = [asyncio.create_task(queue.upstream("img.test", blocking))
-                 for _ in range(8)]  # 占满单 host 8（2026-12-16 日志优化）
+                 for _ in range(4)]  # 占满单 host 4
         await asyncio.sleep(0.05)
-        assert len(started) == 8
+        assert len(started) == 4
         called = []
 
         async def fetch():

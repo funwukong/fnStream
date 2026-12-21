@@ -58,7 +58,16 @@ def _fresh_env(tmp_path, monkeypatch, sources=None):
 # ---------------- 路由注册 ----------------
 
 def test_gaps_routes_registered():
-    paths = {getattr(r, "path", "") for r in appmod.app.routes}
+    def _paths(rs):
+        out = set()
+        for r in rs:
+            if getattr(r, "path", None):
+                out.add(r.path)
+            sub = getattr(r, "original_router", None)
+            if sub is not None:
+                out |= _paths(sub.routes)
+        return out
+    paths = _paths(appmod.app.routes)
     for p in ("/v/api/ext/cache", "/v/api/ext/cache/clear",
               "/v/api/ext/titles-cache", "/v/api/ext/titles-cache/clear",
               "/v/api/ext/source/export", "/v/api/ext/source/import-file",
@@ -250,10 +259,13 @@ def test_source_import_file_add_skip_noncms(tmp_path, monkeypatch):
     with TestClient(appmod.app, raise_server_exceptions=False) as cli:
         r = post_admin(cli, "/v/api/ext/source/import-file", json=payload)
         assert r.status_code == 200
+        _meta0 = {"pinned": 0, "tags": 0, "tag_count": 0, "user_order": 0,
+                  "priority": 0, "sort_mode": None}
         assert r.json()["data"] == {"added": 1, "skipped": 1,
                                      "ignored_noncms": 2,
                                      "idj": {"added": 0, "added_names": [],
-                                              "candidates": 0, "updated": 0}}
+                                              "candidates": 0, "updated": 0},
+                                     "meta": _meta0, "source_meta": _meta0}
         names = [s["name"] for s in appmod.config.all_sources()
                  if s["id"] == configmod.Config.make_custom_id(CMS_B["api"])]
         assert names == ["乙站"]

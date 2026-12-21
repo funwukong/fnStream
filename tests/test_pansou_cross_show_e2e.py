@@ -153,6 +153,12 @@ class CrossShowPanSouTests(unittest.TestCase):
            side_effect=lambda *a, **k: real_client(
                *a, transport=httpx.MockTransport(_handle), **k))
         _patch("pansou._pan_module", side_effect=lambda key: FakePan())
+        # 网盘线现在要求已填 PanSou 实例地址才挂线（默认留空不提供），
+        # 本用例测切线时序，显式给假实例地址。
+        _patch("pansou._pansou_cfg",
+               side_effect=lambda k, d: {"pansou_enabled": True,
+                                         "pansou_url": "https://pansou.test"}
+               .get(k, d))
         _patch("pansou._pansou_search", return_value=[])
 
         client = real_client(transport=httpx.ASGITransport(app=appmod.app),

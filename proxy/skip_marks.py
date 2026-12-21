@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 
 import history as _history
+import statejson
 
 _STATE = Path(__file__).resolve().parent.parent / "state" / "skip_marks.json"
 _LOCK = threading.RLock()
@@ -42,11 +43,7 @@ def _load() -> dict:
 
 
 def _save(users: dict) -> None:
-    _STATE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = _STATE.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps({"users": users}, ensure_ascii=False, indent=1),
-                   encoding="utf-8")
-    tmp.replace(_STATE)
+    statejson.atomic_write_json(_STATE, {"users": users}, indent=1)
 
 
 def _num(value, default=0) -> int:

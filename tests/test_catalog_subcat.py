@@ -20,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "proxy"))
 
 import app as appmod
 import catalog as catalog_mod
+import catalog_dense as densemod
 import store as storemod
 
 
@@ -169,6 +170,7 @@ def test_load_page_genre_hits_only_matching_leaf_and_backfills_pagecount():
         return [{"guid": "g1", "title": "片", "catalog_cat": base_cat}]
 
     with patch.object(catalog_mod, "_fetch_category_page", fake_fetch), \
+    patch.object(densemod, "_fetch_category_page", fake_fetch), \
             patch.object(cat, "_source_by_id", lambda sid: {"id": sid}), \
             patch.object(cat, "_briefs_from_vods", fake_briefs), \
             patch.object(catalog_mod.netutil, "async_client", _client_cm), \

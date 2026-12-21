@@ -19,6 +19,7 @@ import urllib.parse
 import httpx
 
 from fastapi import APIRouter, Request, Response
+from starlette.requests import ClientDisconnect
 from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
 
 from fnlog import get_logger
@@ -30,6 +31,26 @@ ONLINE_PREFIX = "/v/media/online"
 
 play_router = APIRouter()
 
+
+async def _json_body(request: Request) -> dict:
+    """请求体 JSON 解析统一入口：坏 JSON、非 dict、客户端在
+    body 收完前断开（ClientDisconnect，宽捕获收窄后曾冒泡到
+    中间件打误导 warning，复核确证）一律回 {}，调用方按
+    guid 为空走透传/兜底，与旧宽捕获语义一致。"""
+    try:
+        raw = await request.body()
+        body = json.loads(raw or b"{}")
+    except AttributeError:
+        try:
+            body = await request.json()
+        except (ValueError, TypeError, AttributeError, ClientDisconnect):
+            _log.debug("json body parse failed", exc_info=True)
+            return {}
+    except (ValueError, TypeError, ClientDisconnect):
+        _log.debug("json body parse failed", exc_info=True)
+        return {}
+    return body if isinstance(body, dict) else {}
+
 @play_router.get("/v/api/v1/stream/list/{guid}")
 async def stream_list(guid: str, request: Request):
     from app import _stream_list_impl  # noqa: E402 延迟导入：避免与 app.py 循环导入
@@ -39,10 +60,7 @@ async def stream_list(guid: str, request: Request):
 @play_router.post("/v/api/v1/stream/list")
 async def stream_list_post(request: Request):
     from app import _stream_list_impl, forward_upstream  # noqa: E402 延迟导入：避免与 app.py 循环导入
-    try:
-        body = await request.json()
-    except ValueError:
-        body = {}
+    body = await _json_body(request)
     guid = str(body.get("guid") or body.get("item_guid") or "")
     if not guid:
         return await forward_upstream(request)
@@ -388,11 +406,7 @@ def _mark_extra(guid: str) -> dict:
 @play_router.put("/v/api/v1/item/favorite")
 async def item_favorite_add(request: Request):
     from app import _is_online_item_guid, _mark_extra, _normalize_history_guid, forward_upstream, marks  # noqa: E402 延迟导入：避免与 app.py 循环导入
-    try:
-        body = json.loads(await request.body() or b"{}")
-    except Exception:
-        _log.debug("item_favorite_add failed", exc_info=True)
-        body = {}
+    body = await _json_body(request)
     guid = _normalize_history_guid(
         (body.get("guid") or body.get("item_guid") or "").strip())
     if not _is_online_item_guid(guid):
@@ -404,11 +418,7 @@ async def item_favorite_add(request: Request):
 @play_router.delete("/v/api/v1/item/favorite")
 async def item_favorite_del(request: Request):
     from app import _is_online_item_guid, _normalize_history_guid, forward_upstream, marks  # noqa: E402 延迟导入：避免与 app.py 循环导入
-    try:
-        body = json.loads(await request.body() or b"{}")
-    except Exception:
-        _log.debug("item_favorite_del failed", exc_info=True)
-        body = {}
+    body = await _json_body(request)
     guid = _normalize_history_guid(
         (body.get("guid") or body.get("item_guid") or "").strip())
     if not _is_online_item_guid(guid):
@@ -420,11 +430,7 @@ async def item_favorite_del(request: Request):
 @play_router.post("/v/api/v1/item/watched")
 async def item_watched_set(request: Request):
     from app import _is_online_item_guid, _mark_extra, _normalize_history_guid, forward_upstream, marks  # noqa: E402 延迟导入：避免与 app.py 循环导入
-    try:
-        body = json.loads(await request.body() or b"{}")
-    except Exception:
-        _log.debug("item_watched_set failed", exc_info=True)
-        body = {}
+    body = await _json_body(request)
     guid = _normalize_history_guid(
         (body.get("guid") or body.get("item_guid") or "").strip())
     # 允许显式取消（watched=0/is_watched=0）
@@ -445,11 +451,7 @@ async def item_watched_set(request: Request):
 @play_router.delete("/v/api/v1/item/watched")
 async def item_watched_del(request: Request):
     from app import _is_online_item_guid, _normalize_history_guid, forward_upstream, marks  # noqa: E402 延迟导入：避免与 app.py 循环导入
-    try:
-        body = json.loads(await request.body() or b"{}")
-    except Exception:
-        _log.debug("item_watched_del failed", exc_info=True)
-        body = {}
+    body = await _json_body(request)
     guid = _normalize_history_guid(
         (body.get("guid") or body.get("item_guid") or "").strip())
     if not _is_online_item_guid(guid):
@@ -530,15 +532,11 @@ def _favorite_card(rec: dict) -> dict | None:
 async def favorite_list(request: Request):
     """收藏夹：合并官方本地收藏与本插件在线收藏，统一分页。"""
     from app import _client_of, _favorite_card, _favorite_viewable, _viewer_ctx, clientmod, forward_upstream, marks  # noqa: E402 延迟导入：避免与 app.py 循环导入
-    try:
-        body = json.loads(await request.body() or b"{}")
-    except Exception:
-        _log.debug("favorite_list failed", exc_info=True)
-        body = {}
+    body = await _json_body(request)
     local = await forward_upstream(request)
     try:
         ldata = json.loads(local.body)
-    except Exception:
+    except (ValueError, TypeError, AttributeError):
         _log.debug("favorite_list failed", exc_info=True)
         return local
     if not isinstance(ldata, dict):
@@ -669,7 +667,7 @@ def _online_play_info(guid: str, request: Request) -> dict | None:
 async def play_info(request: Request):
     from app import _CHART_DETAIL_WAIT, _PENDING_MEDIA_CHART, _attach_play_duration, _chart_key_open, _client_of, _denied_lib_response, _diag_play_info, _load_t4_detail, _mirror_item_ts, _online_guid_viewable, _online_play_info, _parse_line_item_guid, _pick_episode, _viewer_ctx, _vod_play_info, _warm_playlist, _xlib_on, _xlib_play_info, chart_cache, clientmod, forward_upstream, hgdj_enabled, hgdjmod, history, inj, media_guid, start_resolve_chart, store, video_guid  # noqa: E402 延迟导入：避免与 app.py 循环导入
     import json
-    body = json.loads(await request.body() or b"{}")
+    body = await _json_body(request)
     guid = body.get("item_guid", "")
     client = _client_of(request)
     # P0-3：已知在线标题但打不开任一归属库时直接 -6，不再往下走取流。
@@ -845,10 +843,7 @@ async def play_set_config_by_item(request: Request):
     play_config.skip_opening / skip_ending（秒），并通过本接口写回。）
     """
     from app import _skip_mark_guid  # noqa: E402 延迟导入：避免与 app.py 循环导入
-    try:
-        body = await request.json()
-    except (ValueError, TypeError):
-        body = {}
+    body = await _json_body(request)
     guid = _skip_mark_guid(
         str(body.get("guid") or body.get("parent_guid") or ""))
     if not guid:
@@ -1099,7 +1094,7 @@ def _t4_selected_target(mg: str, target: dict, selection, request: Request) -> d
 async def stream_post(request: Request):
     from app import T4_STREAM_READY_BUDGET, _XLIB_EP_MAP, _chart_key_open, _client_of, _denied_lib_response, _instant_stream_response, _line_bitrate, _line_choices, _online_target_viewable, _qualities, _seeded_media_target, _t4_media_url, _t4_selected_target, _viewer_ctx, _xlib_on, _xlib_recover_media, _xlib_resolve_media, _xlib_stream_payload, chart_guid_by_media, ext_client, forward_upstream, inj, start_resolve_chart, store, t4, t4_media, t4_metadata, t4_service  # noqa: E402 延迟导入：避免与 app.py 循环导入
     import json
-    body = json.loads(await request.body() or b"{}")
+    body = await _json_body(request)
     mg = body.get("media_guid", "")
     # 红果 media_guid 不在 store：不接会透传官方报「没有访问权限」。
     from app import hgdj_enabled as _hg_on, hgdjmod as _hgmod  # noqa: E402
@@ -1291,6 +1286,12 @@ async def media_range(mg: str, request: Request):
     # 同样【不在此同步解析】（会卡 App 起播、像点了没反应）：先瞬时 302 到对应代理，
     # 由 preset/main、direct 内部在播放加载阶段解析，并有双向 302 兜底。
     _wrapper, is_hls = _guess_wrapper(target)
+    # iOS + MKV 等 AVPlayer 不认的容器：直达 direct 由其转封装 fMP4，
+    # 不先给 preset.m3u8 再 302 到播不了的容器。非 iOS/ffmpeg 缺失
+    # 时 should_divert 为 False，原路径零变化（见 ios_remux）。
+    import ios_remux as _remux
+    if is_hls and _remux.should_divert(_client_of(request).kind, target):
+        is_hls = False
     # 线路卡：auto=1 + 种子，不 pin line，起播仍走竞速（冻结）。
     if target.get("_line_seed"):
         q = urllib.parse.urlencode({"auto": "1", "seed_line": target["line"],
@@ -1346,7 +1347,7 @@ def _guess_wrapper(target: dict) -> tuple[str, bool]:
 async def play_play(request: Request):
     from app import PANSOU_LINE, _chart_key_open, _denied_lib_response, _guess_wrapper, _instant_play_response, _is_pansou_line_name, _line_choices, _line_of_bitrate, _online_target_viewable, _pansou_clear_user_pick, _pansou_manual_arm, _pansou_mark_real_play, _pansou_mark_user_pick, _pansou_switch_allowed, _seeded_media_target, _t4_play_response, _t4_selected_target, _viewer_ctx, _warm_playlist, chart_guid_by_media, _client_of, clientmod, forward_upstream, hgdj_enabled, hgdjmod, start_resolve_chart, store, t4, vg_for  # noqa: E402 延迟导入：避免与 app.py 循环导入
     import json
-    body = json.loads(await request.body() or b"{}")
+    body = await _json_body(request)
     mg = body.get("media_guid", "")
     # 原代码此函数未定义 client，HGDJ 分支引用会 NameError；拆分时补齐。
     client = _client_of(request)
@@ -1484,6 +1485,11 @@ async def play_play(request: Request):
     except Exception:
         _log.debug("pansou mark real play failed", exc_info=True)
     wrapper, is_hls = _guess_wrapper(target)
+    # iOS + MKV 等 AVPlayer 不认的容器：play_link 直给 direct 并标
+    # MP4，direct 内渐进转封装 fMP4。非 iOS/ffmpeg 缺失零变化。
+    import ios_remux as _remux
+    if is_hls and _remux.should_divert(client.kind, target):
+        wrapper, is_hls = "MP4", False
     # 线路卡起播：仍带 auto=1 走竞速；种子只经 seed_line 传递，不 pin line。
     # （冻结：上游 _fixed_line 式“去 auto + 固定线”不搬；见 _seeded_media_target。）
     if base_target.get("_line_seed"):
@@ -1554,7 +1560,7 @@ async def hgdj_media_proxy(series_guid: str, request: Request):
 @play_router.get(f"{ONLINE_PREFIX}/{{mg}}/direct")
 async def direct_proxy(mg: str, request: Request):
     """mp4 等非 HLS 直链代理：同源、带 Range 支持（播放器 seek）。"""
-    from app import _autofail_on, _await_pending_chart, _chart_key_open, _client_direct_only, _dduo_strip_referer, _denied_lib_response, _direct_to_placeholder, _ensure_playable, _find_playable, _mark_line_bad, _online_target_viewable, _probe_target, _resolve_if_needed, _safe_response_headers, _self_url, _viewer_ctx, _xlib_direct_redirect, _xlib_on, chart_guid_by_media, ext_client, store  # noqa: E402 延迟导入：避免与 app.py 循环导入
+    from app import _autofail_on, _await_pending_chart, _chart_key_open, _client_direct_only, _client_of, _dduo_strip_referer, _denied_lib_response, _direct_to_placeholder, _ensure_playable, _find_playable, _mark_line_bad, _online_target_viewable, _probe_target, _resolve_if_needed, _safe_response_headers, _self_url, _viewer_ctx, _xlib_direct_redirect, _xlib_on, chart_guid_by_media, ext_client, store  # noqa: E402 延迟导入：避免与 app.py 循环导入
     # >>> PRIVATE:CATVOD
     # 小雅分类媒体库：mg 固定为 xlib，真实目标由 query g（影片guid）+i（文件序）给出。
     # 必须走该同源端点，飞牛播放器才认可；内部换取网盘直链后 302，客户端直连 CDN。
@@ -1630,6 +1636,17 @@ async def direct_proxy(mg: str, request: Request):
         # 多多解出的 CDN 直链：外站 Referer 会 403
                 fwd.pop("Referer", None)
     # <<< PRIVATE:DDUO
+    # iOS 转封装：AVPlayer 不认 MKV 等容器，ffmpeg -c copy 渐进转
+    # fMP4 流式下发（不落盘不缓存）。仅 iOS + 不兼容容器 + 绝对
+    # http(s) 源（根相对自调用地址 ffmpeg 解析不了）才尝试；
+    # ffmpeg 缺失/并发满/首字节失败返回 None，落回下方原透传。
+    # Range 不透传给转封装流（生成流无字节范围语义，恒 200 全流）。
+    import ios_remux as _remux
+    if str(target.get("url") or "").startswith(("http://", "https://")) \
+            and _remux.needs_remux(_client_of(request).kind, src_url):
+        _remux_resp = await _remux.try_remux_response(src_url, fwd)
+        if _remux_resp is not None:
+            return _remux_resp
     if request.headers.get("range"):
         fwd["Range"] = request.headers["range"]
     try:
@@ -1827,11 +1844,7 @@ def _history_from_snapshot(rec: dict):
 async def play_record(request: Request):
     from app import _diag_record_canon_key, _history_snapshot, _record_item_guid, chart_cache, forward_upstream, history, resume_diagmod, store  # noqa: E402 延迟导入：避免与 app.py 循环导入
     import json
-    try:
-        body = json.loads(await request.body() or b"{}")
-    except Exception:
-        _log.debug("play_record failed", exc_info=True)
-        body = {}
+    body = await _json_body(request)
     ig = body.get("item_guid", "")
     raw_guid = ig
     body["item_guid"] = _record_item_guid(body)
@@ -1898,7 +1911,7 @@ async def play_record_delete(request: Request):
                 ids = g if isinstance(g, list) else ([g] if g else [])
             elif isinstance(j, list):
                 ids = [x.get("item_guid") if isinstance(x, dict) else x for x in j]
-    except Exception:
+    except ValueError:
         _log.debug("play_record_delete failed", exc_info=True)
         ids = []
     ids = [_normalize_history_guid(g) for g in ids
@@ -1917,7 +1930,7 @@ async def play_list(request: Request):
     try:
         import json
         data = json.loads(upstream.body)
-    except Exception:
+    except (ValueError, TypeError, AttributeError):
         _log.debug("play_list failed", exc_info=True)
         return upstream
     local_items = data.get("data") if isinstance(data, dict) else None
@@ -1979,11 +1992,7 @@ async def play_list(request: Request):
 async def media_p(request: Request):
     from app import _line_choices, _line_of_bitrate, _t4_selected_target, ext_client, forward_upstream, t4, t4_media, t4_service  # noqa: E402 延迟导入：避免与 app.py 循环导入
     import json
-    try:
-        body = json.loads(await request.body() or b"{}")
-    except Exception:
-        _log.debug("media_p failed", exc_info=True)
-        body = {}
+    body = await _json_body(request)
     link = body.get("playLink", "")
     try:
         parsed = urllib.parse.urlsplit(link) if isinstance(link, str) else None
@@ -2512,8 +2521,6 @@ async def _resolve_drpy(picked: dict) -> bool:
         _log.debug("_resolve_drpy failed", exc_info=True)
         return False
 # <<< PRIVATE:DRPY
-
-
 # idj1 插件源播放解析
 def _idj_source_for(picked: dict) -> dict | None:
     from app import config  # noqa: E402
