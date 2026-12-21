@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "proxy"))
 
 import adfilter
 import app as appmod
+import app_utils
 import catalog as catalogmod
 import catalog_dense as densemod
 import chartbind
@@ -315,7 +316,7 @@ class DnsCacheTests(unittest.TestCase):
     def test_full_evicts_oldest_half_not_clear(self):
         appmod._dns_cache.clear()
         self.addCleanup(appmod._dns_cache.clear)
-        with patch.object(appmod, "_real_getaddrinfo",
+        with patch.object(app_utils, "_real_getaddrinfo", return_value=[("fake",)]), patch.object(appmod, "_real_getaddrinfo",
                           return_value=[("fake",)]):
             for i in range(3000):
                 appmod._cached_getaddrinfo(f"h{i}.test", 80)
