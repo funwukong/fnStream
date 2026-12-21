@@ -40,7 +40,9 @@ def test_state_json_all_corrupt_returns_empty(tmp_path):
 
 def test_warn_sampled_first_and_suppressed(caplog):
     fnlog._WARN_SAMPLED.clear()
+    caplog.clear()
     log = fnlog.get_logger("test-batch1")
+    log.propagate = True
     with caplog.at_level("WARNING", logger="fnmedia.test-batch1"):
         fnlog.warn_sampled(log, "k1", "降级 %s", "a")
         fnlog.warn_sampled(log, "k1", "降级 %s", "b")
