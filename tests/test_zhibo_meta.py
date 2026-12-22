@@ -20,6 +20,7 @@ _KEYS = ("zhibo_enabled", "zhibo_hide_dead", "zhibo_subscriptions",
 @pytest.fixture(autouse=True)
 def _fresh(tmp_path, monkeypatch):
     monkeypatch.setenv("FNM_STATE_DIR", str(tmp_path))
+         monkeypatch.setattr(zhibo, "_schedule_meta_refresh", lambda: None)
     zhibo._reset_for_test()
     import copy
     snap = {k: copy.deepcopy(config.read(k)) for k in _KEYS}
