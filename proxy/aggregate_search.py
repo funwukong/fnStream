@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import time
 
 from fastapi import Request
@@ -140,13 +139,115 @@ t4_browser = _AppProxy("t4_browser")
 
 _AGG_BYTES_TOTAL = 0
 
+# 字节估算的硬上限：json.dumps 对深嵌套结构在 Python 3.11 会
+# RecursionError（CI test_agg_entry_bytes_bounded），且全量序列化
+# 本身无界。改显式栈迭代估算，深度/节点/字节任一超限即提前返回，
+# 正常 brief（深度个位数、节点数百）估算值与原 json 长度基本一致。
+_AGG_EST_MAX_DEPTH = 64
+_AGG_EST_MAX_NODES = 20000
+_AGG_EST_MAX_BYTES = 4 * 1024 * 1024
+# 单容器子项超此数只采样前 _AGG_EST_SAMPLE 个外推，避免展开本身无界
+_AGG_EST_MAX_CHILDREN = 2048
+_AGG_EST_SAMPLE = 256
+
+
+def _agg_est_scalar_bytes(obj) -> int:
+    """标量的 JSON 长度估算；不可序列化类型抛 TypeError（同 json）。"""
+    if obj is None:
+        return 4
+    if obj is True:
+        return 4
+    if obj is False:
+        return 5
+    if isinstance(obj, str):
+        # ensure_ascii=False 语义：按字符数计，引号/反斜杠转义各 +1；
+        # 超长字符串不扫描转义（反正已超字节上限，调用方立即返回）
+        if len(obj) > _AGG_EST_MAX_BYTES:
+            return len(obj) + 2
+        return len(obj) + 2 + obj.count('"') + obj.count("\\")
+    if isinstance(obj, int):
+        # 不做 str() 转换（超大 int 在 3.11 有位数上限会抛错且慢）
+        return max(1, int(obj.bit_length() * 0.30103) + 1) + (obj < 0)
+    if isinstance(obj, float):
+        return len(repr(obj))
+    raise TypeError(f"not JSON serializable: {type(obj).__name__}")
+
+
+def _agg_est_bytes(obj) -> int:
+    """有界迭代估算 obj 的 JSON 长度（显式栈，不递归）。
+
+    超深度：该子树按 64 占位截断；单容器子项过多：采样外推；
+    超节点：按已访问均值外推栈中剩余节点；超字节：立即返回
+    当前值。循环引用抛 ValueError、不可序列化类型抛 TypeError，
+    与原 json.dumps 失败语义一致。
+    """
+    total = 0
+    visited = 0
+    path: set[int] = set()  # 当前路径上的容器 id，查循环引用
+    # 栈元素 (obj, depth, kind, scale)：kind 0=节点 1=exit（移出
+    # path）2=采样外推（scale=(剩余子项数, 采样数, 采样前 total)）
+    stack = [(obj, 0, 0, None)]
+    while stack:
+        cur, depth, kind, scale = stack.pop()
+        if kind == 1:
+            path.discard(id(cur))
+            continue
+        if kind == 2:
+            remaining, sampled, base = scale
+            total += (total - base) * remaining // sampled
+            if total > _AGG_EST_MAX_BYTES:
+                return total
+            continue
+        visited += 1
+        if visited > _AGG_EST_MAX_NODES:
+            avg = total / max(1, visited - 1)
+            pending = sum(1 for item in stack if item[2] == 0)
+            return int(total + avg * pending) + 64
+        if isinstance(cur, (dict, list, tuple)):
+            if depth > _AGG_EST_MAX_DEPTH:
+                total += 64
+                continue
+            cid = id(cur)
+            if cid in path:
+                raise ValueError("Circular reference detected")
+            path.add(cid)
+            stack.append((cur, depth, 1, None))
+            total += 2  # {} / []
+            n = len(cur)
+            sampled = n if n <= _AGG_EST_MAX_CHILDREN else _AGG_EST_SAMPLE
+            if sampled < n:
+                stack.append((None, depth, 2, (n - sampled, sampled, total)))
+            if isinstance(cur, dict):
+                for i, (k, v) in enumerate(cur.items()):
+                    if i >= sampled:
+                        break
+                    if isinstance(k, str):
+                        total += _agg_est_scalar_bytes(k) + 2  # ": "
+                    elif k is None or isinstance(k, (bool, int, float)):
+                        total += _agg_est_scalar_bytes(k) + 4  # 引号+": "
+                    else:
+                        raise TypeError(
+                            f"keys must be str/int/float/bool/None: "
+                            f"{type(k).__name__}")
+                    total += 2  # ", " 分隔（末项多计，估算略偏大）
+                    stack.append((v, depth + 1, 0, None))
+            else:
+                total += 2 * sampled
+                stack.extend((v, depth + 1, 0, None)
+                             for v in cur[:sampled])
+        else:
+            total += _agg_est_scalar_bytes(cur)
+        if total > _AGG_EST_MAX_BYTES:
+            return total
+    return total
+
 
 def _agg_entry_bytes(result) -> int:
     if not result:
         return 64
     if isinstance(result, dict):
         try:
-            return len(json.dumps(result, ensure_ascii=False))
+            return _agg_est_bytes(result)
         except (TypeError, ValueError):
             return 64
     n = len(result)
@@ -154,7 +255,7 @@ def _agg_entry_bytes(result) -> int:
     total = 0
     for b in sample:
         try:
-            total += len(json.dumps(b, ensure_ascii=False))
+            total += _agg_est_bytes(b)
         except (TypeError, ValueError):
             total += 64
     avg = total / max(1, len(sample))
