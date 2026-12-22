@@ -2,6 +2,11 @@
 
 飞流 fnStream 的版本更新记录，最新版本在最前。
 
+## v1.7.1
+
+- 修 bug「剧集只有一集、点季提示节目不存在」(issue #25)：CMS 详情/季/集同步懒加载兜底、聚合换源补 detail、集数判定改单线 max、detail 防覆盖、季 guid 解析与 ACL、best_line/同名线路/URL 丢集修复。
+- 审计修复：停用源线路残留可播、idj DNS 校验、dblib 健壮性、mediadb 同步调用移线程、搜索 top-k、海报占位限并发、CMS detail 响应体上限。
+
 ## v1.7.0
 
 - 安全：随机管理令牌显示登录、插件沙箱与权限声明、默认 ACL（管理员全库/子账号一般库）、verify=False 收紧。
