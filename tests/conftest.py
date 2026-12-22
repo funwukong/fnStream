@@ -99,3 +99,14 @@ def _isolate_sourcehealth_and_poster_neg():
     if _nu is not None:
         with _nu._POOL_LOCK:
             _nu._POOLED.clear()
+
+
+@pytest.fixture(autouse=True)
+def _isolate_zhibo_meta_network(monkeypatch):
+    try:
+        zhibo = importlib.import_module("zhibo")
+    except Exception:  # noqa: BLE001
+        yield
+        return
+        monkeypatch.setattr(zhibo, "_schedule_meta_refresh", lambda: None, raising=False)
+        yield
