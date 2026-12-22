@@ -75,7 +75,7 @@ ALLOW_INCLUDES=(
   --include='/声明.md'
 )
 if [ "${STAGE_ONLY}" -eq 1 ]; then
-  ALLOW_INCLUDES+=(--include='/tests/***')
+  ALLOW_INCLUDES+=(--include='/tests/***' --include='/requirements-dev.txt')
 fi
 rsync -a --delete \
   --exclude='.venv/' --exclude='__pycache__/' --exclude='*.pyc' \
