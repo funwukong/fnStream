@@ -524,8 +524,9 @@ def _resolve_host_cached(host: str, port: int) -> list | None:
 
     getaddrinfo 本身无超时参数，慢 DNS 会把下载线程挂住远超
     httpx 超时；放守护线程里 join 上限，超时即放弃（线程自行
-    结束，不阻塞调用方）。结果（含失败）按 host 缓存，同 host
-    批量下载只解析一次。
+    结束，不阻塞调用方）。只缓存成功结果：失败/超时也缓存会
+    给 SSRF 校验开窗——先让 DNS 超时（校验放行），缓存期内
+    域名再解析到内网也不复检。缓存设上限防无界增长。
     """
     import socket
     now = time.monotonic()
@@ -547,8 +548,12 @@ def _resolve_host_cached(host: str, port: int) -> list | None:
     th.start()
     th.join(_DNS_TIMEOUT)
     infos = box.get("infos") if not th.is_alive() else None
-    with _DNS_CACHE_LOCK:
-        _DNS_CACHE[host] = (now, infos)
+    if infos:
+        with _DNS_CACHE_LOCK:
+            if len(_DNS_CACHE) >= 512:
+                for _old in list(_DNS_CACHE)[:256]:
+                    _DNS_CACHE.pop(_old, None)
+            _DNS_CACHE[host] = (now, infos)
     return infos
 
 

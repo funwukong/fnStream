@@ -83,7 +83,7 @@ def test_idj_guoapp_map_detail_episodes(monkeypatch):
             "lines": [{"name": "线一", "episodes": [
                 {"id": "e1", "name": "第1集"},
                 {"id": "e2", "name": "第2集"}]}]}, fallback_id="9")
-        assert detail is not None and detail.locator["loaded_at"] == 1
+        assert detail is not None and detail.locator["loaded_at"] > 1
         brief = inj.brief_of(detail)
         st = _store(monkeypatch)
         st.remember_merged([brief])
@@ -94,7 +94,7 @@ def test_idj_guoapp_map_detail_episodes(monkeypatch):
 def test_drpy_detail_flag_and_episodes(monkeypatch):
     t = providers._drpy_map_detail(DRPY_SRC, dict(DETAIL),
                                   fallback_id="123")
-    assert t is not None and t.locator["loaded_at"] == 1
+    assert t is not None and t.locator["loaded_at"] > 1
     eps = [e for line in t.sources.values() for e in line]
     assert len(eps) == 4 and all(e.direct for e in eps)
     assert all(e.drpy for e in eps)
@@ -123,7 +123,7 @@ def test_drpy_placeholder_remember_keeps_detail(monkeypatch):
     ph["guid"] = brief["guid"]
     st.remember_merged([ph])
     assert st.episode_count(brief["guid"]) == 2
-    assert st.get_title_by_guid(brief["guid"])["locator"]["loaded_at"] == 1
+    assert st.get_title_by_guid(brief["guid"])["locator"]["loaded_at"] > 1
 
 
 # ---------- drpy 独立库窗口/搜索/详情 ----------

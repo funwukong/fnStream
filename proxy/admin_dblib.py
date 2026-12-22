@@ -166,6 +166,7 @@ async def ext_dblib_update(request: Request):
         return JSONResponse({"code": 404, "msg": "本地库不存在"},
                             status_code=404)
     sources = [dict(s) for s in config.all_sources()]
+    adult_changed = False
     for row in sources:
         if str(row.get("id") or "") != str(src["id"]):
             continue
@@ -176,9 +177,13 @@ async def ext_dblib_update(request: Request):
                                     status_code=400)
             row["name"] = name
         if "adult" in body:
+            adult_changed = bool(body.get("adult")) != bool(
+                row.get("adult"))
             row["adult"] = bool(body.get("adult"))
     await asyncio.to_thread(config.set_sources, sources)
-    _clear_caches(str(src["id"]), purge=True)
+    # 只有成人标记变化才 purge brief（隔离口径变了）；单纯改名
+    # purge 会把已入库条目全清、进度关联短暂断链。
+    _clear_caches(str(src["id"]), purge=adult_changed)
     updated = _find(config, str(src["id"])) or {}
     return {"code": 0, "msg": "", "data": {
         "id": src["id"], "name": updated.get("name"),
@@ -204,10 +209,11 @@ async def ext_dblib_browse(request: Request):
     titles, total = await asyncio.to_thread(
         dblib.window, src, (page - 1) * page_size, page_size,
         category=category, keyword=keyword)
+    cats = await asyncio.to_thread(dblib.categories, src)
     import inject as _inj
     return {"code": 0, "msg": "", "data": {
         "total": total, "page": page, "page_size": page_size,
-        "categories": dblib.categories(src),
+        "categories": cats,
         "list": [{"vod_id": t.vod_id, "title": t.title,
                   "type_name": t.type_name, "year": t.year,
                   # 海报走同源 token（源站图床常需 UA，浏览器直拉 403）；

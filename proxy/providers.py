@@ -336,7 +336,8 @@ def _parse_play(vod_play_from: str, vod_play_note: str, vod_play_url: str,
     groups = (vod_play_url or "").split("$$$")
     out: dict[str, list[Episode]] = {}
     for i, raw_group in enumerate(groups):
-        line = froms[i] if i < len(froms) and froms[i] else f"线路{i+1}"
+        line = (froms[i].strip() if i < len(froms) and froms[i].strip()
+                else f"线路{i+1}")
         eps = []
         for item in raw_group.split("#"):
             item = item.strip()
@@ -344,6 +345,8 @@ def _parse_play(vod_play_from: str, vod_play_note: str, vod_play_url: str,
                 continue
             name, url = item.split("$", 1)
             url = url.strip()
+            if url.startswith("//"):
+                url = "https:" + url  # 协议相对地址补 https，否则整集被丢
             if not _DIRECT_RE.match(url):
                 continue
             ep_name = name.strip() or f"第{len(eps)+1}集"
@@ -370,7 +373,13 @@ def _parse_play(vod_play_from: str, vod_play_note: str, vod_play_url: str,
                 headers={"Referer": referer, "User-Agent": "Mozilla/5.0"},
             ))
         if eps:
-            out[line] = eps
+            # 同名线路（多组 vod_play_from 同名）改名保留，不得互相覆盖
+            # 丢掉前一组全集（issue#25 P1）。
+            key, n = line, 2
+            while key in out:
+                key = f"{line}{n}"
+                n += 1
+            out[key] = eps
     return out
 
 
@@ -1306,7 +1315,7 @@ def _drpy_map_detail(source: dict, v: dict,
     if not title.title or not title.vod_id:
         return None
     _apply_play_groups(title, source, v, "drpy")
-    title.locator["loaded_at"] = 1
+    title.locator["loaded_at"] = int(time.time())
     return title
 
 
@@ -2091,7 +2100,7 @@ def _idj_map_detail(source: dict, row: dict,
             lines[label] = eps
     if lines:
         title.sources = lines
-    title.locator["loaded_at"] = 1
+    title.locator["loaded_at"] = int(time.time())
     return title
 
 
@@ -3083,42 +3092,104 @@ def standalone_prefetch_info() -> dict:
 
 # ---- detail 后补：判定 / 拉取 / 合并入库 ----
 
+_CN_DIGITS = {"零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
+              "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+
+
+def _cn_ep_number(text: str) -> int:
+    section, number = 0, 0
+    for ch in text or "":
+        if ch in _CN_DIGITS:
+            number = _CN_DIGITS[ch]
+        elif ch == "十":
+            section += (number or 1) * 10
+            number = 0
+        elif ch == "百":
+            section += (number or 1) * 100
+            number = 0
+        else:
+            return 0
+    return section + number
+
+
 def _remarks_ep_count(remarks: str) -> int:
-    nums = [int(n) for n in re.findall(r"(\d+)\s*集", remarks or "")]
+    """remarks 里的集数信号：更新至20集/全40集/第12话/共8期/二十集。"""
+    text = remarks or ""
+    nums = [int(n) for n in re.findall(
+        r"(\d{1,4})\s*[集话期回]", text)]
+    nums += [_cn_ep_number(n) for n in re.findall(
+        r"([零一二两三四五六七八九十百]{1,5})\s*[集话期回]", text)]
     return max(nums) if nums else 0
 
 
-def title_needs_detail(item) -> bool:
-    """条目是否值得后台补 detail（占位集/无选集/单集但应有多集）。
+# 剧集类型词（与 inject._TV_TYPE_WORDS 同口径并放宽真人秀/纪录等
+# 连载形态；providers 不能 import inject，词表在此独立维护）。
+_TV_DETAIL_WORDS = ("电视剧", "连续剧", "日剧", "韩剧", "美剧", "英剧",
+                    "泰剧", "国剧", "国产剧", "日本剧", "韩国剧", "欧美剧",
+                    "海外剧", "港台", "动漫", "番剧", "动画", "日漫",
+                    "国漫", "美漫", "综艺", "真人秀", "剧集", "短剧",
+                    "漫剧")
+# detail 已加载后多久内不重复补（连载剧 remarks 集数超过已补集数
+# 且过了这个窗口才允许再补，防每次打开详情都打源站）。
+_DETAIL_RELOAD_AFTER_S = 6 * 3600
 
-    OnlineTitle 与 brief dict 同判；电影单集、已加载 detail、
-    已有多集选集都不补，避免无谓打源站。
+
+def brief_max_eps(lines) -> int:
+    """单条线路最大集数（多线平行资源不能跨线求和，issue#25 P0-2）。"""
+    if not isinstance(lines, dict):
+        return 0
+    return max((len(v or []) for v in lines.values()), default=0)
+
+
+def title_needs_detail(item) -> bool:
+    """条目是否值得补 detail（占位集/无选集/集数不足应有多集）。
+
+    OnlineTitle 与 brief dict 同判。集数口径取单线最大集数而非
+    跨线求和：聚合 brief 多线各 1 集时求和会误判「已有多集」
+    不补 detail，选集墙只剩第 1 集（issue#25 P0-2）。电影单集、
+    已加载 detail 且集数与 remarks 相符时不补，避免无谓打源站。
     """
     if isinstance(item, dict):
         loc = item.get("locator") or {}
-        if loc.get("loaded_at"):
-            return False
-        if loc.get("kind") in ("idj", "drpy"):
-            return True
         lines = item.get("lines") or {}
-        eps = sum(len(v or []) for v in lines.values())
         remarks = str(item.get("remarks") or "")
         type_name = str(item.get("type_name") or "")
     else:
         loc = getattr(item, "locator", None) or {}
-        if loc.get("loaded_at"):
-            return False
-        if loc.get("kind") in ("idj", "drpy"):
-            return True
-        eps = sum(len(v or []) for v in (item.sources or {}).values())
+        lines = item.sources or {}
         remarks = str(item.remarks or "")
         type_name = str(item.type_name or "")
+    if loc.get("kind") in ("t4", "zhibo"):
+        return False  # 各自有详情链，不走 CMS/script detail 补集
+    eps = brief_max_eps(lines)
+    want = _remarks_ep_count(remarks)
+    loaded = loc.get("loaded_at")
+    if loaded:
+        # 已补过：连载更新（remarks 集数已超过已补集数）且距上次
+        # 补集够久才再补；loaded_at=1 是旧标记（无时间），remarks
+        # 明显超过时允许补一次，补完写真实时间戳后进入窗口纪律。
+        try:
+            loaded_ts = float(loaded)
+        except (TypeError, ValueError):
+            loaded_ts = 1.0
+        if want > eps and (loaded_ts <= 1
+                           or time.time() - loaded_ts
+                           >= _DETAIL_RELOAD_AFTER_S):
+            return True
+        return False
+    if loc.get("kind") in ("idj", "drpy"):
+        return True
     if eps == 0:
         return True
-    if eps <= 1 and _remarks_ep_count(remarks) > eps:
+    if want > eps:
         return True
-    if eps <= 1 and any(w in type_name for w in
-                        ("电视剧", "剧集", "动漫", "综艺", "短剧")):
+    if eps <= 1 and any(w in type_name for w in ("电影", "影片")) \
+            and "动画剧" not in type_name:
+        return False  # 动画电影/剧情片单集是正片，不误补
+    if eps <= 1 and any(w in type_name for w in _TV_DETAIL_WORDS):
+        return True
+    if eps <= 1 and any(w in remarks for w in
+                        ("更新至", "更新到", "连载", "更新中")):
         return True
     return False
 
@@ -3160,15 +3231,28 @@ async def fetch_title_detail(source: dict, vod_id: str,
     if not api.startswith("http"):
         return None
     base = api.split("/at/json")[0].split("/at/xml")[0].split("?")[0]
+    # 响应体上限：detail 一条正常几十 KB，异常源站回超大 JSON/XML
+    # 不能把内存打爆（预取/懒加载都在后台/详情路径上）。
+    _cap = 16 * 1024 * 1024
     async with netutil.async_client(timeout=timeout) as client:
-        r = await client.get(
-            base, params={"ac": "detail", "ids": vod_id},
-            headers={"User-Agent": "Mozilla/5.0"}, timeout=timeout)
-        r.raise_for_status()
-        if _is_xml_api(api) or r.text.lstrip().startswith("<"):
-            data = parse_cms_xml(r.text) or {}
-        else:
-            data = r.json()
+        async with client.stream(
+                "GET", base, params={"ac": "detail", "ids": vod_id},
+                headers={"User-Agent": "Mozilla/5.0"},
+                timeout=timeout) as r:
+            r.raise_for_status()
+            chunks, total = [], 0
+            async for chunk in r.aiter_bytes():
+                total += len(chunk)
+                if total > _cap:
+                    raise ValueError("cms detail response too large")
+                chunks.append(chunk)
+            text = b"".join(chunks).decode(
+                r.encoding or "utf-8", errors="replace")
+    if _is_xml_api(api) or text.lstrip().startswith("<"):
+        data = parse_cms_xml(text) or {}
+    else:
+        import json as _json
+        data = _json.loads(text)
     rows = data.get("list") if isinstance(data, dict) else None
     if not isinstance(rows, list) or not rows:
         return None
@@ -3197,7 +3281,7 @@ def _apply_detail(orig, detail, guid: str = "") -> bool:
         orig.sources = detail.sources
         loc = dict(orig.locator or {})
         loc.update(detail.locator or {})
-        loc["loaded_at"] = 1
+        loc["loaded_at"] = int(time.time())
         orig.locator = loc
         for f in ("overview", "poster", "actor", "director", "remarks",
                   "year", "area", "score"):
@@ -3216,7 +3300,14 @@ def _apply_detail(orig, detail, guid: str = "") -> bool:
     brief = _inj.brief_of(detail)
     brief["guid"] = og
     provider = str(detail.provider or "")
-    prefix = (detail.locator or {}).get("kind") in ("idj", "drpy")
+    # 线路键形态跟旧 brief 走：聚合 brief 是 provider::线名，detail
+    # 线也带同一前缀替换本源旧线；单源 brief 是裸线名。旧实现 CMS
+    # detail 一律裸线名并入聚合 brief，留下 1 集旧线 + 全集新线
+    # 两条同源重复线（issue#25 P0-1 关联）。
+    prefix = (detail.locator or {}).get("kind") in ("idj", "drpy") \
+        or any("::" in str(k) for k in (old.get("lines") or {}))
+    detail_keys = {f"{provider}::{name}" if prefix else name
+                   for name in brief["lines"]}
     merged: dict[str, list] = {}
     for key, eps in (old.get("lines") or {}).items():
         eps = eps or []
@@ -3224,18 +3315,26 @@ def _apply_detail(orig, detail, guid: str = "") -> bool:
                 e.get("play_from") or "").split(":", 1)[0] == provider
                 for e in eps):
             continue  # 本源旧线路（占位/单集），由 detail 替换
-        if not prefix and key in brief["lines"]:
-            continue  # CMS 同名线由 detail 全选集替换
+        if str(key) in detail_keys:
+            continue  # 本源同名线由 detail 全选集替换
         merged[str(key)] = eps
     for name, eps in brief["lines"].items():
         merged[f"{provider}::{name}" if prefix else name] = eps
     brief["lines"] = merged
+    # locator 必须落 store brief 且带 loaded_at：CMS detail 的
+    # locator 为空，旧实现只更新 orig dict，store brief 永远
+    # 「未加载」，每次打开详情都重复打源站补 detail。
+    loc = dict(old.get("locator") or {})
+    if isinstance(orig, dict):
+        loc.update(orig.get("locator") or {})
+    loc.update(detail.locator or {})
+    loc["loaded_at"] = int(time.time())
+    brief["locator"] = loc
+    if old.get("online_id"):
+        brief["online_id"] = old["online_id"]
     if isinstance(orig, dict):
         orig["lines"] = merged
-        loc = dict(orig.get("locator") or {})
-        loc.update(detail.locator or {})
-        loc["loaded_at"] = 1
-        orig["locator"] = loc
+        orig["locator"] = dict(loc)
     for f in ("catalog_cat", "catalog_scope", "catalog_source",
               "catalog_route", "ep_durations"):
         if old.get(f) and not brief.get(f):
@@ -3250,6 +3349,153 @@ def _apply_detail(orig, detail, guid: str = "") -> bool:
         brief["type_name"] = old["type_name"]
     _store.remember_merged([brief])
     return True
+
+
+# ---- 详情/季/集同步懒加载（issue#25 P0-1）----
+# CMS brief 集数不足时详情/季/集路由同步补 detail（与 idj 同款
+# 有界等待），不再只靠后台预取——聚合搜索/分类库不排预取时
+# 选集墙恒只有 brief 里的 1 集。单飞 + 失败退避：源站挂时
+# 不让每次打开详情都等满超时；超时后后台任务继续，下次命中。
+_DETAIL_LAZY_FUT: dict[str, "asyncio.Future"] = {}
+_DETAIL_LAZY_FAIL: dict[str, float] = {}
+_DETAIL_LAZY_BACKOFF_S = 30.0
+
+
+def _detail_candidates(brief: dict, sources) -> list[tuple[dict, str]]:
+    """brief -> [(source, vod_id)] CMS 候选（聚合 origins 优先序）。
+
+    聚合合并时各源 vod_id 记在 locator.origins（见 aggregate_search
+    / catalog_dense 合并处）；无 origins 的存量 brief 回退
+    online_id 的 provider:vod_id。只认标准 CMS 源（api http 且
+    非 t4/zhibo/dblib/idj/drpy/网盘/xsrc），脚本源走各自懒加载。
+    """
+    by_id = {}
+    for s in sources or []:
+        if isinstance(s, dict) and s.get("id"):
+            by_id[str(s["id"])] = s
+    wanted: list[tuple[str, str]] = []
+    loc = brief.get("locator") or {}
+    for o in loc.get("origins") or []:
+        if isinstance(o, dict):
+            wanted.append((str(o.get("source_id") or ""),
+                           str(o.get("vod_id") or "")))
+    oid = str(brief.get("online_id") or "")
+    if ":" in oid:
+        wanted.append(tuple(oid.split(":", 1)))
+    if loc.get("source_id") and loc.get("vod_id"):
+        wanted.append((str(loc["source_id"]), str(loc["vod_id"])))
+    out: list[tuple[dict, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for sid, vid in wanted:
+        if not sid or not vid or (sid, vid) in seen:
+            continue
+        seen.add((sid, vid))
+        src = by_id.get(sid)
+        if not src or not src.get("enabled", True):
+            continue
+        kind = str(src.get("kind") or "")
+        if kind in ("t4", "zhibo", "dblib", "idj", "drpy") \
+                or src.get("drpy") or src.get("pansou") \
+                or src.get("xsrc"):
+            continue
+        if not str(src.get("api") or "").startswith("http"):
+            continue
+        out.append((src, vid))
+    return out[:3]
+
+
+def _same_title(a: str, b: str) -> bool:
+    def norm(s):
+        return re.sub(r"[\s·・:：,，.。!！?？'’\"\-—_()（）\[\]【】]+",
+                      "", str(s or "").lower())
+    na, nb = norm(a), norm(b)
+    return bool(na and nb and (na == nb or na in nb or nb in na))
+
+
+async def _ensure_brief_detail_once(brief: dict, sources,
+                                    timeout: float) -> bool:
+    guid = str(brief.get("guid") or "")
+    before = brief_max_eps(brief.get("lines") or {})
+    want = _remarks_ep_count(str(brief.get("remarks") or ""))
+    improved = False
+    for src, vid in _detail_candidates(brief, sources):
+        try:
+            detail = await fetch_title_detail(
+                src, vid, timeout=max(1.0, timeout))
+        except (httpx.HTTPError, OSError, ValueError, RuntimeError,
+                TypeError, KeyError):
+            _log.debug("cms detail lazy fetch failed: %s/%s",
+                       src.get("id"), vid, exc_info=True)
+            continue
+        if detail is None or not detail.sources:
+            continue
+        if brief.get("title") and not _same_title(
+                str(brief["title"]), detail.title):
+            continue  # vod_id 被源站复用/串片，不把别片选集并进来
+        got = brief_max_eps(detail.sources)
+        if got < before:
+            continue  # detail 还不如 brief，不覆盖、不标记已加载
+        try:
+            ok = await asyncio.to_thread(
+                _apply_detail, brief, detail, guid)
+        except (OSError, ValueError, RuntimeError, TypeError,
+                KeyError, AttributeError):
+            _log.debug("cms detail lazy apply failed: %s/%s",
+                       src.get("id"), vid, exc_info=True)
+            continue
+        if ok:
+            improved = True
+            before = max(before, got)
+            if not want or before >= want:
+                break
+    return improved
+
+
+async def ensure_brief_detail(brief: dict, sources, *,
+                              timeout: float = 6.0) -> bool:
+    """CMS brief 集数不足时同步补 detail（有界等待，单飞+退避）。
+
+    返回是否补到更全选集。等待超时不取消后台任务（shield），
+    调用方先用现有 brief 渲染，下次打开命中已补结果。
+    """
+    if not isinstance(brief, dict) or not title_needs_detail(brief):
+        return False
+    if not _detail_candidates(brief, sources):
+        return False
+    guid = str(brief.get("guid") or brief.get("online_id") or "")
+    if not guid:
+        return False
+    now = time.monotonic()
+    fut = _DETAIL_LAZY_FUT.get(guid)
+    if fut is None or fut.done():
+        if now - _DETAIL_LAZY_FAIL.get(guid, 0.0) \
+                < _DETAIL_LAZY_BACKOFF_S and guid in _DETAIL_LAZY_FAIL:
+            return False
+        fut = asyncio.ensure_future(
+            _ensure_brief_detail_once(brief, sources, timeout))
+        _DETAIL_LAZY_FUT[guid] = fut
+
+        def _cleanup(done, _guid=guid):
+            if _DETAIL_LAZY_FUT.get(_guid) is done:
+                _DETAIL_LAZY_FUT.pop(_guid, None)
+            if done.cancelled() or done.exception() is not None \
+                    or not done.result():
+                _DETAIL_LAZY_FAIL[_guid] = time.monotonic()
+                if len(_DETAIL_LAZY_FAIL) > 512:
+                    for old in list(_DETAIL_LAZY_FAIL)[:256]:
+                        _DETAIL_LAZY_FAIL.pop(old, None)
+            else:
+                _DETAIL_LAZY_FAIL.pop(_guid, None)
+
+        fut.add_done_callback(_cleanup)
+    try:
+        return bool(await asyncio.wait_for(
+            asyncio.shield(fut), timeout=max(0.1, timeout) + 2))
+    except (asyncio.TimeoutError, TimeoutError, RuntimeError,
+            OSError, ValueError, TypeError, KeyError):
+        _log.debug("cms detail lazy join pending: guid=%s",
+                   guid, exc_info=True)
+        return False
 
 
 def schedule_detail_prefetch(source: dict, items, *,

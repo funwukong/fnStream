@@ -439,8 +439,14 @@ async def __aggregate_briefs_inner(keyword: str, maxn: int | None = None,
         key = _group_key_for(nt, t.year)
         g = groups.get(key)
         if g is None:
-            g = {"rep": t, "lines": {}}
+            g = {"rep": t, "lines": {}, "origins": []}
             groups[key] = g
+        # 各源 vod_id 保留进 brief locator.origins：聚合 brief 只剩
+        # rep 的 online_id 时，CMS detail 懒加载只能打 rep 一源，
+        # rep 集数不足/挂了就无从补全（issue#25 P0-1）。
+        _origin = {"source_id": t.provider, "vod_id": str(t.vod_id)}
+        if _origin not in g["origins"]:
+            g["origins"].append(_origin)
         for lname, play in playable_by_line.items():
             lkey = f"{t.provider}::{lname}"
             # 同 key 保留直链更多（更优）者；否则集数更多者
@@ -527,6 +533,10 @@ async def __aggregate_briefs_inner(keyword: str, maxn: int | None = None,
             "type_id": str(getattr(g["rep"], "type_id", "") or ""),
             "cat": _route_cat or "",
         }
+        if g.get("origins"):
+            _loc = dict(brief.get("locator") or {})
+            _loc["origins"] = g["origins"][:6]
+            brief["locator"] = _loc
         # 预算海报角标：网盘资源名 + 最优线路健康等级（搜索/媒体库海报通用）
         try:
             _pl, _hg, _ = _brief_line_flags(brief)
@@ -536,7 +546,17 @@ async def __aggregate_briefs_inner(keyword: str, maxn: int | None = None,
             _log.debug("__aggregate_briefs_inner failed", exc_info=True)
             pass
         briefs.append(brief)
-    return await asyncio.to_thread(store.remember_merged, (remote + briefs)[:maxn])
+    remembered = await asyncio.to_thread(store.remember_merged, (remote + briefs)[:maxn])
+    # 预取触发面扩宽（issue#25 P0-1）：聚合搜索结果集数不足的
+    # 条目后台补 detail（限量 6、全局门控），点开详情时大概率
+    # 已补全；同步懒加载仍是兜底，不依赖预取命中。
+    try:
+        providers.schedule_hot_detail_prewarm(
+            remembered, sources, limit=6)
+    except (AttributeError, TypeError, ValueError, RuntimeError):
+        _log.debug("aggregate detail prefetch schedule failed",
+                   exc_info=True)
+    return remembered
 
 
 async def online_search(keyword: str, client: httpx.AsyncClient,

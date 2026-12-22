@@ -470,12 +470,18 @@ class Store:
 
     def _ensure_writer(self):
         """惰性启动后台写线程（daemon，仅一个）。"""
-        if self._writer_started:
-            return
-        self._writer_started = True
-        t = threading.Thread(target=self._flush_loop, name="titles-flush",
-                             daemon=True)
-        t.start()
+        with self._lock:
+            t = getattr(self, "_writer_thread", None)
+            if self._writer_started and t is not None and t.is_alive() \
+                    and not self._closing:
+                return
+            if self._closing:
+                return
+            self._writer_started = True
+            t = threading.Thread(target=self._flush_loop,
+                                 name="titles-flush", daemon=True)
+            self._writer_thread = t
+            t.start()
 
     def _flush_loop(self):
         """防抖写：变脏后静默满 debounce 秒（期间新脏数据顺延、合并为一次写）
@@ -972,8 +978,13 @@ class Store:
         line_names = list(brief.get("lines", {}).keys())
         # 每条线路的可播集只算一次（原先在集循环里重复算，长剧集是 O(集数²)）
         eps_by_line = {ln: self._direct_eps(brief, ln) for ln in line_names}
-        base = eps_by_line.get(default) or []
+        # 集索引按最长线路建：默认线集数少于他线时，他线后面的集
+        # 也要有 ep/media 索引，否则选集墙点第 N 集解析不到。
+        base = max(eps_by_line.values(), key=len, default=[])
+        default_eps = eps_by_line.get(default) or []
         for i, base_e in enumerate(base):
+            if i < len(default_eps):
+                base_e = default_eps[i]
             eg = episode_guid(g, "", i)
             per_line = {}
             for ln in line_names:
@@ -1094,8 +1105,10 @@ class Store:
             "t4": bool(one.get("t4")),
             "episode_key": one.get("episode_key", ""),
             "total": self.episode_count(ep["online_guid"]) if ep.get("t4") else
-            len(self._direct_eps(self._titles[ep["online_guid"]],
-                                 ep["default_line"])),
+            max((len(self._direct_eps(
+                self._titles[ep["online_guid"]], _ln))
+                for _ln in self._titles[ep["online_guid"]]
+                .get("lines", {})), default=0),
             "season_guid": ep["season_guid"], "season": ep.get("season", 1),
             "episode_number": ep.get("episode_number", ep["index"] + 1), "kind": "episode",
         }
@@ -1117,7 +1130,9 @@ class Store:
             guids = list(self._t4_episode_guids.get(og, []))
             regular = [eg for eg in guids if self._ep_index[eg]["season"] > 0]
             return regular if regular_only and regular else guids
-        n = len(self._direct_eps(self._titles[og], line))
+        n = max((len(self._direct_eps(self._titles[og], _ln))
+                 for _ln in self._titles[og].get("lines", {})),
+                default=0)
         return [episode_guid(og, "", i) for i in range(n)]
 
     def seasons(self, og: str) -> list[dict]:
@@ -1396,6 +1411,77 @@ class Store:
             _log.debug("close failed", exc_info=True)
             pass
 
+    @staticmethod
+    def _max_eps(lines) -> int:
+        if not isinstance(lines, dict):
+            return 0
+        return max((len(v or []) for v in lines.values()), default=0)
+
+    @classmethod
+    def _protect_brief(cls, old: dict | None, new: dict,
+                       *, require_loaded: bool = False) -> dict:
+        """新 brief 不得擦掉已补 detail / 全集选集（issue#25 P0-3）。
+
+        CMS 此前无防覆盖：详情补全 40 集后，聚合搜索/分类库的
+        1 集 brief 再 remember 就把选集墙打回 1 集（idj/drpy 有
+        同款保护，CMS 漏了）。规则：旧 brief 已 loaded 而新 brief
+        未 loaded，或新 brief 单线最多 1 集而旧 brief 多集时，
+        线路按 key 取更长者合并（新源新线不丢），locator 保留
+        旧的 loaded 标记与 origins；空元数据字段不擦旧值，
+        catalog 归属字段缺失时保留旧归属。
+        """
+        if not old:
+            return new
+        out = dict(new)
+        for f in ("poster", "overview", "remarks", "actor", "director",
+                  "year", "area", "score", "type_name",
+                  "catalog_cat", "catalog_scope", "catalog_source",
+                  "catalog_route", "ep_durations"):
+            if not out.get(f) and old.get(f):
+                out[f] = old[f]
+        cands = list(out.get("poster_candidates") or [])
+        for c in old.get("poster_candidates") or []:
+            if c not in cands:
+                cands.append(c)
+        if len(cands) > 1:
+            out["poster_candidates"] = cands[:4]
+        old_lines = old.get("lines") or {}
+        new_lines = out.get("lines") or {}
+        if not old_lines:
+            return out
+        oloc = old.get("locator") or {}
+        nloc = out.get("locator") or {}
+        protect = (bool(oloc.get("loaded_at"))
+                   and not nloc.get("loaded_at")) or (
+                       not require_loaded
+                       and cls._max_eps(new_lines) <= 1
+                       < cls._max_eps(old_lines))
+        if not protect:
+            return out
+        merged = {str(k): v for k, v in old_lines.items()}
+        for k, v in new_lines.items():
+            if str(k) not in merged or len(v or []) > len(
+                    merged[str(k)] or []):
+                merged[str(k)] = v
+        out["lines"] = merged
+        loc = dict(oloc)
+        # 新 locator 的非 loaded 字段（如 origins 扩充）并入，
+        # 但 loaded_at 以旧为准不被占位 brief 清掉。
+        for k, v in nloc.items():
+            if k == "origins" and isinstance(v, list):
+                merged_o = list(loc.get("origins") or [])
+                for o in v:
+                    if o not in merged_o:
+                        merged_o.append(o)
+                loc["origins"] = merged_o[:6]
+            elif k != "loaded_at" and v:
+                loc[k] = v
+        if oloc.get("loaded_at"):
+            loc["loaded_at"] = oloc["loaded_at"]
+        if loc:
+            out["locator"] = loc
+        return out
+
     def clear_all(self) -> None:
         """清缓存：等在飞 flush 落完再清内存删 db，防在飞快照
         在 unlink 后重建 titles.db 复活已清数据（复核确证 T2）。
@@ -1409,7 +1495,16 @@ class Store:
             with self._lock:
                 self._titles, self._orig = {}, {}
                 self._ep_index, self._media_index = {}, {}
+                # 季/T4/detail/play 索引一并清（issue#25 P1）：漏清
+                # _season_index 等会让清缓存后季 guid 仍解析到
+                # 已清标题，详情/选集报幽灵数据。
+                self._season_index = {}
+                self._t4_episode_guids = {}
+                self._t4_seasons = {}
+                self._detail_cache = {}
+                self._play = {}
                 self._dirty = False
+                self._dirty_at = 0.0
                 self._dirty_keys = set()
                 self._dirty_full = False
                 self._persisted = {}
@@ -1421,6 +1516,12 @@ class Store:
                        self._state,
                        self._state.with_suffix(".json.bak")):
                 _f.unlink(missing_ok=True)
+            # 清完恢复 writer 资格：调用方通常随即重启服务，但重启
+            # 失败时 _closing 恒 True 会让后续新数据永远不落盘。
+            # 此刻 _dirty=False 且持 _flush_lock，旧 writer 即使
+            # 还活着也不会把已清数据写回。
+            self._closing = False
+            self._writer_started = False
 
     def forget_provider(self, provider: str) -> int:
         """移除某 provider 的全部标题 brief（本地 .db 库停用/删除用）。
@@ -1438,20 +1539,66 @@ class Store:
                     if str(b.get("online_id") or "").startswith(prefix)
                     or str((b.get("locator") or {}).get("source_id")
                            or "") == provider]
+            key_set = set(keys)
+            # 聚合 brief 的 rep 是他源、线路里混着本源 provider::线：
+            # 只删 rep 匹配的 brief 会让停用/成人切换后的 .db 线路
+            # 仍可经聚合 brief 播放。剥掉本源线路，无线可播的整条删。
+            stripped: list[str] = []
+            for g, b in list(self._titles.items()):
+                if g in key_set:
+                    continue
+                lines = b.get("lines") or {}
+                kept = {}
+                for name, eps in lines.items():
+                    if str(name).startswith(provider + "::"):
+                        continue
+                    if eps and all(
+                            isinstance(e, dict) and str(
+                                e.get("play_from") or "")
+                            .split(":", 1)[0] == provider
+                            for e in eps):
+                        continue
+                    kept[name] = eps
+                loc = b.get("locator") or {}
+                origins = [o for o in (loc.get("origins") or [])
+                           if not (isinstance(o, dict)
+                                   and str(o.get("source_id") or "")
+                                   == provider)]
+                if len(kept) == len(lines) and len(origins) == len(
+                        loc.get("origins") or []):
+                    continue
+                t4_touched = self._drop_title_index_locked(g)
+                if not kept:
+                    self._titles.pop(g, None)
+                    self._orig.pop(g, None)
+                    keys.append(g)
+                    key_set.add(g)
+                else:
+                    nb = dict(b, lines=kept)
+                    if loc:
+                        nb["locator"] = dict(loc, origins=origins)
+                    self._titles[g] = nb
+                    self._index_title_locked(nb)
+                    stripped.append(g)
+                if t4_touched:
+                    self._rebuild_season_index()
             t4_touched = False
             for g in keys:
+                if g not in self._titles:
+                    continue
                 t4_touched = self._drop_title_index_locked(g) or t4_touched
                 self._titles.pop(g, None)
                 self._orig.pop(g, None)
             for oid in [k for k in self._detail_cache
                         if str(k).startswith(prefix)]:
                 self._detail_cache.pop(oid, None)
-            if keys:
+            changed = keys + stripped
+            if changed:
                 if t4_touched:
                     self._rebuild_season_index()
-                self._dirty_keys.update(keys)
+                self._dirty_keys.update(changed)
                 self._titles_version += 1
-                self._schedule_flush(set(keys))
+                self._schedule_flush(set(changed))
             return len(keys)
 
     def remember_titles(self, titles: list[providers.OnlineTitle]) -> list[dict]:
@@ -1471,7 +1618,9 @@ class Store:
             t4_touched = False
             for t in titles:
                 g = make_guid(t)
-                b = inject.brief_of(t)
+                b = self._protect_brief(
+                    self._titles.get(g), inject.brief_of(t),
+                    require_loaded=True)
                 if self._titles.get(g) != b or self._orig.get(g) != t.online_id:
                     changed = True
                     changed_keys.add(g)
@@ -1518,23 +1667,11 @@ class Store:
                     locator = dict(b["locator"], loaded_at=0)
                     b = dict(b, lines=old["lines"], locator=locator)
                     briefs[_bi] = b
-                elif old and old.get("lines"):
-                    _loc = b.get("locator") or {}
-                    _oloc = old.get("locator") or {}
-                    if (_loc.get("kind") in ("idj", "drpy")
-                            and _oloc.get("kind") == _loc.get("kind")
-                            and _oloc.get("loaded_at")
-                            and not _loc.get("loaded_at")
-                            and str(_oloc.get("vod_id") or "")
-                            == str(_loc.get("vod_id") or "")):
-                        # 独立库列表每次刷新都 remember 占位 brief（1 集、
-                        # loaded_at=0）：不得擦掉已懒加载的真实选集，
-                        # 否则详情/选集墙又变回无集（山楂4K 真机）。
-                        b = dict(b, lines=old["lines"],
-                                 locator=dict(_oloc),
-                                 type_name=old.get("type_name")
-                                 or b.get("type_name", ""))
-                        briefs[_bi] = b
+                elif old:
+                    # 防覆盖（issue#25 P0-3）：idj/drpy 占位 brief 与
+                    # CMS 1 集 brief 都不得擦掉已补 detail 的全集选集。
+                    b = self._protect_brief(old, b)
+                    briefs[_bi] = b
                 if b["guid"] not in self._orig or old is None or old != b:
                     changed = True
                     changed_keys.add(b["guid"])
@@ -1692,25 +1829,30 @@ class Store:
     # ---- 季 / 集（原生 TV 选集）----
     @staticmethod
     def _playable(eps: list[dict]) -> list[dict]:
-        # 存量 pyspider 标记集不可播（见 _direct_eps 说明）
+        # 与 _direct_eps 同口径（存量 pyspider 标记集不可播）：
+        # drpy/catvod/dblib 集 direct 可能为 False 但可播，漏了
+        # 会让 best_line/episode_count 把整线判无集。
         return [e for e in eps if not e.get("pyspider")
-                and (e.get("direct") or e.get("resolve") or e.get("t4"))]
+                and (e.get("direct") or e.get("resolve") or e.get("t4")
+                     or e.get("drpy") or e.get("catvod")
+                     or e.get("dblib"))]
 
     def best_line(self, guid: str) -> str | None:
         brief = self.get_title_by_guid(guid)
         if not brief:
             return None
-        # 直链线路优先于仅可解析的线路
-        best, bestn, best_direct = None, -1, False
+        # 直链集权重 1.5、解析集 1.0：集数接近时直链优先，但
+        # 1 集直链不得压过全集解析线（issue#25 P1）——旧口径
+        # 任一直链线恒胜，选集墙/集索引被钳在 1 集。
+        best, best_key = None, None
         for ln, eps in brief.get("lines", {}).items():
             play = self._playable(eps)
-            nd = sum(1 for e in play if e.get("direct"))
             if not play:
                 continue
-            direct = nd > 0
-            if (direct != best_direct and direct) or \
-               (direct == best_direct and len(play) > bestn):
-                best, bestn, best_direct = ln, len(play), direct
+            nd = sum(1 for e in play if e.get("direct"))
+            key = (nd * 1.5 + (len(play) - nd), nd, len(play))
+            if best_key is None or key > best_key:
+                best, best_key = ln, key
         return best
 
     def episode_count(self, guid: str, line: str | None = None) -> int:
@@ -1725,15 +1867,15 @@ class Store:
         return len(self._playable(brief["lines"][ln]))
 
     def list_episodes(self, guid: str, line: str | None = None) -> list[dict]:
-        """返回某线路（或第一条可播线路）下所有可直放剧集。"""
+        """返回某线路（或默认最佳线路）下所有可播剧集（含解析线）。"""
         brief = self.get_title_by_guid(guid)
         if not brief:
             return []
         lines = brief.get("lines", {})
-        name = line if line in lines else next(iter(lines), None)
+        name = line if line in lines else self.best_line(guid)
         if name is None:
             return []
-        return [dict(e, _line=name) for e in lines[name] if e.get("direct")]
+        return [dict(e, _line=name) for e in self._playable(lines[name])]
 
     def resolve_episode(self, guid: str, line: str | None = None,
                         ep_index: int = 0) -> Optional[dict]:
@@ -1745,21 +1887,12 @@ class Store:
             eg = self.episode_guid_at(guid, int(ep_index or 0))
             return self._ep_resolve(eg, line) if eg else None
         lines = brief.get("lines", {})
-        # 选线路：指定 > 第一条可播（直链优先，其次可解析页）
-        name = None
+        # 选线路：指定 > best_line（集数差距悬殊时全集解析线
+        # 胜过 1 集直链，与选集墙口径一致）
         if line and line in lines and self._playable(lines[line]):
             name = line
         else:
-            # 直链优先
-            for ln, eps in lines.items():
-                if any(e.get("direct") for e in eps):
-                    name = ln
-                    break
-            if name is None:
-                for ln, eps in lines.items():
-                    if self._playable(eps):
-                        name = ln
-                        break
+            name = self.best_line(guid)
         if name is None:
             return None
         eps = self._playable(lines[name])

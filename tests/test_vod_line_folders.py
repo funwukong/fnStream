@@ -285,7 +285,8 @@ class VodLineFolderTests(unittest.IsolatedAsyncioTestCase):
                     "guid": "ep1", "type": "Episode", "title": "第01集",
                     "episode_number": 1, "media_guid": "old-media",
                     "video_guid": "old-video"}]), \
-                patch.object(appmod, "_load_t4_detail", new=AsyncMock(return_value=None)):
+                patch.object(appmod, "_load_t4_detail", new=AsyncMock(return_value=None)), \
+                patch("item_routes._brief_viewable", return_value=True):
             request = Request({"type": "http", "method": "GET",
                                "path": f"/v/api/v1/season/list/{line_guid}",
                                "query_string": b"", "headers": [], "app": appmod.app})

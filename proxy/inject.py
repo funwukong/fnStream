@@ -582,11 +582,17 @@ def season_title(number: int) -> str:
     return f"第 {number} 季" if number else "特别内容"
 
 
-def episode_list(b: dict, season: int | None = None) -> list[dict]:
-    """伪造 GET /episode/list/:seasonGuid -> 每一集。"""
+def episode_list(b: dict, season: int | None = None,
+                 line: str | None = None) -> list[dict]:
+    """伪造 GET /episode/list/:seasonGuid -> 每一集。
+
+    line 指定时按该线路取集（线路季选集墙）：此前固定 best_line
+    只改 guid，集数/集名与所选线路对不上。"""
     import store as _st
     guid = b["guid"]
-    line = _st.store.best_line(guid)
+    _specified = line in (b.get("lines") or {})
+    if not _specified:
+        line = _st.store.best_line(guid)
     # 必须与 store._direct_eps 的过滤完全一致（direct 或可按需解析的 resolve 页），
     # 否则 episode/list 的第 i 张卡与 store 用同一 episode_guid(guid,"",i) 建立的
     # 集索引错位：点第 k 集播另一集，甚至 404。
@@ -598,7 +604,8 @@ def episode_list(b: dict, season: int | None = None) -> list[dict]:
         eps = [e for e in b["lines"].get(line, [])
                if not e.get("pyspider")
                and (e.get("direct") or e.get("resolve")
-                    or e.get("drpy") or e.get("catvod"))]
+                    or e.get("drpy") or e.get("catvod")
+                    or e.get("dblib"))]
     out = []
     season_count = _season_count(b)
     metadata = _series_metadata(b)
@@ -614,7 +621,8 @@ def episode_list(b: dict, season: int | None = None) -> list[dict]:
             tv_title=_f(b, "title"), season_number=sn,
             episode_number=e.get("episode_number", i + 1),
             number_of_seasons=season_count, can_play=1, poster=_poster(_f(b, "poster")),
-            media_guid=ep_media_guid(eg), video_guid=ep_video_guid(eg),
+            media_guid=ep_media_guid(eg, line if _specified else ""),
+            video_guid=ep_video_guid(eg, line if _specified else ""),
             audio_guid="", subtitle_guid="", duration=dur,
             runtime=int(dur / 60) if dur else 0))
         out[-1].update(metadata)

@@ -139,9 +139,20 @@ def _qident(name: str) -> str:
     return '"' + str(name).replace('"', '""') + '"'
 
 
+_MAX_ROWS = 500_000
+_QUERY_DEADLINE_S = 30.0
+
+
 def _connect(path: Path) -> sqlite3.Connection:
-    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
+    # 路径含 ?/# 时裸拼 URI 会解析错位；quote 后再拼。
+    from urllib.parse import quote
+    con = sqlite3.connect(
+        f"file:{quote(str(path))}?mode=ro", uri=True, timeout=5.0)
     con.row_factory = sqlite3.Row
+    # 查询 deadline：异常 view/递归 CTE 不能无限占用线程。
+    deadline = time.monotonic() + _QUERY_DEADLINE_S
+    con.set_progress_handler(
+        lambda: 1 if time.monotonic() > deadline else 0, 10000)
     return con
 
 
@@ -215,7 +226,7 @@ def _playable_predicate(fields: dict[str, str]) -> str:
             q = _qident(col)
             parts.append(
                 f"({q} LIKE '%http://%' OR {q} LIKE '%https://%'"
-                f" OR {q} LIKE '%//%')")
+                f" OR {q} LIKE '%//%.%' OR {q} LIKE '%//localhost%')")
     title = _qident(fields["title"])
     return f"({title} IS NOT NULL AND TRIM(CAST({title} AS TEXT)) <> ''" \
         f" AND ({' OR '.join(parts)}))"
@@ -250,7 +261,12 @@ def inspect_db(path: Path) -> dict:
                 cols = [str(r[1]) for r in con.execute(
                     f"PRAGMA table_xinfo({_qident(table)})")]
             fields = _map_columns(cols)
-            score = (2 if "title" in fields else 0) \
+            # 必需列齐全压倒 preferred 表名：preferred 表缺标题/播放
+            # 列时不能压过另一张字段完整的表（导入误报识别不了）。
+            complete = "title" in fields and (
+                "play_url" in fields or "vod_play_url" in fields)
+            score = (100 if complete else 0) \
+                + (2 if "title" in fields else 0) \
                 + (2 if ("play_url" in fields or "vod_play_url" in fields)
                    else 0) \
                 + len(fields) \
@@ -270,6 +286,10 @@ def inspect_db(path: Path) -> dict:
         pred = _playable_predicate(fields)
         total_rows = int(con.execute(
             f"SELECT COUNT(*) FROM {_qident(table)}").fetchone()[0])
+        if total_rows > _MAX_ROWS:
+            raise DbLibError(
+                f"表「{table}」共 {total_rows} 行，超过单库 "
+                f"{_MAX_ROWS} 行上限，未导入；请拆分后再传")
         # WITHOUT ROWID 表/视图没有 rowid：查询与无 id 详情要换口径，
         # 不能静默建空库。先探测，meta 带 has_rowid 供 _query 使用。
         try:
@@ -388,8 +408,13 @@ def extract_upload(data_path: Path, filename: str) -> tuple[Path, str]:
                         raise DbLibError("zip 内的 .db 超过 200MB 上限")
                     dst.write(chunk)
             return out, Path(info.filename).name
-    except zipfile.BadZipFile as exc:
-        raise DbLibError(f"zip 文件损坏：{exc}") from exc
+    except DbLibError:
+        raise
+    except (zipfile.BadZipFile, RuntimeError, OSError,
+            NotImplementedError) as exc:
+        # 加密 zip（RuntimeError: password required）/损坏成员等
+        # 明示导入错误，不冒泡成 500。
+        raise DbLibError(f"zip 无法解压（损坏或加密）：{exc}") from exc
 
 
 def _meta(src: dict) -> dict | None:
@@ -447,6 +472,7 @@ def invalidate(source_id: str) -> None:
 # 浏览每次 remember_merged 都用 .db 空海报重写 brief，只写 brief
 # 下次进墙就被覆盖回空白，必须独立缓存并在建标题时套用。
 _POSTER_CACHE: dict | None = None
+_POSTER_CACHE_PATH: str = ""
 _POSTER_CACHE_MAX = 5000
 
 
@@ -461,16 +487,29 @@ def _poster_cache_key(source_id: str, vod_id: str, title: str,
 
 
 def _load_poster_cache() -> dict:
-    global _POSTER_CACHE
-    if _POSTER_CACHE is not None:
+    global _POSTER_CACHE, _POSTER_CACHE_PATH
+    path = _poster_cache_path()
+    if _POSTER_CACHE is not None and _POSTER_CACHE_PATH == str(path):
         return _POSTER_CACHE
+    _POSTER_CACHE_PATH = str(path)
     try:
-        data = json.loads(_poster_cache_path().read_text(
-            encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
         _POSTER_CACHE = data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         _POSTER_CACHE = {}
     return _POSTER_CACHE
+
+
+def reset_poster_cache() -> None:
+    """重置/清数据时清 TMDB 补图缓存（文件+内存），防同名重建套旧图。"""
+    global _POSTER_CACHE, _POSTER_CACHE_PATH
+    with _LOCK:
+        _POSTER_CACHE = {}
+        _POSTER_CACHE_PATH = str(_poster_cache_path())
+        try:
+            _poster_cache_path().unlink(missing_ok=True)
+        except OSError:
+            _log.debug("dblib poster cache reset failed", exc_info=True)
 
 
 def cached_poster(source_id: str, vod_id: str, title: str,
@@ -793,10 +832,14 @@ def _scan_rows(con, meta: dict) -> list[dict]:
     if has_rowid:
         rows = con.execute(
             f"SELECT rowid AS _rowid, {sel} FROM {table} WHERE {pred}"
-            " ORDER BY rowid").fetchall()
+            f" ORDER BY rowid LIMIT {_MAX_ROWS + 1}").fetchall()
     else:
         rows = con.execute(
-            f"SELECT {sel} FROM {table} WHERE {pred}").fetchall()
+            f"SELECT {sel} FROM {table} WHERE {pred}"
+            f" LIMIT {_MAX_ROWS + 1}").fetchall()
+    if len(rows) > _MAX_ROWS:
+        raise DbLibError(
+            f"可播行超过单库 {_MAX_ROWS} 行上限，请拆分后再传")
     out = []
     for i, r in enumerate(rows):
         d = dict(r)
@@ -916,7 +959,7 @@ def _entries(src: dict) -> list[dict]:
             entries = _build_entries(_scan_rows(con, meta))
         finally:
             con.close()
-    except sqlite3.Error:
+    except (sqlite3.Error, DbLibError):
         _log.debug("dblib index failed: %s", sid, exc_info=True)
         return []
     with _LOCK:
@@ -1188,6 +1231,10 @@ def install(tmp_db: Path, *, name: str, adult: bool, config) -> dict:
     sid = source_id_for_name(name)
     existing = next((s for s in config.all_sources()
                      if str(s.get("id") or "") == sid), None)
+    if existing is not None and not is_dblib(existing):
+        raise DbLibError(
+            f"库名「{name}」派生的源 id 与已有非本地库源冲突，"
+            "请换个库名再传")
     # 同名但已被改名占用的 id 冲突：id 由原名派生、显示名已改走时，
     # 新传同名仍覆盖该库（同名即同一库的口径不变）。
     dest = db_path(sid)
@@ -1258,6 +1305,8 @@ def remove_file(source_id: str) -> bool:
     path = db_path(source_id)
     try:
         path.unlink(missing_ok=True)
+        for suffix in ("-wal", "-shm"):
+            Path(str(path) + suffix).unlink(missing_ok=True)
         return True
     except OSError:
         _log.debug("dblib remove file failed: %s", source_id, exc_info=True)

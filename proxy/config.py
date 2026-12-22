@@ -1566,6 +1566,7 @@ class Config:
             if _dir.is_dir():
                 for _f in _dir.glob("*.db*"):
                     _f.unlink(missing_ok=True)
+            _dblib.reset_poster_cache()
         except (ImportError, OSError, ValueError):
             _log.debug("reset_all dblib cleanup failed", exc_info=True)
         return True, "ok"

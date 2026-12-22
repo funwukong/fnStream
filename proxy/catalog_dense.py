@@ -222,6 +222,38 @@ def filter_blocked_briefs(briefs: list[dict],
     return [b for b in briefs if _brief_visible(b, blocked)]
 
 
+def count_visible_briefs(briefs, blocked=None, cap: int = 0) -> int:
+    """可见条目计数（不建新列表；cap>0 时数满即停）。"""
+    if blocked is None:
+        blocked = blocked_source_ids()
+    if not blocked:
+        return min(len(briefs), cap) if cap else len(briefs)
+    n = 0
+    for b in briefs:
+        if _brief_visible(b, blocked):
+            n += 1
+            if cap and n >= cap:
+                break
+    return n
+
+
+def take_visible_briefs(briefs, limit: int, blocked=None) -> list[dict]:
+    """取前 limit 条可见条目，取满即停（不全量过滤 dense）。"""
+    if limit <= 0:
+        return []
+    if blocked is None:
+        blocked = blocked_source_ids()
+    if not blocked:
+        return list(briefs[:max(0, limit)])
+    out = []
+    for b in briefs:
+        if _brief_visible(b, blocked):
+            out.append(b)
+            if len(out) >= limit:
+                break
+    return out
+
+
 class DenseWindowMixin:
     async def _fetch_pages(self, scope: str, cat: str,
                          pages: list[int],
@@ -305,6 +337,20 @@ class DenseWindowMixin:
         for f in ("poster", "year", "remarks", "overview"):
             if not kept.get(f) and dup.get(f):
                 kept[f] = dup[f]
+        # 被合并条目的源 vod_id 保留进 origins：分类库 brief 集数
+        # 不足时 detail 懒加载可依次打各源补全（issue#25 P0-1）。
+        _loc = dict(kept.get("locator") or {})
+        _origins = list(_loc.get("origins") or [])
+        for _b in (kept, dup):
+            _oid = str(_b.get("online_id") or "")
+            if ":" in _oid:
+                _o = {"source_id": _oid.split(":", 1)[0],
+                      "vod_id": _oid.split(":", 1)[1]}
+                if _o not in _origins:
+                    _origins.append(_o)
+        if _origins:
+            _loc["origins"] = _origins[:6]
+            kept["locator"] = _loc
         # 海报多候选：保留卡死链时同名他源好图不能丢，海报代理
         # 主图失败依次试候选（限 4 张防 token 膨胀）。
         cands = []
@@ -570,14 +616,14 @@ class DenseWindowMixin:
         need = offset + limit
         for _round in range(4):
             dense = self._dense.get(sk) or []
-            if len(filter_blocked_briefs(list(dense), blocked)) >= need:
+            if count_visible_briefs(dense, blocked, cap=need) >= need:
                 break
             before = len(dense)
             # 同一 (scope, cat) 单飞：网页端超时后继续刷新、TV/App
             # 同时进库时，不要让两个协程同时写 dense 状态。
             async with self._window_lock(sk):
                 cur = list(self._dense.get(sk) or [])
-                visible = len(filter_blocked_briefs(cur, blocked))
+                visible = count_visible_briefs(cur, blocked, cap=need)
                 if visible < need:
                     await self._extend_dense(
                         scope, cat, need + (len(cur) - visible))
@@ -586,7 +632,26 @@ class DenseWindowMixin:
         if generation != self._cache_generation:
             return []
         dense = list(self._dense.get(sk) or [])
-        return filter_blocked_briefs(dense, blocked)[offset:offset + limit]
+        rows = take_visible_briefs(
+            dense, offset + limit, blocked)[offset:offset + limit]
+        # 预取触发面扩宽（issue#25 P0-1）：分类库窗口集数不足的
+        # 条目后台补 detail（限量 8、全局门控不阻塞出墙）。
+        try:
+            _srcs = []
+            for _b in rows:
+                _sid = str(_b.get("catalog_source")
+                           or str(_b.get("online_id") or "")
+                           .split(":", 1)[0])
+                _s = self._source_by_id(_sid) if _sid else None
+                if _s and _s not in _srcs:
+                    _srcs.append(_s)
+            if _srcs:
+                providers.schedule_hot_detail_prewarm(
+                    rows, _srcs, limit=8)
+        except (AttributeError, TypeError, ValueError, RuntimeError):
+            _log.debug("catalog detail prefetch schedule failed",
+                       exc_info=True)
+        return rows
 
     def _window_lock(self, sk: str) -> asyncio.Lock:
         lock = self._window_locks.get(sk)

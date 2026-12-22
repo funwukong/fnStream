@@ -571,8 +571,7 @@ async def _vod_line_detail(guid: str, client) -> JSONResponse | None:
     # 线路卡详情是选集墙入口：idj/drpy 占位 brief 未加载 detail
     # 时先懒加载（有界等待），否则卡片 type=Movie、集数 0，客户端
     # 不再请求 season/episode，表现为能播第一集但没可选集数。
-    brief = await _ensure_idj_folder_detail(og) \
-        or store.get_title_by_guid(og)
+    brief = await _ensure_title_detail(og)
     if not brief:
         return None
     if _is_pansou_line_name(line):
@@ -628,6 +627,39 @@ async def _ensure_idj_folder_detail(parent: str) -> dict | None:
             _log.debug("idj folder detail load pending: guid=%s",
                        parent, exc_info=True)
         brief = store.get_title_by_guid(parent) or brief
+    return brief
+
+
+async def _ensure_title_detail(guid: str) -> dict | None:
+    """详情/季/集路由统一懒加载兜底（issue#25 P0-1）。
+
+    idj/drpy 未加载走 _load_idj_detail；CMS brief 集数不足走
+    providers.ensure_brief_detail 同步补 detail（有界等待，超时
+    后台继续）。此前 CMS 只靠后台预取，聚合搜索/分类库不排预取
+    时选集墙恒只有 brief 的 1 集。返回最新 brief（或 None）。
+    """
+    brief = store.get_title_by_guid(guid)
+    if not brief:
+        brief = await _ensure_idj_folder_detail(guid)
+    if not brief:
+        return None
+    kind = str((brief.get("locator") or {}).get("kind") or "")
+    if kind in ("idj", "drpy"):
+        if not (brief.get("locator") or {}).get("loaded_at"):
+            await _app_name("_load_idj_detail")(guid)
+            brief = store.get_title_by_guid(guid) or brief
+        return brief
+    try:
+        if providers.title_needs_detail(brief):
+            wait = float(os.environ.get(
+                "FNMEDIA_CMS_DETAIL_WAIT", "6") or 6)
+            await providers.ensure_brief_detail(
+                brief, config.all_sources(), timeout=wait)
+            brief = store.get_title_by_guid(guid) or brief
+    except (OSError, ValueError, TypeError, RuntimeError,
+            AttributeError, KeyError):
+        _log.debug("cms detail lazy load failed: guid=%s", guid,
+                   exc_info=True)
     return brief
 
 
@@ -1196,6 +1228,68 @@ async def _item_list_impl_inner(request: Request):
     if any(g and not _viewer_can_open_lib(request, g)
            for g in (aguid, parent)):
         return await forward_upstream(request)
+
+    # —— 季 parent：线路季 guid / 普通季 guid → 该季集墙 ——
+    # 此前 item/list 无解析，ancestor=库、parent=季时走库分支忽略
+    # parent，或透传官方报「电视节目不存在」（issue#25 P0-4）。
+    _ls = _parse_line_season_guid(parent or "")
+    _season_rec = None
+    if _ls is None and parent and parent not in CATALOG_GUID_CAT \
+            and parent not in CHART_GUID_CAT \
+            and not chart_cache.is_chart_guid(parent) \
+            and not _parse_cat_folder_guid(parent) \
+            and not _parse_line_folder_guid(parent) \
+            and standalone_source_of(parent) is None \
+            and _standalone_libs.standalone_cat_of(parent) is None \
+            and store.get_title_by_guid(parent) is None:
+        _season_rec = store.get_season(parent)
+    if _ls is not None or _season_rec:
+        if _ls is not None:
+            _og, _line, _sn = _ls
+        else:
+            _og, _line, _sn = _season_rec["online_guid"], None, \
+                _season_rec["season"]
+        _brief = store.get_title_by_guid(_og)
+        if _brief is not None and not _brief_viewable(request, _brief):
+            return JSONResponse(
+                {"code": -6, "msg": "此媒体库不存在", "data": None})
+        _brief = await _ensure_title_detail(_og) or _brief
+        rows = inj.episode_list(_brief, _sn, line=_line) \
+            if _brief else []
+        if _line:
+            for _row in rows:
+                _eg = _row.get("guid")
+                if _eg:
+                    try:
+                        _idx = int(_row.get("episode_number") or 1) - 1
+                    except (TypeError, ValueError):
+                        _idx = 0
+                    _row["guid"] = _line_item_guid(_og, _line, _idx)
+                    _row["media_guid"] = ep_media_guid(_eg, _line)
+                    _row["video_guid"] = ep_video_guid(_eg, _line)
+                    _row["parent_guid"] = parent
+        total = len(rows)
+        try:
+            _page = max(1, int(body.get("page")
+                               or body.get("page_index") or 1))
+        except (TypeError, ValueError):
+            _page = 1
+        try:
+            _ps = max(1, min(int(body.get("page_size") or 100), 500))
+        except (TypeError, ValueError):
+            _ps = 100
+        try:
+            _off = int(body["offset"]) if body.get("offset") \
+                is not None else (_page - 1) * _ps
+        except (TypeError, ValueError):
+            _off = (_page - 1) * _ps
+        rows = clientmod.normalize_cards(
+            rows[max(0, _off):max(0, _off) + _ps], client)
+        return JSONResponse({"code": 0, "msg": "", "data": {
+            "mdb_name": (_brief or {}).get("title") or "TV",
+            "mdb_category": "TV", "top_dir": "", "dir": parent,
+            "total": total, "list": rows, "jump_list": None}})
+
     if aguid == T4_LIB_GUID or parent == T4_LIB_GUID or t4_browser.node(parent):
         started = time.monotonic()
         node = t4_browser.node(parent)
@@ -1950,6 +2044,29 @@ async def item_detail_impl(guid: str, request: Request):
         line_detail = await _vod_line_detail(guid, _client_of(request))
         if line_detail is not None:
             return line_detail
+    _line_season = _parse_line_season_guid(guid)
+    if _line_season is not None:
+        # 线路季 guid 此前 item_detail 无解析，透传官方报
+        # 「电视节目不存在」（issue#25 P0-4）。本地解析为 Season。
+        _og, _line, _sn = _line_season
+        _brief = await _ensure_title_detail(_og)
+        if not _brief:
+            return JSONResponse(
+                {"code": -6, "msg": "此媒体库不存在", "data": None})
+        if not _brief_viewable(request, _brief):
+            return JSONResponse(
+                {"code": -6, "msg": "此媒体库不存在", "data": None})
+        _eps = inj.episode_list(_brief, season=_sn, line=_line)
+        _data = inj.season_item(_brief, {
+            "guid": guid, "season": _sn,
+            "episode_guids": [e["guid"] for e in _eps]})
+        _data["parent_guid"] = _line_item_guid(_og, _line, 0)
+        _data["number_of_episodes"] = len(_eps)
+        _data["local_number_of_episodes"] = len(_eps)
+        return JSONResponse(
+            {"code": 0, "msg": "",
+             "data": clientmod.normalize_detail(
+                 _data, _client_of(request))})
     cat_folder = _parse_cat_folder_guid(guid)
     if cat_folder is not None:
         sub_detail = _catalog_subcat_detail(cat_folder[0], cat_folder[1],
@@ -2202,6 +2319,7 @@ async def item_detail_impl(guid: str, request: Request):
                     extra_keys={vlibsmod.make_key(vlibsmod.K_CHART,
                                                   meta.get("cat", "tv"))}):
                 return JSONResponse({"code": -6, "msg": "此媒体库不存在", "data": None})
+            bound = await _ensure_title_detail(guid) or bound
             data = inj.detail_item(bound)
             _apply_marks(data)
             # 用榜单的优质海报/评分/简介覆盖资源站元数据
@@ -2332,6 +2450,9 @@ async def item_detail_impl(guid: str, request: Request):
         # 拦截点，淘汰后拒绝会误伤断点续播类直达详情。
         if parent is not None and not _brief_viewable(request, parent):
             return JSONResponse({"code": -6, "msg": "此媒体库不存在", "data": None})
+        if parent is not None:
+            await _ensure_title_detail(ep.get("online_guid") or "")
+            ep = store.get_episode(guid) or ep
         data = inj.episode_item(ep)
         _apply_marks(data)
         return JSONResponse({"code": 0, "msg": "",
@@ -2342,6 +2463,8 @@ async def item_detail_impl(guid: str, request: Request):
         brief = store.get_title_by_guid(tv)
         if brief is not None and not _brief_viewable(request, brief):
             return JSONResponse({"code": -6, "msg": "此媒体库不存在", "data": None})
+        brief = await _ensure_title_detail(tv) or brief
+        season = store.get_season(guid) or season
         data = inj.season_item(brief, dict(season, guid=guid))
         return JSONResponse({"code": 0, "msg": "",
                              "data": clientmod.normalize_detail(data, client)})
@@ -2351,11 +2474,10 @@ async def item_detail_impl(guid: str, request: Request):
         brief = store.get_title_by_guid(guid)
     if not brief:
         return await forward_upstream(request)
-    if (brief.get("locator") or {}).get("kind") in ("idj", "drpy") and not (brief.get("locator") or {}).get("loaded_at"):
-        await _load_idj_detail(guid)
-        brief = store.get_title_by_guid(guid) or brief
     if not _brief_viewable(request, brief):
         return JSONResponse({"code": -6, "msg": "此媒体库不存在", "data": None})
+    # idj/drpy 与 CMS 集数不足统一同步懒加载（有界等待）
+    brief = await _ensure_title_detail(guid) or brief
     data = inj.detail_item(brief)
     # TMDB is detail-only and bounded; search/catalog/playback never wait on it.
     # .db 有真海报时以库内元数据为准不外查；无海报且非成人库时
@@ -2455,11 +2577,14 @@ async def season_list_impl(guid: str, request: Request):
         brief = store.get_title_by_guid(guid)
     if not brief:
         return await forward_upstream(request)
-    if (brief.get("locator") or {}).get("kind") in ("idj", "drpy") and not (brief.get("locator") or {}).get("loaded_at"):
-        await _load_idj_detail(guid)
-        brief = store.get_title_by_guid(guid) or brief
+    if not _brief_viewable(request, brief):
+        return JSONResponse(
+            {"code": -6, "msg": "此媒体库不存在", "data": None})
+    brief = await _ensure_title_detail(guid) or brief
     if not inj.is_tv(brief):
-        return await forward_upstream(request)
+        # 已知在线 guid 补 detail 后仍非 TV：本地回空表，不透传
+        # 官方（官方无此节目，报「电视节目不存在」）。
+        return JSONResponse({"code": 0, "msg": "", "data": []})
     client = _client_of(request)
     rows = inj.season_list(brief)
     if fixed_line:
@@ -2527,22 +2652,26 @@ async def episode_list_impl(guid: str, request: Request):
         guid = parsed_line[0]
     season = store.get_season(guid)
     tv = season["online_guid"] if season else None
-    if not tv:
-        brief = store.get_title_by_guid(guid)
-        if brief and inj.is_tv(brief):
-            tv = guid
+    if not tv and store.get_title_by_guid(guid):
+        tv = guid
     if not tv:
         return await forward_upstream(request)
     _brief = store.get_title_by_guid(tv)
-    if _brief and (_brief.get("locator") or {}).get("kind") in ("idj", "drpy") \
-            and not (_brief.get("locator") or {}).get("loaded_at"):
-        await _load_idj_detail(tv)
+    if _brief is not None and not _brief_viewable(request, _brief):
+        return JSONResponse(
+            {"code": -6, "msg": "此媒体库不存在", "data": None})
+    # CMS/idj 集数不足先同步补 detail 再判 TV/取集（issue#25）
+    _brief = await _ensure_title_detail(tv) or _brief
+    if not season and not (_brief and inj.is_tv(_brief)):
+        return JSONResponse({"code": 0, "msg": "", "data": []})
     error = await _app_name("_load_t4_detail")(tv, request)
     if error is not None:
         return error
     client = _client_of(request)
+    season = store.get_season(guid) or season
     season_number = season["season"] if season else fixed_season
-    rows = inj.episode_list(store.get_title_by_guid(tv), season_number)
+    rows = inj.episode_list(
+        store.get_title_by_guid(tv), season_number, line=fixed_line)
     if fixed_line:
         line_season = _line_season_guid(tv, fixed_line, season_number or 1)
         for row in rows:

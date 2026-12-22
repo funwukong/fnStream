@@ -520,7 +520,8 @@ async def _build_mediadb_virtual_cards_inner(request: Request, viewer: dict,
                     _standalone_libs.standalone_cat_mdb(s, cat))
                 if _is_script_lib(s) or str(s.get("kind") or "") == "dblib":
                     ps = [inj._poster(p) for p in
-                          _standalone_libs.standalone_cat_posters(
+                          await asyncio.to_thread(
+                              _standalone_libs.standalone_cat_posters,
                               s, cat, 8) if p]
                     card["poster"] = ps[0] if ps else ""
                     card["posters"] = ps
@@ -531,7 +532,8 @@ async def _build_mediadb_virtual_cards_inner(request: Request, viewer: dict,
             continue
         if str(s.get("kind") or "") == "dblib":
             import dblib as _dblib
-            ps = [inj._poster(x) for x in _dblib.posters(s, 8) if x]
+            ps = [inj._poster(x) for x in await asyncio.to_thread(
+                _dblib.posters, s, 8) if x]
             card = _card(standalone_lib_guid(scope), standalone_lib_name(s),
                          "Mix")
             card["poster"] = ps[0] if ps else ""
@@ -862,7 +864,8 @@ async def mdb_detail_impl(guid: str, request: Request):
                     if s["id"] == sid), None)
         if src is not None:
             posters = [inj._poster(p) for p in
-                       _standalone_libs.standalone_cat_posters(
+                       await asyncio.to_thread(
+                           _standalone_libs.standalone_cat_posters,
                            src, cat, 8) if p]
             payload = {
                 "guid": guid,
@@ -884,7 +887,8 @@ async def mdb_detail_impl(guid: str, request: Request):
         src = next((s for s in config.all_sources() if s["id"] == sscope), {})
         if str(src.get("kind") or "") == "dblib":
             import dblib as _dblib
-            posters = [inj._poster(x) for x in _dblib.posters(src, 8) if x]
+            posters = [inj._poster(x) for x in await asyncio.to_thread(
+                _dblib.posters, src, 8) if x]
             payload = {
                 "guid": guid, "name": standalone_lib_name(src),
                 "category": "Mix", "dir_list": [], "lan": "zh-CN",
@@ -1055,7 +1059,8 @@ async def mediadb_sum_impl(request: Request):
                         s, deep_target=providers.IDJ_PREWARM_DEEP_TARGET),
                         name=f"idj-warm:{scope}")
             for cat in cat_plan[scope]:
-                n = _standalone_libs.standalone_cat_count(s, cat)
+                n = await asyncio.to_thread(
+                    _standalone_libs.standalone_cat_count, s, cat)
                 if n:
                     payload["data"][_standalone_libs.standalone_cat_lib_guid(
                         scope, cat)] = n
@@ -1063,7 +1068,7 @@ async def mediadb_sum_impl(request: Request):
             continue
         if str(s.get("kind") or "") == "dblib":
             import dblib as _dblib
-            n = _dblib.count(s)
+            n = await asyncio.to_thread(_dblib.count, s)
             if n:
                 payload["data"][standalone_lib_guid(scope)] = n
                 total_added += n

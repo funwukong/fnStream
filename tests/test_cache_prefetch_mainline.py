@@ -221,7 +221,7 @@ def test_schedule_detail_prefetch_applies(monkeypatch):
         assert time.monotonic() - t0 < 0.2  # 不阻塞首屏
         await _drain(0.5)
         assert sum(len(v) for v in title.sources.values()) == 2
-        assert title.locator["loaded_at"] == 1
+        assert title.locator["loaded_at"] > 1
         assert detail_prefetch.info()["completed"] == 1
     asyncio.run(main())
 

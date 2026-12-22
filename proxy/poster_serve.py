@@ -284,36 +284,50 @@ async def _load_poster_image(request, url, extra, key):
 
 
 _POSTER_REFILLING: set = set()
+_PLACEHOLDER_SEM = asyncio.Semaphore(2)
 
 
-async def _poster_refill(request, url, extra, key) -> None:
+async def _poster_refill(request, url, extra, key,
+                         main_key=None) -> None:
     """排队占位后台回填：同 host 冷缓存首屏 22 张只有前 4 张能回源，
     其余排队超时出占位且不回填，重进每轮只补几张（.db 库 991/1000
     海报同 host 时整墙占位）。后台错峰重试入正/磁盘缓存，下次进墙
-    直接命中；单 key 单飞，最多 3 轮。"""
+    直接命中；单 key 单飞，最多 3 轮。熔断（circuit）冷却约 20s，
+    重试间隔须盖过冷却，否则 3 轮全打在熔断期内白费。候选图成功
+    同时回填主 key，下次不先试已坏主图。"""
+    delay = 2.0
     try:
         for attempt in range(3):
-            await asyncio.sleep(2.0 + attempt * 3.0
+            await asyncio.sleep(delay + attempt * 3.0
                                 + (hash(key) % 100) / 50.0)
-            if _poster_ok_get(key) is not None:
+            hit = _poster_ok_get(key)
+            if hit is not None:
+                if main_key and main_key != key:
+                    _poster_ok_put(main_key, *hit)
                 return
             hit, reason = await poster_queue().load(
                 key,
                 lambda: _load_poster_image(request, url, extra, key),
                 _managed_task)
-            if hit is not None or reason not in ("queue", "circuit"):
+            if hit is not None:
+                if main_key and main_key != key:
+                    _poster_ok_put(main_key, *hit)
                 return
+            if reason not in ("queue", "circuit"):
+                return
+            delay = 22.0 if reason == "circuit" else 2.0
     except (OSError, RuntimeError, ValueError, TypeError, KeyError):
         _log.debug("poster refill failed", exc_info=True)
     finally:
         _POSTER_REFILLING.discard(key)
 
 
-def _schedule_poster_refill(request, url, extra, key) -> None:
+def _schedule_poster_refill(request, url, extra, key,
+                            main_key=None) -> None:
     if key in _POSTER_REFILLING or len(_POSTER_REFILLING) >= 64:
         return
     _POSTER_REFILLING.add(key)
-    _managed_task(_poster_refill(request, url, extra, key),
+    _managed_task(_poster_refill(request, url, extra, key, main_key),
                   name="poster-refill")
 
 
@@ -335,11 +349,20 @@ async def _serve_online_poster(tok_path: str, request: Request) -> Response:
         "16x9", "1", "landscape")
     if poster_placeholder.is_placeholder_ref(u):
         # 本地占位海报（.db 无海报条目）：服务端现生成，不回源。
+        # token 未签名，任意 title 可批量构造：渲染限并发 2，
+        # 忙时回通用占位（不缓存到该 title），防 CPU/cache churn。
         spec = poster_placeholder.parse_placeholder_ref(u) or {}
-        content, ctype = await asyncio.to_thread(
-            poster_placeholder.render_placeholder,
-            spec.get("title", "本地库"), spec.get("category", ""),
-            spec.get("year", ""), want_landscape)
+        if _PLACEHOLDER_SEM.locked():
+            content, ctype = await asyncio.to_thread(
+                poster_placeholder.render_placeholder,
+                "本地库", "", "", want_landscape)
+        else:
+            async with _PLACEHOLDER_SEM:
+                content, ctype = await asyncio.to_thread(
+                    poster_placeholder.render_placeholder,
+                    spec.get("title", "本地库"),
+                    spec.get("category", ""),
+                    spec.get("year", ""), want_landscape)
         return Response(
             content=content, status_code=200, media_type=ctype,
             headers={"Cache-Control": "max-age=86400",
@@ -412,7 +435,7 @@ async def _serve_online_poster(tok_path: str, request: Request) -> Response:
                 _pp_neg._poster_neg_put(cand_key)
             if hit is None and _reason in _pp_neg.POSTER_TRANSIENT_REASONS:
                 _schedule_poster_refill(request, cand_clean, cand_extra,
-                                        cand_key)
+                                        cand_key, main_key=key)
             if hit is not None:
                 if cand_key != key:
                     _poster_ok_put(key, *hit)

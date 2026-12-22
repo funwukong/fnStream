@@ -30,7 +30,8 @@ import providers
 from store import make_guid
 
 from catalog_dense import (_PAGE_CACHE_MAX, DenseWindowMixin,
-                           blocked_source_ids, filter_blocked_briefs)
+                           blocked_source_ids, count_visible_briefs,
+                           filter_blocked_briefs, take_visible_briefs)
 from catalog_routes import (CATALOG_SCHEMA_VERSION, CLASS_REFRESH,
                             DEEP_FETCH_CONCURRENCY, DENSE_STATE, EMPTY_TTL,
                             MAX_PAGES, PAGE_TTL, PROBE_CONCURRENCY,
@@ -669,7 +670,7 @@ class Catalog(RouteRefreshMixin, DenseWindowMixin):
         """已实际找到并去重的可见条目数（停用/失效源影片不计）。"""
         with self._lock:
             dense = list(self._dense.get(self._scope_key(scope, cat)) or [])
-        return len(filter_blocked_briefs(dense))
+        return count_visible_briefs(dense)
 
     def cached_dense(self, cat: str, limit: int = 40,
                      scope: str = AGG_SCOPE) -> list[dict]:
@@ -681,7 +682,7 @@ class Catalog(RouteRefreshMixin, DenseWindowMixin):
         """
         with self._lock:
             dense = list(self._dense.get(self._scope_key(scope, cat)) or [])
-        return filter_blocked_briefs(dense)[:max(0, int(limit))]
+        return take_visible_briefs(dense, max(0, int(limit)))
 
     def search_dense(self, cat: str, keyword: str, limit: int = 40,
                      scope: str = AGG_SCOPE) -> list[dict]:
@@ -716,8 +717,16 @@ class Catalog(RouteRefreshMixin, DenseWindowMixin):
             return []
         if not blocked:
             return index.search(keyword, limit=limit)
-        hits = index.search(keyword, limit=max(limit, len(dense)))
-        return filter_blocked_briefs(hits, blocked)[:limit]
+        # 逐步扩大 top-k：有任一停用源就全量搜索再过滤会让常见词
+        # 退化为全 dense 打分；可见数够或候选耗尽即停。
+        k = max(limit * 2, limit + 16)
+        while True:
+            hits = index.search(keyword, limit=k)
+            visible = filter_blocked_briefs(hits, blocked)
+            if len(visible) >= limit or len(hits) < k \
+                    or k >= len(dense):
+                return visible[:limit]
+            k = min(len(dense), k * 4)
 
     def dense_fingerprint(self, scope: str = AGG_SCOPE) -> tuple[int, ...]:
         """各大类 dense 长度元组（纯本地、零网络）：详情关联缓存的
