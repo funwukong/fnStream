@@ -53,9 +53,11 @@ fi
 rm -rf "${STAGE}"
 mkdir -p "${STAGE}/app/repo" "${STAGE}/app/ui"
 
-# 暂存（--stage-only，冒烟用）保留 tests/：冒烟要在暂存树里跑 pytest 子集；
-# 正式打包时排除 tests/，测试不进分发包（但无条件排除会让暂存树里没有
-# tests/，冒烟 pytest 直接失败）。
+# 暂存（--stage-only，冒烟用）保留 tests/ 与 requirements-dev.txt：冒烟要
+# 在暂存树里装测试依赖并跑 pytest 子集（CI「安装冒烟依赖」指向暂存树内
+# 的 requirements-dev.txt，其 -r requirements.txt 相对引用也靠暂存树满足）；
+# 正式打包时排除两者，测试与开发依赖不进分发包（但无条件排除会让暂存树
+# 里没有 tests/，冒烟 pytest 直接失败）。
 # 默认使用仓库内纯 Python 打包器，避免外部 fnpack 下载端点失效；
 # 传入 --fnpack 或 FNPACK 时仍保留原生 fnpack 流程。
 USE_PY_FPK=0
@@ -75,7 +77,7 @@ ALLOW_INCLUDES=(
   --include='/声明.md'
 )
 if [ "${STAGE_ONLY}" -eq 1 ]; then
-  ALLOW_INCLUDES+=(--include='/tests/***' --include='/requirements-dev.txt')
+  ALLOW_INCLUDES+=(--include='/tests/***' --include='/requirements-dev.txt' --include='/.github/***')
 fi
 rsync -a --delete \
   --exclude='.venv/' --exclude='__pycache__/' --exclude='*.pyc' \

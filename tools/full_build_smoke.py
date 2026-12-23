@@ -75,7 +75,16 @@ import providers
 assert appmod.features.DDUO is True
 assert appmod.features.ADULT is True
 assert appmod.features.DRPY is True
-routes = {getattr(r, "path", None) for r in appmod.app.routes}
+def _all_routes(routes):
+    out = set()
+    for r in routes:
+        if getattr(r, "path", None):
+            out.add(r.path)
+        sub = getattr(r, "original_router", None)
+        if sub is not None:
+            out |= _all_routes(sub.routes)
+    return out
+routes = _all_routes(appmod.app.routes)
 for p in ("/v/api/v1/search/list", "/v/api/v1/item/list",
           "/v/api/v1/mediadb/list",
           "/v/api/ext/continue", "/v/api/ext/follow",
