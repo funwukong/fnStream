@@ -6,6 +6,7 @@ import time
 
 from fastapi import Request
 
+import foreground as _fg
 from fnlog import get_logger
 
 _log = get_logger("app")
@@ -131,6 +132,31 @@ import re
 store = _AppProxy("store")
 
 
+# 全超时熔断：连续整批无一成功（真机 6/6 全超时连发）时降频冷却，
+# 冷却指数退避 60s 起封顶 600s；任一批有成功即清零。探活是预测
+# 锦上添花，源站/网络整体慢时继续烧预算只拖前台。
+_CIRCUIT = {"fails": 0, "until": 0.0}
+
+
+def _circuit_open(now: float | None = None) -> bool:
+    now = time.monotonic() if now is None else now
+    return now < _CIRCUIT["until"]
+
+
+def _circuit_note(ok_count: int, total: int) -> None:
+    if total <= 0:
+        return
+    if ok_count > 0:
+        _CIRCUIT["fails"] = 0
+        _CIRCUIT["until"] = 0.0
+        return
+    _CIRCUIT["fails"] += 1
+    cooldown = min(600.0, 60.0 * (2 ** (_CIRCUIT["fails"] - 1)))
+    _CIRCUIT["until"] = time.monotonic() + cooldown
+    _log.info("browse probe circuit open %.0fs (consecutive all-fail %d)",
+              cooldown, _CIRCUIT["fails"])
+
+
 def _browse_probe_global_sem() -> asyncio.Semaphore:
     loop = asyncio.get_running_loop()
     sem = _BROWSE_PROBE_SEMS.get(id(loop))
@@ -159,9 +185,10 @@ def _browse_probe_stats() -> dict:
 def _browse_probe_enabled() -> bool:
     """浏览探活总开关：browse_probe（默认开）与 linepredict_enabled 均开才探。"""
     try:
-        cfg = config.get()
-        return bool(cfg.get("browse_probe", True)) and \
-            bool(cfg.get("linepredict_enabled", True))
+        # read_many 免整份配置深拷贝（同步 CPU 移出热路径）
+        browse_on, predict_on = config.read_many(
+            "browse_probe", "linepredict_enabled", default=True)
+        return bool(browse_on) and bool(predict_on)
     except Exception:
         _log.debug("_browse_probe_enabled failed", exc_info=True)
         return True
@@ -201,6 +228,16 @@ async def _browse_probe_worker(ogs: list[str], request: Request) -> None:
 
     只抓播放清单 / Range 首字节（_probe_latency，build_hls=False，不转码不转存）。
     总预算内完成多少记多少，超时即停；在途标记无论成败/超时/取消都清理。"""
+    # 前台优先：列表/海报载入在途时探活让路；等不到空闲整批丢弃
+    # （下次浏览再探），绝不与前台抢循环/连接。
+    if _circuit_open():
+        _BROWSE_PROBE_STATS["skipped_circuit"] = \
+            _BROWSE_PROBE_STATS.get("skipped_circuit", 0) + 1
+        return
+    if not await _fg.wait_idle(timeout=8.0):
+        _BROWSE_PROBE_STATS["skipped_foreground"] = \
+            _BROWSE_PROBE_STATS.get("skipped_foreground", 0) + 1
+        return
     try:
         max_lines = int(config.read("linepredict_max_lines",3) or 3)
     except (TypeError, ValueError):
@@ -287,6 +324,7 @@ async def _browse_probe_worker(ogs: list[str], request: Request) -> None:
                 cur = best.get(key)
                 if cur is None or lat < cur[1]:
                     best[key] = (line, lat)
+        _circuit_note(len(best), len(tasks))
         for key, (line, lat) in best.items():
             linepredict.remember(key, line, lat)
     finally:

@@ -1038,11 +1038,14 @@ def _record_item_guid(body: dict) -> str:
 
 # ---- item/list 请求合并 + 短缓存 ----
 # 真机日志：同一 item/list 连发 3 次各 4.5s（客户端重试重复打源站）。
-# 同 viewer + 同参数并发只执行一次；成功 JSON 结果短缓存 20s。
-_ITEM_LIST_TTL_S = 20.0
+# 同 viewer + 同参数并发只执行一次；成功 JSON 缓存 120s，过期后
+# 再 120s stale-while-revalidate（先回旧、后台单飞刷新）。旧 20s
+# TTL 比真机单请求耗时 22s 还短，缓存永远冷算（载入慢优化）。
+_ITEM_LIST_TTL_S = 120.0
 _ITEM_LIST_CACHE_MAX = 128
 _ITEM_LIST_CACHE: dict = {}
 _ITEM_LIST_INFLIGHT: dict = {}
+_ITEM_LIST_WAITERS: dict = {}
 
 
 def _item_list_key(request, raw: bytes):
@@ -1063,7 +1066,7 @@ def _item_list_key(request, raw: bytes):
     try:
         import app as _app
         _srcs = tuple((x.get("id"), x.get("api"), bool(x.get("enabled")))
-                      for x in (_app.config.get().get("sources") or [])
+                      for x in (_app.config.all_sources() or [])
                       if isinstance(x, dict))
         gen = (getattr(_app.config, "revision", None),
                getattr(_app.store, "titles_version", None),
@@ -1149,40 +1152,9 @@ def _schedule_dblib_tmdb_fill(briefs: list[dict]) -> None:
                       name="dblib-tmdb-poster-fill")
 
 
-async def item_list_impl(request: Request):
-    raw = b""
-    if request.method == "GET":
-        raw = str(request.url.query).encode()
-    else:
-        try:
-            raw = await request.body()
-        except (RuntimeError, ValueError, OSError):
-            _log.debug("item_list body read failed", exc_info=True)
-            return await _item_list_impl_inner(request)
-    key = _item_list_key(request, raw)
-    now = time.monotonic()
-    hit = _ITEM_LIST_CACHE.get(key)
-    if hit and now - hit[0] < _ITEM_LIST_TTL_S:
-        _ITEM_LIST_CACHE[key] = _ITEM_LIST_CACHE.pop(key)
-        return Response(content=hit[1], status_code=200,
-                        media_type="application/json")
-    fut = _ITEM_LIST_INFLIGHT.get(key)
-    if fut is not None and not fut.done():
-        try:
-            # shield：等待者被取消（客户端断开）不能连带取消 leader 的
-            # future，否则其他等待者会无故吃 CancelledError。
-            body = await asyncio.shield(fut)
-            return Response(content=body, status_code=200,
-                            media_type="application/json")
-        except (RuntimeError, ValueError, OSError):
-            _log.debug("item_list leader failed, retry", exc_info=True)
-    loop = asyncio.get_running_loop()
-    fut = loop.create_future()
-    # 无等待者时 leader 失败也会 set_exception；先挂回调取走异常，
-    # 免得事件循环刷 "Future exception was never retrieved"。
-    fut.add_done_callback(
-        lambda f: None if f.cancelled() else f.exception())
-    _ITEM_LIST_INFLIGHT[key] = fut
+async def _item_list_leader(request, key, fut):
+    """leader 计算：回填缓存并唤醒等待者。独立成 task 才能在
+    客户端断开且无等待者时被取消，不再白烧源站/循环。"""
     try:
         resp = await _item_list_impl_inner(request)
         body = getattr(resp, "body", None)
@@ -1205,6 +1177,80 @@ async def item_list_impl(request: Request):
     finally:
         _ITEM_LIST_INFLIGHT.pop(key, None)
 
+
+def _item_list_start_leader(request, key):
+    loop = asyncio.get_running_loop()
+    fut = loop.create_future()
+    fut.add_done_callback(
+        lambda f: None if f.cancelled() else f.exception())
+    _ITEM_LIST_INFLIGHT[key] = fut
+    task = loop.create_task(_item_list_leader(request, key, fut))
+    # SWR 后台刷新无人 await：取走异常防 never-retrieved 刷日志。
+    task.add_done_callback(
+        lambda t: None if t.cancelled() else t.exception())
+    return fut, task
+
+
+async def item_list_impl(request: Request):
+    raw = b""
+    if request.method == "GET":
+        raw = str(request.url.query).encode()
+    else:
+        try:
+            raw = await request.body()
+        except (RuntimeError, ValueError, OSError):
+            _log.debug("item_list body read failed", exc_info=True)
+            return await _item_list_impl_inner(request)
+    key = _item_list_key(request, raw)
+    now = time.monotonic()
+    hit = _ITEM_LIST_CACHE.get(key)
+    if hit:
+        age = now - hit[0]
+        if age < _ITEM_LIST_TTL_S:
+            _ITEM_LIST_CACHE[key] = _ITEM_LIST_CACHE.pop(key)
+            return Response(content=hit[1], status_code=200,
+                            media_type="application/json")
+        if age < _ITEM_LIST_TTL_S * 2:
+            # SWR：先回旧结果，后台单飞刷新（无在途 leader 才起）。
+            if key not in _ITEM_LIST_INFLIGHT:
+                _item_list_start_leader(request, key)
+            return Response(content=hit[1], status_code=200,
+                            media_type="application/json")
+    fut = _ITEM_LIST_INFLIGHT.get(key)
+    if fut is not None and not fut.done():
+        _ITEM_LIST_WAITERS[key] = _ITEM_LIST_WAITERS.get(key, 0) + 1
+        try:
+            body = await asyncio.shield(fut)
+            return Response(content=body, status_code=200,
+                            media_type="application/json")
+        except (RuntimeError, ValueError, OSError):
+            _log.debug("item_list leader failed, retry", exc_info=True)
+        finally:
+            _ITEM_LIST_WAITERS[key] = max(
+                0, _ITEM_LIST_WAITERS.get(key, 1) - 1)
+    fut, task = _item_list_start_leader(request, key)
+    # 断开取消：leader 客户端已断开且无其他等待者时取消计算；
+    # 有等待者则照常算完喂等待者。轮询 is_disconnected 有界。
+    async def _watch_disconnect():
+        try:
+            while not task.done():
+                await asyncio.sleep(0.25)
+                if _ITEM_LIST_WAITERS.get(key, 0) > 0:
+                    continue
+                try:
+                    gone = await request.is_disconnected()
+                except (RuntimeError, ValueError, OSError, AttributeError):
+                    return
+                if gone:
+                    task.cancel()
+                    return
+        except asyncio.CancelledError:
+            return
+    watcher = asyncio.ensure_future(_watch_disconnect())
+    try:
+        return await task
+    finally:
+        watcher.cancel()
 
 async def _item_list_impl_inner(request: Request):
     # TV/App 用 POST JSON；电脑 Web 用 GET query。两种形状都必须在本地接管
@@ -1710,7 +1756,7 @@ async def _item_list_impl_inner(request: Request):
             if not _window_task.done():
                 _keep_window_task(_window_task)
             raise
-        except Exception:  # noqa: BLE001
+        except (RuntimeError, ValueError, OSError, AttributeError):
             # 分类表/缓存内部异常只影响当前页：降级已物化条目，
             # 无缓存才回同构空墙，由后台刷新补齐。
             _log.warning("catalog window failed: cat=%s offset=%s",

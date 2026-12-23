@@ -9,6 +9,7 @@ import urllib.parse
 from fastapi import Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
+import foreground as _fg
 from fnlog import get_logger
 
 _log = get_logger("app")
@@ -138,8 +139,30 @@ def _diagnostic_query(request: Request) -> str:
         for k, v in request.query_params.multi_items()])
 
 
+def _is_foreground_path(p: str) -> bool:
+    """前台载入路径：API/海报计入闸门；seg 分片流不计（持续播放
+    不应把后台预取永久饿死，起播类 API 已计入）。"""
+    if p.endswith("/seg"):
+        return False
+    return p.startswith(("/v/api/v1/", "/v/online/poster", "/online/",
+                         "/v/api/v1/sys/img/"))
+
+
 async def _access_impl(request: Request, call_next):
     started = time.monotonic()
+    _fg_on = _is_foreground_path(request.url.path)
+    if _fg_on:
+        _fg.note_start()
+        _fg.ensure_lag_monitor()
+    try:
+        return await _access_inner(request, call_next, started)
+    finally:
+        if _fg_on:
+            _fg.note_end()
+
+
+async def _access_inner(request: Request, call_next, started: float):
+    _auth_ms = 0
     # Keep the management surface available while disabled so the extension can
     # be turned back on; all client-facing requests fall through to fnOS.
     _path = request.url.path
@@ -169,7 +192,9 @@ async def _access_impl(request: Request, call_next):
                                           "/v/api/v1/search/",
                                           "/v/api/v1/favorite/",
                                           "/v/api/ext/favorite")):
+            _t_auth = time.monotonic()
             _u = await asyncio.to_thread(fnusersmod.resolve, request)
+            _auth_ms = int((time.monotonic() - _t_auth) * 1000)
             if _u.get("known"):
                 _marks_tokens = marksmod.set_current_user(
                     _u.get("guid"), bool(_u.get("is_admin")))
@@ -180,6 +205,7 @@ async def _access_impl(request: Request, call_next):
         _log.debug("_access failed", exc_info=True)
         _hist_tokens = None
         _marks_tokens = None
+    _t_handler = time.monotonic()
     try:
         resp = await call_next(request)
     except Exception as exc:  # noqa: BLE001
@@ -213,10 +239,14 @@ async def _access_impl(request: Request, call_next):
                                or _sampled_log("access"))
                  else _log.debug)
         _ph = 1 if resp.headers.get("X-fnmedia-Placeholder") else 0
-        _emit("%s %s -> %s client=%s elapsed_ms=%d placeholder=%d",
+        _handler_ms = int((time.monotonic() - _t_handler) * 1000)
+        _emit("%s %s -> %s client=%s elapsed_ms=%d placeholder=%d "
+              "auth_ms=%d handler_ms=%d fg_inflight=%d loop_lag_ms=%.0f",
               request.method,
               (p + ("?" + query if query else ""))[:120],
-              resp.status_code, _client_of(request).label, elapsed_ms, _ph)
+              resp.status_code, _client_of(request).label, elapsed_ms, _ph,
+              _auth_ms, _handler_ms, _fg.inflight(),
+              _fg.stats()["last_lag_ms"])
     _live_record(request, resp.status_code, p)
     return resp
 

@@ -1185,6 +1185,13 @@ class DenseWindowMixin:
                 page_sem = asyncio.Semaphore(4)
 
                 async def _warm_page(cat):
+                    # 预热前台让路：载入在途等空闲再取页（封顶防饿死）。
+                    try:
+                        import foreground as _fg
+                        await _fg.wait_idle(timeout=15.0)
+                    except (ImportError, RuntimeError):
+                        _log.debug("foreground gate unavailable",
+                                   exc_info=True)
                     async with page_sem:
                         return await self.get_page(cat, 1, scope)
 

@@ -143,7 +143,7 @@ def _note_result(key: str, ok: bool, elapsed_ms: float) -> None:
         _stats["failed"] += 1
 
 
-async def _run(key: str, factory) -> bool:
+async def _run(key: str, factory, kind: str = "detail") -> bool:
     _inflight.add(key)
     t0 = time.monotonic()
     ok = False
@@ -155,6 +155,14 @@ async def _run(key: str, factory) -> bool:
         while time.monotonic() < wait_until:
             await asyncio.sleep(min(
                 0.25, wait_until - time.monotonic()))
+        # 前台闸门：API/海报载入在途时让路（next_ep 与播放相邻豁免，
+        # 它本身就是为下一次起播服务）。等待封顶防饿死。
+        if kind != "next_ep":
+            try:
+                import foreground as _fg
+                await _fg.wait_idle(timeout=_FOREGROUND_WAIT_MAX)
+            except (ImportError, RuntimeError):
+                _log.debug("foreground gate unavailable", exc_info=True)
         async with _gate():
             ok = bool(await factory())
     except asyncio.CancelledError:
@@ -203,7 +211,7 @@ def schedule(items, *, kind: str = "detail",
             continue
         # 先占位防同批重复 key 双排（_run 真正启动前也算在飞）。
         _inflight.add(key)
-        task = loop.create_task(_run(key, factory),
+        task = loop.create_task(_run(key, factory, kind),
                                 name=f"detail-prefetch-{kind}")
         _tasks.add(task)
         task.add_done_callback(_tasks.discard)

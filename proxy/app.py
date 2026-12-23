@@ -796,8 +796,8 @@ app.router.routes.extend(hls_router.routes)
 # 不标坏线（一次轻量探测失败不等于线路已死，坏线标记仍只走 _mark_line_bad）。
 _BROWSE_PROBE_MAX_TITLES = 6        # 单次浏览最多探活的影片数（首屏前几部）
 _BROWSE_PROBE_CONCURRENCY = 2       # 全局探活并发上限（见下，全 worker 共用）
-_BROWSE_PROBE_PER_LINE_TIMEOUT = 5.0  # 单线探测超时（秒，与 _PROBE_TIMEOUT 同口径）
-_BROWSE_PROBE_BUDGET = 12.0         # 单次浏览触发的探活总耗时上限（秒），超时即停
+_BROWSE_PROBE_PER_LINE_TIMEOUT = 3.0  # 单线探测超时（秒，载入慢优化：慢线不值得等）
+_BROWSE_PROBE_BUDGET = 3.0          # 单次浏览探活总预算（秒）：12s 预算真机全超时烧满拖前台
 _BROWSE_PROBE_TASKS: set[asyncio.Task] = set()  # 在途浏览探活任务（仅跟踪，不作他用）
 # 全局预算（全面分析第一批⑥）：此前每个列表请求各起一个 worker、
 # 各带一份 3 路信号量，连续翻页/多端浏览时探活并发无界叠加，与
@@ -813,7 +813,8 @@ _BROWSE_PROBE_RATE_PER_MIN = 60
 _BROWSE_PROBE_SEMS: dict[int, asyncio.Semaphore] = {}
 _BROWSE_PROBE_STARTS: list[float] = []  # 近一分钟探活启动时间戳
 _BROWSE_PROBE_STATS = {"scheduled": 0, "skipped_workers": 0,
-                       "skipped_rate": 0, "probes": 0}
+                       "skipped_rate": 0, "probes": 0,
+                       "skipped_foreground": 0, "skipped_circuit": 0}
 
 
 

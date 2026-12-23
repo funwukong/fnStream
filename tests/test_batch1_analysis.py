@@ -219,9 +219,9 @@ def test_mediadb_swr_stale_then_background_refresh(monkeypatch):
            "anchor": "", "inserted": 1}
     appmod._invalidate_mediadb_list_cache()
     appmod._mediadb_list_cache_put(key, old)
-    # 回拨到过期 10s（新鲜期 5s 已过、stale 窗口 30s 内）
+    # 回拨到过期 40s（新鲜期 30s 已过、stale 窗口 120s 内）
     ts, val = appmod._MEDIADB_LIST_CACHE[key]
-    appmod._MEDIADB_LIST_CACHE[key] = (ts - 10, val)
+    appmod._MEDIADB_LIST_CACHE[key] = (ts - 40, val)
     assert appmod._mediadb_list_cache_get(key) is None
     stale = appmod._mediadb_list_cache_get_stale(key)
     assert stale["rest"][0]["guid"] == "old"

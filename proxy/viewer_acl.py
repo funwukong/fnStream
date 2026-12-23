@@ -608,12 +608,12 @@ def _favorite_viewable(request: Request, rec: dict, _ctx=None) -> bool:
 # 3) 榜单冷缓存不在请求路径等刷新：只用现有缓存出卡，空榜时后台
 #    触发一次刷新（单飞 + 60s 冷却，防失败时反复打豆瓣）。
 _MEDIADB_CARD_BUDGET_S = 0.8
-_MEDIADB_LIST_CACHE_TTL_S = 5.0
+_MEDIADB_LIST_CACHE_TTL_S = 30.0  # 载入慢优化：5s 新鲜期太短，配置靠 revision 入键失效
 # SWR（全面分析第一批⑦）：新鲜期 5s 直回；过期后 30s 内先回旧卡片、
 # 后台单飞刷新（下次请求即新），首页不再每 5s 有一请求同步等构造；
 # 超过 stale 窗口才同步构造。配置变更靠 revision 入键立即换键，
 # 旧键 stale 不会被误用，SWR 不延迟配置生效。
-_MEDIADB_LIST_CACHE_STALE_S = 30.0
+_MEDIADB_LIST_CACHE_STALE_S = 120.0
 _MEDIADB_LIST_CACHE_MAX = 64
 _MEDIADB_LIST_CACHE: dict[tuple, tuple[float, dict]] = {}
 _MEDIADB_REFRESHING: set[tuple] = set()  # 后台刷新单飞键集

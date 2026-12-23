@@ -150,10 +150,45 @@ DEEP_FETCH_CONCURRENCY = 4
 # 内存工人 3：路由探测有界并发。首轮每个 (源,类) 只探首选叶子，源多
 # 时约 100 路突发；信号量 12 把在途探测压到有界范围，慢源不再互相
 # 挤占连接，也不放大对源站的请求压力（只限流，不多发请求）。
-PROBE_CONCURRENCY = 6  # 建库探测并发下调，避免 CPU 打满停服
+PROBE_CONCURRENCY = 3  # 建库探测并发下调（载入慢优化）：前台优先，死源冷却跳过补回轮次时长
 # 内存工人 3：单源独立库交错 merged 缓存 TTL。页缓存本身 10 分钟，
 # merged 只取 60s：同一浏览会话内翻页直接切片，深翻不再每次从 0
 # 重建 O(offset) 合并；路由刷新/_updated 变化时立即失效，不靠 TTL。
+# 死源冷却（载入慢优化）：整轮探测零成功且失败>=阈值的源，下一轮
+# 直接跳过探测（保留旧路由，partial 口径），冷却指数退避 30min 起
+# 封顶 6h；任一成功清零。不删源、不停用，用户源原样保留。
+_DEAD_SOURCE: dict[str, dict] = {}
+_DEAD_FAIL_MIN = 4
+_DEAD_COOLDOWN_S = 1800.0
+_DEAD_COOLDOWN_CAP_S = 6 * 3600.0
+
+
+def _dead_source_cooling(sid: str, now: float | None = None) -> bool:
+    ent = _DEAD_SOURCE.get(str(sid))
+    if not ent:
+        return False
+    now = time.monotonic() if now is None else now
+    return now < ent.get("until", 0.0)
+
+
+def _dead_source_note_round(results: dict) -> None:
+    """results: sid -> [ok_count, fail_count]，整轮结束记账。"""
+    now = time.monotonic()
+    for sid, (ok, fail) in results.items():
+        sid = str(sid)
+        if ok > 0:
+            _DEAD_SOURCE.pop(sid, None)
+        elif fail >= _DEAD_FAIL_MIN:
+            ent = _DEAD_SOURCE.get(sid) or {"rounds": 0}
+            ent["rounds"] = int(ent.get("rounds") or 0) + 1
+            cooldown = min(_DEAD_COOLDOWN_CAP_S,
+                           _DEAD_COOLDOWN_S * (2 ** (ent["rounds"] - 1)))
+            ent["until"] = now + cooldown
+            _DEAD_SOURCE[sid] = ent
+            _log.info("catalog dead source cooldown %.0fs sid=%s rounds=%d",
+                      cooldown, sid, ent["rounds"])
+
+
 STANDALONE_MERGED_TTL = 60.0
 # Retain only a bounded prefix per standalone scope. A deep request still
 # returns its full window from the local build, but does not pin an unbounded
@@ -503,25 +538,36 @@ class RouteRefreshMixin:
             derived_routes: list[dict] = []
 
             probe_sem = asyncio.Semaphore(PROBE_CONCURRENCY)
+            _probe_round: dict[str, list[int]] = {}
+            _probe_skipped_dead = [0]
 
             async with netutil.async_client(
                     timeout=HTTP_TIMEOUT) as client:
                 async def probe_one(sid, cat, cl):
                     # 探测有界并发：首轮 + rescue 共用同一信号量，约 100 路
                     # (源,类) 探测突发变为最多 PROBE_CONCURRENCY 路在途。
+                    # 死源冷却中：不回源直接失败口径，旧路由靠 partial
+                    # 保留（见下方 _probe_partial 标记），不缩水。
+                    if _dead_source_cooling(sid):
+                        _probe_skipped_dead[0] += 1
+                        return {"_probe_failed": True, "_dead_cooldown": True}
                     async with probe_sem:
                         source = self._source_by_id(sid)
                         if not source:
                             return None
+                        _rec = _probe_round.setdefault(str(sid), [0, 0])
                         try:
                             _lst, pc = await _fetch_category_page(
                                 client, source, cl["type_id"], 1)
                         except Exception:
+                            _rec[1] += 1
                             _log.debug("probe_one failed: sid=%s", sid, exc_info=True)
                             return {"_probe_failed": True}
                         _first_page[(sid, str(cl["type_id"]))] = (_lst, pc)
                         if not _lst:
+                            _rec[1] += 1
                             return {"_probe_failed": True}
+                        _rec[0] += 1
                         return {"source_id": sid, "type_id": cl["type_id"],
                                 "type_name": cl["type_name"],
                                 "pagecount": int(pc or 0)}
@@ -568,6 +614,11 @@ class RouteRefreshMixin:
                 _res, _timed_out = await _gather_partial(
                     [rescue(s, c) for s, c in missing],
                     timeout=REFRESH_RESCUE_TIMEOUT)
+                _dead_source_note_round(_probe_round)
+                if _probe_skipped_dead[0]:
+                    _probe_partial = True
+                    _log.info("catalog probe skipped %d dead-cooldown probes",
+                              _probe_skipped_dead[0])
                 _probe_partial = _probe_partial or bool(_timed_out)
                 if _timed_out:
                     _log.warning("catalog probe rescue timeout, partial routes")

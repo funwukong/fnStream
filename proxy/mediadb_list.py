@@ -17,6 +17,7 @@ from fastapi.responses import JSONResponse, Response
 
 import catalog as catalogmod
 import standalone_libs as _standalone_libs
+import fastjson
 from fnlog import get_logger
 from viewer_acl import (_viewer_can_open_lib,                         _MEDIADB_CFG_KEYS, _MEDIADB_LIST_CACHE,
                                                 _MEDIADB_REFRESHING,
@@ -204,14 +205,20 @@ def _mediadb_list_cache_key(viewer: dict) -> tuple:
         config.maybe_reload()
     except (AttributeError, TypeError, ValueError, OSError):
         _log.debug("mediadb cache key maybe_reload failed", exc_info=True)
+    # 同步 CPU 移出热路径：不再 config.get() 整份深拷贝，只读相关键
+    # + all_sources 浅拷贝行（指纹语义不变）。
     try:
-        cfg = config.get() or {}
+        _keys = tuple(_MEDIADB_CFG_KEYS) + (
+            "standalone_cat_libs_enabled", "standalone_cat_libs_max",
+            "lib_acl")
+        _vals = config.read_many(*_keys)
+        cfg = dict(zip(_keys, _vals))
+        _sources = config.all_sources() or []
     except (AttributeError, TypeError, ValueError):
         _log.debug("mediadb cache key config read failed", exc_info=True)
         cfg = {}
+        _sources = []
     relevant = {k: cfg.get(k) for k in _MEDIADB_CFG_KEYS}
-    # 按分类建库开关/上限不在 viewer_acl 的键表里，这里补进指纹，
-    # 开关切换不吃旧缓存（config revision 本也会变，双保险）。
     for _k in ("standalone_cat_libs_enabled", "standalone_cat_libs_max"):
         relevant[_k] = cfg.get(_k)
     acl = cfg.get("lib_acl") if isinstance(cfg.get("lib_acl"), dict) else {}
@@ -219,7 +226,7 @@ def _mediadb_list_cache_key(viewer: dict) -> tuple:
     sources = tuple(
         (s.get("id"), s.get("name"), s.get("kind"), bool(s.get("enabled")),
          bool(s.get("standalone")), bool(s.get("adult")), s.get("api"))
-        for s in (cfg.get("sources") or []) if isinstance(s, dict))
+        for s in _sources if isinstance(s, dict))
     fingerprint = hashlib.sha256(
         repr((relevant, sources)).encode("utf-8")).hexdigest()[:16]
     return (scope, getattr(config, "revision", None), fingerprint)
@@ -238,7 +245,7 @@ def _mediadb_list_cache_get(key: tuple) -> dict | None:
             _MEDIADB_LIST_CACHE.pop(key, None)
         return None
     # 深拷贝出缓存：合并步骤与调用方不得改到缓存里的卡片。
-    return copy.deepcopy(value)
+    return fastjson.deepcopy(value)
 
 
 def _mediadb_list_cache_get_stale(key: tuple) -> dict | None:
@@ -253,7 +260,7 @@ def _mediadb_list_cache_get_stale(key: tuple) -> dict | None:
                                  + _MEDIADB_LIST_CACHE_STALE_S):
         _MEDIADB_LIST_CACHE.pop(key, None)
         return None
-    return copy.deepcopy(value)
+    return fastjson.deepcopy(value)
 
 
 def _mediadb_list_cache_put(key: tuple, value: dict) -> None:
@@ -263,7 +270,7 @@ def _mediadb_list_cache_put(key: tuple, value: dict) -> None:
                                + _MEDIADB_LIST_CACHE_STALE_S)]
     for k in expired:
         _MEDIADB_LIST_CACHE.pop(k, None)
-    _MEDIADB_LIST_CACHE[key] = (now, copy.deepcopy(value))
+    _MEDIADB_LIST_CACHE[key] = (now, fastjson.deepcopy(value))
     while len(_MEDIADB_LIST_CACHE) > _MEDIADB_LIST_CACHE_MAX:
         _MEDIADB_LIST_CACHE.pop(next(iter(_MEDIADB_LIST_CACHE)), None)
 

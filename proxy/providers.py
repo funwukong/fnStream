@@ -1817,7 +1817,8 @@ async def _drpy_ensure_home(source: dict, wait: float = 6.0) -> dict:
     return st
 
 
-async def _drpy_fill(source: dict, need: int) -> dict:
+async def _drpy_fill(source: dict, need: int,
+                     background: bool = False) -> dict:
     st = _drpy_state(source)
     _drpy_maybe_retry_empty(source, st)
     if len(st["titles"]) >= need or st["exhausted"] or not st["cats"]:
@@ -1838,7 +1839,7 @@ async def _drpy_fill(source: dict, need: int) -> dict:
         except (OSError, ValueError, RuntimeError, TimeoutError):
             _log.debug("drpy fill join failed: %s",
                        source.get("id"), exc_info=True)
-        return await _drpy_fill(source, need) \
+        return await _drpy_fill(source, need, background=background) \
             if len(st["titles"]) < need and not st["exhausted"] else st
     gen = _standalone_generation(_drpy_key(source))
 
@@ -1853,6 +1854,12 @@ async def _drpy_fill(source: dict, need: int) -> dict:
             if not _standalone_gen_ok(_drpy_key(source), gen) \
                     or _drpy_browse.get(_drpy_key(source)) is not st:
                 return st  # 源已删除：不再打源站、不回写
+            if background:
+                try:
+                    import foreground as _fg
+                    await _fg.wait_idle(timeout=3.0)
+                except (ImportError, RuntimeError):
+                    _log.debug("foreground gate unavailable", exc_info=True)
             added_round = 0
             fetched_round = 0
             errors_round = 0
@@ -2019,7 +2026,14 @@ async def drpy_standalone_window(source: dict, offset: int,
 async def drpy_home_warm(source: dict, deep_target: int = 0) -> None:
     st = await _drpy_ensure_home(source, wait=20.0)
     if deep_target > 0 and st["cats"]:
-        await _drpy_fill(source, min(deep_target, _DRPY_DEEP_MAX_TITLES))
+        # 深翻预热前台让路：载入在途时等空闲（封顶防饿死）。
+        try:
+            import foreground as _fg
+            await _fg.wait_idle(timeout=15.0)
+        except (ImportError, RuntimeError):
+            _log.debug("foreground gate unavailable", exc_info=True)
+        await _drpy_fill(source, min(deep_target, _DRPY_DEEP_MAX_TITLES),
+                         background=True)
 
 
 def drpy_cached_count(source: dict) -> int:
@@ -2337,6 +2351,12 @@ async def idj_home_warm(source: dict, deep_target: int = 0) -> None:
                     _IDJ_DEEP_WARM_SEM = asyncio.Semaphore(1)
                 async with _IDJ_DEEP_WARM_SEM:
                     if _standalone_gen_ok(key, gen):
+                        try:
+                            import foreground as _fg
+                            await _fg.wait_idle(timeout=15.0)
+                        except (ImportError, RuntimeError):
+                            _log.debug("foreground gate unavailable",
+                                       exc_info=True)
                         await _idj_deep_fill(source, deep_target,
                                              background=True)
             finally:
@@ -2450,6 +2470,14 @@ async def _idj_deep_fill(source: dict, need: int,
                     while time.monotonic() < _idj_foreground_until:
                         await asyncio.sleep(min(
                             0.5, _idj_foreground_until - time.monotonic()))
+                    # 前台闸门：API/海报载入在途逐页让路（有界等待，
+                    # 前台连打时每页最多等 3s 后继续一页，防饿死）。
+                    try:
+                        import foreground as _fg
+                        await _fg.wait_idle(timeout=3.0)
+                    except (ImportError, RuntimeError):
+                        _log.debug("foreground gate unavailable",
+                                   exc_info=True)
                     # 循环已拥堵（sleep 0.2 实际漂移 >1s）时后台
                     # 深翻主动歇 2s，把 CPU 让给前台/探活。
                     _t0 = time.monotonic()

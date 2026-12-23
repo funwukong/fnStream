@@ -97,25 +97,25 @@ def test_cached_resolve_not_blocked_by_inflight_lookup(monkeypatch):
     assert done["slow"]["guid"] == "u-slow"
 
 
-def test_ttl_semantics_unchanged(monkeypatch):
+def test_ttl_semantics_300s(monkeypatch):
     calls = []
     monkeypatch.setattr(fnusersmod, "_lookup",
                         lambda tok: calls.append(tok) or _user("u-new"))
     now = time.time()
-    # 新鲜正缓存（30s 内）：不查库
+    # 新鲜正缓存（300s 内）：不查库
     fnusersmod._cache[fnusersmod._cache_key("tok-p")] = (now, _user("u-old"))
     assert fnusersmod.resolve(_req("tok-p"))["guid"] == "u-old"
     assert calls == []
-    # 过期正缓存（>30s）：重新查库
-    fnusersmod._cache[fnusersmod._cache_key("tok-p")] = (now - 31, _user("u-old"))
+    # 过期正缓存（>300s）：重新查库
+    fnusersmod._cache[fnusersmod._cache_key("tok-p")] = (now - 301, _user("u-old"))
     assert fnusersmod.resolve(_req("tok-p"))["guid"] == "u-new"
     assert calls == ["tok-p"]
-    # 新鲜负缓存（10s 内）：不查库，仍未知
+    # 新鲜负缓存（30s 内）：不查库，仍未知
     fnusersmod._cache[fnusersmod._cache_key("tok-n")] = (now, None)
     assert fnusersmod.resolve(_req("tok-n"))["known"] is False
     assert calls == ["tok-p"]
-    # 过期负缓存（>10s）：重新查库
-    fnusersmod._cache[fnusersmod._cache_key("tok-n")] = (now - 11, None)
+    # 过期负缓存（>30s）：重新查库
+    fnusersmod._cache[fnusersmod._cache_key("tok-n")] = (now - 31, None)
     assert fnusersmod.resolve(_req("tok-n"))["guid"] == "u-new"
     assert calls == ["tok-p", "tok-n"]
 

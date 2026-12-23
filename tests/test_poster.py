@@ -186,7 +186,7 @@ def test_poster_cooldown_is_short_and_host_local(monkeypatch):
             await queue.upstream("slow", failed)
         assert failed.await_count == 3
         assert await queue.upstream("other", healthy)
-        clock.return_value = 31
+        clock.return_value = 71  # 60s 冷却后恢复
         assert await queue.upstream("slow", healthy)
         for index in range(3):
             await queue.upstream("slow", failed)
@@ -430,15 +430,15 @@ def test_serve_online_poster_500_retried_once_then_fallback():
 
 def test_poster_budget_and_cache_constants():
     """海报预算/缓存参数锁死：总预算 4s、单次 3s、排队 2s、全局 12、
-    单 host 4、慢阈值 3s；内存 LRU 2048 项、磁盘默认 512MB。"""
+    单 host 4、慢阈值 2s；内存 LRU 2048 项、磁盘默认 512MB。"""
     import config as cfgmod
     import poster_proxy
-    assert appmod._POSTER_DEADLINE_S == 4.0
+    assert appmod._POSTER_DEADLINE_S == 3.0
     assert appmod._POSTER_PER_TRY_TIMEOUT_S == 3.0
     assert poster_proxy._POSTER_QUEUE_WAIT_S == 1.2
     assert poster_proxy._POSTER_GLOBAL_LIMIT == 12
     assert poster_proxy._POSTER_HOST_LIMIT == 4
-    assert poster_proxy._POSTER_SLOW_S == 3.0
+    assert poster_proxy._POSTER_SLOW_S == 2.0
     assert poster_proxy._POSTER_OK_MAX_ITEMS == 2048
     assert poster_proxy._POSTER_DISK_MAX_BYTES_DEFAULT == 512 * 1024 * 1024
     assert cfgmod.DEFAULTS["poster_disk_cache_mb"] == 512
@@ -457,7 +457,7 @@ def test_poster_lru_holds_2048_items():
 
 
 def test_poster_get_retry_deadline_and_per_try_timeout(monkeypatch):
-    """每次尝试都带 timeout=3 + 同一 deadline（约 4s 后），含 403 重试。"""
+    """每次尝试都带 timeout=3 + 同一 deadline（约 3s 后），含 403 重试。"""
     import time as _t
     calls = []
 
@@ -474,8 +474,8 @@ def test_poster_get_retry_deadline_and_per_try_timeout(monkeypatch):
     assert r.status_code == 200
     assert [c[0] for c in calls] == [3.0, 3.0]
     assert calls[0][1] == calls[1][1]  # 同一总预算 deadline
-    # loop.time() 与 monotonic 同源：deadline 约在开始后 4s
-    assert 3.9 < calls[0][1] - before <= 4.1
+    # loop.time() 与 monotonic 同源：deadline 约在开始后 3s
+    assert 2.9 < calls[0][1] - before <= 3.1
 
 
 def test_poster_get_retry_budget_exhausted_skips_retry(monkeypatch):

@@ -167,14 +167,14 @@ _POSTER_OK_TTL = 6 * 3600
 # GET 超时 3s；信号量只留一层——全局 12 + 单 host 4，排队超 2s 直接
 # 占位（不再叠加 load 层全局门）。响应慢于 3s（哪怕最终 200）也计入
 # 熔断计数：慢图床与坏图床对海报墙的伤害相同。
-_POSTER_DEADLINE_S = 4.0
+_POSTER_DEADLINE_S = 3.0  # 载入慢优化：慢图床更快占位，不拖海报墙
 _POSTER_PER_TRY_TIMEOUT_S = 3.0
 _POSTER_QUEUE_WAIT_S = 1.2
 _POSTER_GLOBAL_LIMIT = 12
 _POSTER_HOST_LIMIT = 4
-_POSTER_SLOW_S = 3.0
+_POSTER_SLOW_S = 2.0  # 超 2s 即记慢，连续慢熔断
 _POSTER_CIRCUIT_THRESHOLD = 3
-_POSTER_CIRCUIT_COOLDOWN_S = 20.0
+_POSTER_CIRCUIT_COOLDOWN_S = 60.0  # 熔断冷却拉长，慢图床少回源
 
 # 海报专用连接池（借鉴上游 poster_http）：与播放/预热/建库共用的 ext 池
 # 隔离，预热/建库高峰耗尽 ext 连接时海报墙不被抢连接；keepalive 同宽
@@ -277,7 +277,7 @@ class PosterQueue:
 
     def _record(self, host, status: int, elapsed: float) -> None:
         """回源结果记账：0/429/5xx 或慢于 3s 计一次失败（连续 3 次熔断
-        20s）；快速 200 清零。慢 200 只记失败不清零——慢图床照样熔断，
+        60s）；快速 200 清零。慢 200 只记失败不清零——慢图床照样熔断，
         但本次响应照常返回给调用方。"""
         if (status == 0 or status in (403, 404, 429) or status >= 500
                 or elapsed > _POSTER_SLOW_S):
@@ -285,7 +285,7 @@ class PosterQueue:
             count, until = self.failures.pop(host, (0, 0))
             count = count + 1 if now < until else 1
             if count == _POSTER_CIRCUIT_THRESHOLD:
-                _log.warning("海报图床连续失败/过慢，暂停回源 20 秒 host=%s",
+                _log.warning("海报图床连续失败/过慢，暂停回源 60 秒 host=%s",
                              host)
             self.failures[host] = (count, now + _POSTER_CIRCUIT_COOLDOWN_S)
             if len(self.failures) > 256:
