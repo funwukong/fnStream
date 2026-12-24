@@ -74,26 +74,33 @@ def _compact_brief(brief: dict) -> dict:
             new_lines[name] = eps  # 已是紧凑形态或异常形态：原样保留
             continue
         compact_eps: list = []
-        header_jsons: set = set()
-        all_have_headers = bool(eps)
+        # P0（2026-12-18 事件循环 lag 复盘）：旧实现对每一集都做一次
+        # json.dumps(headers, sort_keys=True) 再 json.loads 还原，4000 条
+        # 片库快照实测 1.8s 纯 CPU（占着 GIL，事件循环被饿出 1~4.5s 延迟）。
+        # 改成直接 dict 相等比较（首个 headers 作基准），只保留一份副本，
+        # 结果与旧实现等价，耗时降到毫秒级。
+        first_headers = None
+        all_same_headers = bool(eps)
         for e in eps:
             if not isinstance(e, dict):
                 compact_eps.append(e)
-                all_have_headers = False
+                all_same_headers = False
                 continue
             ce = {k: v for k, v in e.items()
                   if not (k in _EP_BOOL_FIELDS and v is False)
                   and not (k == "pyspider" and not v)}
             h = ce.pop("headers", None)
             if h:
-                header_jsons.add(json.dumps(h, ensure_ascii=False,
-                                            sort_keys=True))
+                if first_headers is None:
+                    first_headers = h
+                elif h != first_headers:
+                    all_same_headers = False
             else:
-                all_have_headers = False
+                all_same_headers = False
             compact_eps.append(ce)
-        if all_have_headers and len(header_jsons) == 1:
+        if all_same_headers and first_headers is not None:
             new_lines[name] = {
-                "headers": json.loads(next(iter(header_jsons))),
+                "headers": dict(first_headers),
                 "eps": compact_eps}
         else:
             for ce, e in zip(compact_eps, eps):

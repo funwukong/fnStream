@@ -58,6 +58,16 @@ _PLAYLIST_FUT: dict[str, asyncio.Future] = {}
 # 不入负缓存（保留退避重试语义）。
 _PLAYLIST_NEG: dict[str, float] = {}
 _PLAYLIST_NEG_TTL = 8.0  # 瞬时失败(403签名/ConnectError)不锁30s，8s仍挡住3s重试风暴
+# P2：负缓存条数上限与 LRU 淘汰。旧实现在写入时「超过 512 就整表 clear()」，
+# 一次瞬时抖动会把全部失败保护清空、所有坏清单立刻重抓；改为淘汰最旧一条，
+# 其余 key 的退避语义不变。（main 5989c7e 移植）
+_PLAYLIST_NEG_MAX = 512
+
+
+def _playlist_neg_put(key: str, until: float) -> None:
+    _PLAYLIST_NEG[key] = until
+    while len(_PLAYLIST_NEG) > _PLAYLIST_NEG_MAX:
+        _PLAYLIST_NEG.pop(next(iter(_PLAYLIST_NEG)), None)
 
 
 def trim_playlist_caches(level: int = 1) -> dict:

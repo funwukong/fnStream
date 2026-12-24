@@ -251,7 +251,7 @@ async def _delete_failed_probe_results(result: dict) -> dict:
                 retained_count=len(retained))
 
 
-_FAILED_RETEST_DELAY_S = 600.0
+_FAILED_RETEST_DELAY_S = 3600.0
 
 
 def _schedule_failed_retest(keys, delay: float | None = None) -> int:

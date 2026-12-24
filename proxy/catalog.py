@@ -396,20 +396,24 @@ class Catalog(RouteRefreshMixin, DenseWindowMixin):
         客户端下次翻页按新长度重算窗口；不淘汰则单作用域可达 10 万条，
         总量上限形同虚设。"""
         with self._lock:
+            # P2：单作用域上限与总量上限都在循环外算一次——旧实现在每个
+            # 作用域内都 import memguard 并重算 budget（每次都要走 tier()/
+            # limit_mb() 与 os.environ 扫描），作用域多时是纯重复开销。
+            # 单作用域上限随档位缩放（normal 与历史 5000 一致）；
+            # 不取 _DENSE_TOTAL_MAX 作 fallback，避免与总量淘汰语义耦合。
+            try:
+                import memguard as _mg
+                _per = min(_DENSE_PER_SCOPE_MAX,
+                           max(500, int(_mg.budget(
+                               "dense_items", _DENSE_TOTAL_MAX)) // 10))
+            except (ImportError, TypeError, ValueError):
+                _log.debug("dense per-scope cap failed", exc_info=True)
+                _per = _DENSE_PER_SCOPE_MAX
+            _total_cap = _mem_cap("dense_items", _DENSE_TOTAL_MAX)
             # 先按单作用域上限修剪（keep_sk 正在浏览，也修剪其最旧条目，
             # 但保留当前窗口之后的条目不被删——窗口外的旧条目才可删）。
             for sk in list(self._dense.keys()):
                 dense = self._dense[sk]
-                # 单作用域上限随档位缩放（normal 与历史 5000 一致）；
-                # 不取 _DENSE_TOTAL_MAX 作 fallback，避免与总量淘汰语义耦合。
-                try:
-                    import memguard as _mg
-                    _per = min(_DENSE_PER_SCOPE_MAX,
-                               max(500, int(_mg.budget(
-                                   "dense_items", _DENSE_TOTAL_MAX)) // 10))
-                except (ImportError, TypeError, ValueError):
-                    _log.debug("dense per-scope cap failed", exc_info=True)
-                    _per = _DENSE_PER_SCOPE_MAX
                 if len(dense) > _per:
                     excess = len(dense) - _per
                     dropped = dense[:excess]
@@ -428,7 +432,7 @@ class Catalog(RouteRefreshMixin, DenseWindowMixin):
                                     _content.discard(_k)
                     self._dense_count[sk] = len(dense)
             total = sum(len(v) for v in self._dense.values())
-            while total > _mem_cap("dense_items", _DENSE_TOTAL_MAX):
+            while total > _total_cap:
                 victim = next((sk for sk in self._dense if sk != keep_sk),
                               None)
                 if victim is None:

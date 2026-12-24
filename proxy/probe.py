@@ -335,6 +335,12 @@ _SEG_OK_TTL = 600.0  # 与点播清单TTL对齐，防播放中周期整片验活
 # 播放器首分片请求 tee 接力同一下载（边下边播）或命中完整缓存，
 # Range 播放器按字节切片命中。净流量：整片只抓一遍。
 _SEG_TEE_MAX_BYTES = 12 * 1024 * 1024
+# P0：tee 全局预算。此前只有单条上限，多路并发验活/播放可同时驻留
+# N×12MB 且无总闸；这里加并发路数与全局字节上限，超限回退纯 Range/流式，
+# 不牺牲已在进行中的播放。（main 5989c7e 移植）
+_SEG_TEE_MAX_ACTIVE = 4
+_SEG_TEE_MAX_TOTAL_BYTES = 48 * 1024 * 1024
+_SEG_TEE_TOTAL_BYTES = 0
 
 
 class _SegTee:
@@ -355,6 +361,8 @@ class _SegTee:
         self.cond = asyncio.Condition()
         self.task = None
         self.t0 = time.monotonic()
+        # 该 tee 已计入 _SEG_TEE_TOTAL_BYTES 的字节数（pump finally 只释放一次）
+        self.accounted = 0
 
     async def _notify(self):
         async with self.cond:
@@ -365,11 +373,18 @@ _SEG_TEE: dict[tuple, _SegTee] = {}
 
 
 async def _seg_tee_pump(tee: _SegTee, resp, it) -> None:
+    global _SEG_TEE_TOTAL_BYTES
     try:
         async for chunk in it:
             if not chunk:
                 continue
+            # 全局预算：超限时停止继续吸收，但已缓冲部分仍可被播放器消费
+            if _SEG_TEE_TOTAL_BYTES + len(chunk) > _SEG_TEE_MAX_TOTAL_BYTES:
+                tee.error = True
+                break
             tee.buf += chunk
+            _SEG_TEE_TOTAL_BYTES += len(chunk)
+            tee.accounted += len(chunk)
             if len(tee.buf) > _SEG_TEE_MAX_BYTES:
                 tee.error = True
                 break
@@ -413,6 +428,9 @@ async def _seg_tee_pump(tee: _SegTee, resp, it) -> None:
         _log.debug("seg tee pump failed", exc_info=True)
     finally:
         tee.done = True
+        if tee.accounted:
+            _SEG_TEE_TOTAL_BYTES = max(0, _SEG_TEE_TOTAL_BYTES - tee.accounted)
+            tee.accounted = 0
         try:
             await resp.aclose()
         except (httpx.HTTPError, OSError, RuntimeError):
@@ -471,6 +489,7 @@ async def _verify_rewritten_first_seg(body: str, request: Request,
 
 async def _verify_first_seg_inner(body: str, request: Request,
                                   picked: dict | None = None) -> bool:
+    global _SEG_TEE_TOTAL_BYTES
     from app import _safe_response_headers, _self_url, b64d, ext_client
     try:
         first = next((ln.strip() for ln in body.splitlines()
@@ -572,6 +591,13 @@ async def _verify_first_seg_inner(body: str, request: Request,
             _SEG_OK_CACHE[real] = now
             return True
         # 首块已判活：余下后台续下入缓存，main 立即返回。
+        # P0：tee 并发/全局内存预算，超限直接放行（走 Range/流式），不新建缓冲。
+        if (len(_SEG_TEE) >= _SEG_TEE_MAX_ACTIVE
+                or _SEG_TEE_TOTAL_BYTES + len(first_chunk)
+                > _SEG_TEE_MAX_TOTAL_BYTES):
+            await r.aclose()
+            _SEG_OK_CACHE[real] = now
+            return True
         m_ext = _EXTINF_RE.search(body)
         first_extinf = float(m_ext.group(1)) if m_ext else 0.0
         hdrs = _safe_response_headers(r.headers,
@@ -579,6 +605,8 @@ async def _verify_first_seg_inner(body: str, request: Request,
         tee = _SegTee(mg, real, r.status_code, hdrs, total, dec,
                       picked, first_extinf)
         tee.buf += first_chunk
+        _SEG_TEE_TOTAL_BYTES += len(first_chunk)
+        tee.accounted += len(first_chunk)
         if first_chunk[:8] == b"\x89PNG\r\n\x1a\n":
             tee.needs_transform = True
         if total and first_extinf > 0 and not tee.needs_transform:

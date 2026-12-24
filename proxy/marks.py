@@ -74,6 +74,9 @@ def current_user() -> str:
 _META_KEYS = ("title", "type", "poster", "year", "remarks",
               "ancestor_guid", "ancestor_name")
 
+# P2：remember_meta 的落盘防抖窗口（秒）。内存立即生效，磁盘合并写。
+_META_FLUSH_DELAY = 3.0
+
 
 _canon_cache: dict[str, str] = {}
 
@@ -112,6 +115,13 @@ class Marks:
         self._persist_writing = False
         self._persist_cond = threading.Condition(_LOCK)
         self._persist_path = None
+        # P2：remember_meta 在列表渲染热路径上被逐行调用，原先每次补齐
+        # 元信息都在请求线程里持 _LOCK 同步重写整个 marks.json（首屏 22 行
+        # + 收藏/已看命中多时每个 GET 都写盘）。改为合并 3s 防抖落盘：
+        # 内存记录立刻可见，磁盘写合并成一次；进程正常退出由 flush() 兜底。
+        self._meta_dirty = False
+        self._meta_timer: "threading.Timer | None" = None
+        self._meta_lock = threading.Lock()
         self._load()
 
     # ---- 兼容：_fav / _watched 是当前账号分区的两个映射 ----
@@ -310,7 +320,16 @@ class Marks:
 
     def flush(self):
         """同步屏障：后台 writer 与剩余脏数据全部落盘后才返回。"""
+        with self._meta_lock:
+            t = self._meta_timer
+            self._meta_timer = None
+            meta_dirty = self._meta_dirty
+            self._meta_dirty = False
+        if t is not None:
+            t.cancel()
         with _LOCK:
+            if meta_dirty:
+                self._dirty = True
             self._persist_sync_locked()
 
     # ---- 收藏 ----
@@ -464,8 +483,29 @@ class Marks:
                     if v not in (None, "") and not rec.get(k):
                         rec[k] = v
                         changed = True
-            if changed:
-                self._persist_locked()
+        if changed:
+            self._schedule_meta_flush()
+
+    # ---- P2：元信息补齐的防抖落盘 ----
+    def _schedule_meta_flush(self) -> None:
+        with self._meta_lock:
+            self._meta_dirty = True
+            if self._meta_timer is not None:
+                return
+            t = threading.Timer(_META_FLUSH_DELAY, self._flush_meta)
+            t.daemon = True
+            self._meta_timer = t
+            t.start()
+
+    def _flush_meta(self) -> None:
+        with self._meta_lock:
+            self._meta_timer = None
+            if not self._meta_dirty:
+                return
+            self._meta_dirty = False
+        with _LOCK:
+            self._persist_locked()
+
 
 
 marks = Marks()

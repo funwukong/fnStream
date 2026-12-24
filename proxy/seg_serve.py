@@ -31,6 +31,11 @@ _log = get_logger("app")
 ONLINE_PREFIX = "/v/media/online"
 
 _FETCH_TOTAL_BUDGET = 60.0
+# 非网盘线路（普通 CMS/idj/guoapp）：清单抓取总预算 25s。日志 13 里
+# idj-8c04bb3d68c978 线单次 playlist_ms=45764（ConnectTimeout 叠加重试），
+# 播放器早在这之前就超时重拉，长预算只是把死线占着连接池和事件循环。
+# （main 5989c7e 移植；常量与 _FETCH_TOTAL_BUDGET 同住本模块，play_routes 消费）
+_FETCH_TOTAL_BUDGET_FAST = 25.0
 
 
 def _err_response(body: str, status: int, code: str,

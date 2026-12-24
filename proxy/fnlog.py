@@ -75,6 +75,9 @@ def get_logger(name: str) -> logging.Logger:
 
 
 _WARN_SAMPLED: dict[str, list] = {}
+# P2：采样表上限。key 由调用点拼出（可能含 guid/URL），长期运行会缓慢
+# 增长；超过上限按插入顺序丢最旧一条，采样语义不受影响。
+_WARN_SAMPLED_MAX = 512
 
 
 def warn_sampled(logger: logging.Logger, key: str, msg: str, *args,
@@ -90,6 +93,8 @@ def warn_sampled(logger: logging.Logger, key: str, msg: str, *args,
     slot = _WARN_SAMPLED.get(key)
     if slot is None:
         _WARN_SAMPLED[key] = [now, 0]
+        while len(_WARN_SAMPLED) > _WARN_SAMPLED_MAX:
+            _WARN_SAMPLED.pop(next(iter(_WARN_SAMPLED)), None)
         logger.warning(msg, *args)
         return
     slot[1] += 1

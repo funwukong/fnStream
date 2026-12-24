@@ -136,6 +136,10 @@ HOT_LEGACY_GUID = _AppProxy("HOT_LEGACY_GUID")
 HOT_LIB_GUIDS = _AppProxy("HOT_LIB_GUIDS")
 PANSOU_LABEL = _AppProxy("PANSOU_LABEL")
 _CATALOG_WINDOW_WAIT = _AppProxy("_CATALOG_WINDOW_WAIT")
+_AI_ADULT_WINDOW_WAIT = _AppProxy("_AI_ADULT_WINDOW_WAIT")
+_live_browse_enter = _AppProxy("_live_browse_enter")
+_live_browse_leave = _AppProxy("_live_browse_leave")
+_live_browse_is_active = _AppProxy("_live_browse_is_active")
 _CHART_DETAIL_WAIT = _AppProxy("_CHART_DETAIL_WAIT")
 _CHART_FAILED_TS = _AppProxy("_CHART_FAILED_TS")
 _CHART_FAILED_TTL = _AppProxy("_CHART_FAILED_TTL")
@@ -234,6 +238,32 @@ _attach_related = _AppProxy("_attach_related")
 _history_from_snapshot = _AppProxy("_history_from_snapshot")
 _t4_selected_target = _AppProxy("_t4_selected_target")
 vg_for = _AppProxy("vg_for")
+
+
+# P0：ai_adult 聚合首屏要跨 CMS + idj/guoapp 合成路由，冷启动常越过 6s
+# 窗口；给它更短的有界等待（仍受 _CATALOG_WINDOW_WAIT 上限与测试 patch 约束），
+# 超时回已物化缓存并在后台继续翻页，避免把网页端拖到网关超时。
+# 默认值由 app 以 _AI_ADULT_WINDOW_WAIT 再导出；本模块经 _AppProxy
+# 实时读 app 上的值，patch appmod._CATALOG_WINDOW_WAIT /
+# appmod._AI_ADULT_WINDOW_WAIT 均生效。
+_AI_ADULT_WINDOW_WAIT_DEFAULT = 3.0
+
+
+def _catalog_window_wait(cat: str) -> float:
+    """分类首屏等待预算（秒）；实时读 app 模块变量以兼容测试 patch。"""
+    try:
+        wait = float(_CATALOG_WINDOW_WAIT)
+    except (AttributeError, TypeError, ValueError):
+        _log.debug("catalog window wait read failed", exc_info=True)
+        wait = 6.0
+    if cat == catalogmod.AI_ADULT_CAT:
+        try:
+            ai_wait = float(_AI_ADULT_WINDOW_WAIT)
+        except (AttributeError, TypeError, ValueError):
+            _log.debug("ai_adult window wait read failed", exc_info=True)
+            ai_wait = _AI_ADULT_WINDOW_WAIT_DEFAULT
+        return min(wait, ai_wait)
+    return wait
 
 
 def _line_season_guid(og: str, line: str, season: int = 1) -> str:
@@ -1671,11 +1701,34 @@ async def _item_list_impl_inner(request: Request):
              or body.get("parent") or body.get("guid"))
     client = _client_of(request)
     parent = body.get("parent_guid") or body.get("parent") or aguid
+    # 直播独立库首屏优先：取消影视库残留的后台翻页/探活，避免
+    # 手机退出影视后重新进入直播时被旧任务拖住。
+    _live_request = False
+    try:
+        _live_src = standalone_source_of(aguid or parent)
+        if _live_src:
+            _live_request = any(
+                str(s.get("id") or "") == _live_src
+                and str(s.get("kind") or "") == "zhibo"
+                for s in standalone_sources_active())
+    except (AttributeError, TypeError, ValueError):
+        _log.debug("live browse detection failed", exc_info=True)
+    # 直播前台标志在真正进入 zhibo 分支时设置，避免权限/其它虚拟库
+    # 早退路径遗留计数；释放只认本请求实际 enter 过（_live_entered），
+    # 检测与分支不一致时也不误减其它直播请求的计数。
+    _live_entered = False
+
+    def _release_live() -> None:
+        nonlocal _live_entered
+        if _live_entered:
+            _live_entered = False
+            _live_browse_leave()
 
     # —— 媒体库可见权限 ——：子账号无权限 / 被隐藏的虚拟库直接透传官方
     # （官方不认识该 guid → 库不存在）。T4 内部节点按 T4 选片库计。
     if any(g and not _viewer_can_open_lib(request, g)
            for g in (aguid, parent)):
+        _release_live()
         return await forward_upstream(request)
 
     # —— 季 parent：线路季 guid / 普通季 guid → 该季集墙 ——
@@ -1978,7 +2031,12 @@ async def _item_list_impl_inner(request: Request):
                 "dir": "", "total": total, "list": rows,
                 "jump_list": None}})
         if str(src.get("kind") or "") == "zhibo":
-            briefs = await asyncio.to_thread(_zhibo_briefs)
+            _live_browse_enter()
+            _live_entered = True
+            try:
+                briefs = await asyncio.to_thread(_zhibo_briefs)
+            finally:
+                _release_live()
             page = max(1, int(body.get("page") or body.get("page_index") or 1))
             page_size = max(1, min(int(body.get("page_size") or 22), 100))
             offset = int(body["offset"]) if body.get("offset") is not None \
@@ -2080,10 +2138,19 @@ async def _item_list_impl_inner(request: Request):
             briefs, total = await asyncio.wait_for(
                 asyncio.shield(_sw_task), timeout=_CATALOG_WINDOW_WAIT)
         except (asyncio.TimeoutError, TimeoutError):
-            # 首屏有界等待：超时先回空墙结束骨架屏，后台继续翻页填缓存，
-            # 下次刷新命中（与分类库同策略）。
+            # 首屏有界等待：超时回已物化的 merged 前缀（避免空墙），
+            # 后台继续翻页填缓存，下次刷新命中（与分类库同策略）。
             _log.debug("standalone window timeout: %s", sscope)
             briefs, total = [], 0
+            try:
+                _sc = catalog._standalone_cache.get(sscope) or {}
+                _merged = list(_sc.get("merged") or [])
+                if _merged:
+                    briefs = _merged[offset:offset + page_size]
+                    total = int(_sc.get("total") or 0)
+            except (AttributeError, TypeError, ValueError):
+                _log.debug("standalone cached fallback failed: %s", sscope,
+                           exc_info=True)
         rows = []
         for b in briefs:
             row = inj.search_item(b)
@@ -2124,9 +2191,24 @@ async def _item_list_impl_inner(request: Request):
                 "mdb_name": mdb_name, "mdb_category": mdb_cat, "top_dir": "",
                 "dir": "", "total": 0, "list": [], "jump_list": None}})
         # 路由表过期则后台重建（不阻塞）
-        if catalog.routes_stale(config.enabled_sources()) and not catalog._refreshing:
-            _managed_task(catalog.refresh_routes(config.enabled_sources()),
-                          name=f"catalog-refresh:{ccat}")
+        _srcs = None
+        try:
+            _srcs = config.enabled_sources()
+        except AttributeError:
+            _log.debug("config enabled_sources unavailable", exc_info=True)
+        _stale = (catalog.routes_stale(_srcs) if _srcs is not None
+                  else catalog.routes_stale())
+        if _stale and not catalog._refreshing:
+            # 兼容测试/精简 catalog 实现（无 enabled_sources 参数）。
+            if _srcs is not None:
+                try:
+                    _refresh_coro = catalog.refresh_routes(_srcs)
+                except AttributeError:
+                    _log.debug("catalog routes refresh fallback", exc_info=True)
+                    _refresh_coro = catalog.refresh_routes()
+            else:
+                _refresh_coro = catalog.refresh_routes()
+            _managed_task(_refresh_coro, name=f"catalog-refresh:{ccat}")
         page = int(body.get("page") or body.get("p") or body.get("page_index")
                    or body.get("pn") or 1)
         page = max(1, page)
@@ -2147,7 +2229,7 @@ async def _item_list_impl_inner(request: Request):
         _keep_window_task(_window_task)
         try:
             briefs = await asyncio.wait_for(
-                asyncio.shield(_window_task), timeout=_CATALOG_WINDOW_WAIT)
+                asyncio.shield(_window_task), timeout=_catalog_window_wait(ccat))
         except asyncio.TimeoutError:
             _log.warning("catalog window timeout: cat=%s offset=%s", ccat, offset)
             # 超时降级出已物化条目（缓存首屏），不再回空墙让用户

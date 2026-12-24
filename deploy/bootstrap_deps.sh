@@ -25,7 +25,13 @@ PIP="$VENV/bin/pip"
 
 # 核心服务启动【强依赖】。wasmtime 等可选重依赖不在此列（dduo WASM 源惰性导入，
 # 缺失时相关功能优雅降级，绝不拖垮主服务）。
-CORE_PKGS=(fastapi uvicorn "httpx[socks]")  # [socks]=socksio，源代理 socks5/socks5h 必需
+# 固定核心版本，避免镜像最新版本改变 FastAPI lifespan/uvicorn 行为，
+# 导致安装成功但 supervise 子进程启动即退出。wasmtime 仍是可选依赖。
+CORE_PKGS=(
+  "fastapi==0.162.2"
+  "uvicorn==0.54.0"
+  "httpx[socks]==0.28.1"
+)  # [socks]=socksio，源代理 socks5/socks5h 必需
 
 PIP_MIRRORS=(
   "https://pypi.tuna.tsinghua.edu.cn/simple"
@@ -45,7 +51,7 @@ fi
 
 # ---------- 1. venv ----------
 # 已有可用 venv 且核心包齐全：直接通过（升级场景不重复安装，秒退）。
-if [ -x "$PYBIN" ] && "$PYBIN" -c 'import fastapi,uvicorn,httpx,socksio' >/dev/null 2>&1; then
+if [ -x "$PYBIN" ] && "$PYBIN" -c 'import fastapi,uvicorn,httpx,socksio; assert fastapi.__version__ == "0.162.2"; assert uvicorn.__version__ == "0.54.0"; assert httpx.__version__ == "0.28.1"' >/dev/null 2>&1; then
   log "核心依赖已就绪，跳过安装"
   exit 0
 fi
@@ -104,6 +110,9 @@ fi
 # ---------- 4. 真实 import 自检 ----------
 if ! "$PYBIN" - <<'PY' >> "$LOG" 2>&1
 import fastapi, uvicorn, httpx, socksio, starlette, pydantic
+assert fastapi.__version__ == "0.162.2", fastapi.__version__
+assert uvicorn.__version__ == "0.54.0", uvicorn.__version__
+assert httpx.__version__ == "0.28.1", httpx.__version__
 print("[deps] import OK:",
       "fastapi", fastapi.__version__,
       "uvicorn", uvicorn.__version__,

@@ -170,7 +170,7 @@ def _read_health() -> dict:
         return _HEALTH_CACHE
 
 
-FAILED_RETEST_DELAY_S = 600  # 失败自动复测间隔（10 分钟）
+FAILED_RETEST_DELAY_S = 3600  # 失败自动复测间隔（1 小时，只复测一次）
 
 
 def failure_reason(error: str = "", *, count: int | None = None) -> str:

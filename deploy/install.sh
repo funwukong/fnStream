@@ -30,15 +30,32 @@ if [ -f "$ROOT/tools/apply-mem-limits.sh" ]; then
 fi
 # 预编译字节码：首次启动免逐文件编译（云台实测冷导入 738ms→369ms），失败不阻断。
 "$PY" -m compileall -q "$ROOT/proxy" >/dev/null 2>&1 || true
-systemctl enable fnstream.service
-systemctl restart fnstream.service
+systemctl enable fnstream.service >> "${FNSTREAM_LOG}" 2>&1
+systemctl restart fnstream.service >> "${FNSTREAM_LOG}" 2>&1
 
-sleep 6
-if systemctl is-active --quiet fnstream; then
+# 首次启动可能需要等待官方 trim_media.sock 恢复及大库索引加载；固定 6 秒
+# 会把仍在启动中的服务误报成安装失败。最多等待 45 秒，并在失败时把
+# systemd 状态和最近日志写入应用日志，应用中心弹窗可直接指向该文件。
+_deadline=$(( $(date +%s) + 45 ))
+while [ "$(date +%s)" -lt "${_deadline}" ]; do
+  if systemctl is-active --quiet fnstream.service; then
+    break
+  fi
+  sleep 1
+done
+if systemctl is-active --quiet fnstream.service; then
   echo "[OK] 飞流 fnStream 已安装并接管运行（ROOT=$ROOT）"
   echo "[OK] 管理页：https://<飞牛地址>/v/online-admin"
   echo "[OK] 卸载/还原：bash $ROOT/deploy/uninstall.sh"
 else
-  echo "ERROR: 服务未正常启动；journalctl -u fnstream -n 50" >&2
+  {
+    echo "[install] systemd 服务启动失败，诊断如下"
+    systemctl is-enabled fnstream.service 2>&1 || true
+    systemctl is-active fnstream.service 2>&1 || true
+    systemctl show fnstream.service -p ActiveState -p SubState -p ExecMainStatus -p ExecMainCode 2>&1 || true
+    systemctl status fnstream.service --no-pager -l 2>&1 || true
+    journalctl -u fnstream.service -n 80 --no-pager 2>&1 || true
+  } >> "${FNSTREAM_LOG}" 2>&1
+  echo "ERROR: 服务未正常启动；详见 ${FNSTREAM_LOG}" >&2
   exit 1
 fi

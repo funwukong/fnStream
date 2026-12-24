@@ -109,7 +109,7 @@ from admin_import import (ext_adfilter_replace_rules, ext_adfilter_status,
                           ext_subscriptions_refresh_days,
                           ext_subscriptions_refresh_now)
 # >>> PRIVATE:IDJ
-from admin_idj import (_delete_failed_probe_results,
+from admin_idj import (_FAILED_RETEST_DELAY_S, _delete_failed_probe_results,
                        _forget_deleted_idj_sources, _probe_snapshot,
                        _run_guoapp_probe, _run_idj_probe,
                        _schedule_failed_retest, ext_guoapp_check_updates,

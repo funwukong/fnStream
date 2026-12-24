@@ -162,6 +162,7 @@ from app_middleware import (
     _empty_item_list_payload,
     _safe_error_payload,
     _DETACHED_WINDOW_MAX,
+    _DETACHED_WINDOW_TASKS,
     _keep_window_task,
     _live_stage,
     _live_title_for,
@@ -258,6 +259,11 @@ from aggregate_search import (
     _query_kind)
 from app_lifespan import (
     _pan_cache_cleanup_once,
+    _HEALTH_THREAD_STOP,
+    _start_thread_health_server,
+    _stop_thread_health_server,
+    _loop_lag_probe,
+    loop_lag_snapshot,
     lifespan,
     HOT_PREWARM_CONCURRENCY,
     HOT_PREWARM_BUDGET_SECONDS,
@@ -266,6 +272,7 @@ from app_lifespan import (
     _prewarm_release,
     _prewarm_catalog,
     _prewarm_catalog_inner,
+    _prewarm_ai_adult_first_page,
     schedule_prewarm_title,
     startup_prewarm_hot,
     _hot_worker)
@@ -283,8 +290,13 @@ from browse_probe import (
     _browse_probe_worker,
     _browse_probe_task_done,
     _schedule_browse_probe,
-    _schedule_browse_probe)
-from item_routes import (_ensure_resume_duration, _IDJ_DETAIL_FUT, 
+    _LIVE_BROWSE_LOCK,
+    _live_browse_enter,
+    _live_browse_leave,
+    _live_browse_is_active)
+from item_routes import (_ensure_resume_duration, _IDJ_DETAIL_FUT,
+    _AI_ADULT_WINDOW_WAIT_DEFAULT as _AI_ADULT_WINDOW_WAIT,
+    _catalog_window_wait,
     _line_season_guid,
     _parse_line_season_guid,
     _line_folder_guid,
@@ -812,6 +824,10 @@ _BROWSE_PROBE_CONCURRENCY = 2       # 全局探活并发上限（见下，全 wo
 _BROWSE_PROBE_PER_LINE_TIMEOUT = 3.0  # 单线探测超时（秒，载入慢优化：慢线不值得等）
 _BROWSE_PROBE_BUDGET = 3.0          # 单次浏览探活总预算（秒）：12s 预算真机全超时烧满拖前台
 _BROWSE_PROBE_TASKS: set[asyncio.Task] = set()  # 在途浏览探活任务（仅跟踪，不作他用）
+# 直播前台优先计数（唯一真源在本模块：browse_probe/item_routes 经
+# app 动态读写，直接写 appmod._LIVE_BROWSE_ACTIVE 即生效；逻辑见
+# browse_probe._live_browse_enter/leave/is_active）。
+_LIVE_BROWSE_ACTIVE = 0
 # 全局预算（全面分析第一批⑥）：此前每个列表请求各起一个 worker、
 # 各带一份 3 路信号量，连续翻页/多端浏览时探活并发无界叠加，与
 # 播放抢 ext 连接与源站带宽。现三道全局闸，播放优先：
@@ -1041,7 +1057,8 @@ async def online_poster(tok_path: str, request: Request):
 
 @app.get("/_ext/healthz")
 async def healthz():
-    return {"ok": True, "service": "fnstream", "upstream": _up_status()}
+    return {"ok": True, "service": "fnstream", "upstream": _up_status(),
+            "loop_lag": loop_lag_snapshot()}
 
 
 def _up_status() -> str:

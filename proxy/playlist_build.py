@@ -19,7 +19,7 @@ import segprefetch
 
 from fnlog import get_logger
 from playlist_cache import (_HLS_LONG_URL, _NOT_HLS, _PLAYLIST_CACHE, _PLAYLIST_FUT, _PLAYLIST_NEG,
-                            _PLAYLIST_NEG_TTL, _hls_reg_put,
+                            _PLAYLIST_NEG_TTL, _hls_reg_put, _playlist_neg_put,
                             _playlist_cache_drop, _playlist_cache_put,
                             _playlist_ttl_for, _url_shape)
 from probe import _EXTINF_RE, _bounded_put, _mark_first_seg, _now
@@ -116,6 +116,12 @@ async def _build_playlist_body(mg: str, picked: dict, request: Request):
     from hls_race import _probe_direct_media  # noqa: E402 延迟导入：避免循环导入  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
     was_redirect = bool(picked.get("redirect"))
     await _resolve_if_needed(picked, request)
+    # P0（2026-12-18 日志复盘）：idj 插件返回无效播放信息时 resolve 已失败并
+    # 写下 resolve_error，但旧实现继续拿原始剧集标识（日志里的 url=1）去
+    # 抓清单 -> ValueError url=1，随后又被占位通道反复重试成 200/502 抖动。
+    # 解析失败没有自愈可能：这里立即返回，由调用方直接回 502 并标坏线换线。
+    if picked.get("resolve_error"):
+        return None, None
     # 解析规则可能在部分源侧刷新 Referer/Cookie/User-Agent；必须读取更新后的 headers。
     headers = dict(picked.get("headers") or {})
     src_url = _self_url(picked["url"])
@@ -359,9 +365,7 @@ async def _get_playlist_cached(mg: str, picked: dict, request: Request):
                                    exc_info=True)
                 elif body is None and "hongguo_web" not in str(
                         picked.get("url") or ""):
-                    if len(_PLAYLIST_NEG) > 512:
-                        _PLAYLIST_NEG.clear()
-                    _PLAYLIST_NEG[key] = _now() + _PLAYLIST_NEG_TTL
+                    _playlist_neg_put(key, _now() + _PLAYLIST_NEG_TTL)
                 if not fut.done():
                     fut.set_result(body)
             except Exception as exc:
@@ -902,3 +906,9 @@ _MAIN_SERVE_FUT: dict[str, asyncio.Future] = {}
 # "Future exception was never retrieved"；done 回调取回后记在这里。
 _MAIN_SERVE_BG_FAILS: dict[str, int] = {}
 _MAIN_SERVE_BG_FAILS_MAX = 2000  # 失败计数键上限：淘汰最旧（计数非关键数据）
+# P0：慢线超时画像（bk -> 最近一次占位超时时刻）。同一 mg/线/集在冷却期内
+# 再次起播时首请求预算减半，避免每条重试都吃满 2.4s；成功后清除。
+# （main 5989c7e 移植；状态与 _MAIN_SERVE_FUT 同住本模块，play_routes 消费）
+_MAIN_SLOW_PENALTY: dict[str, float] = {}
+_MAIN_SLOW_PENALTY_TTL = 60.0
+_MAIN_SLOW_PENALTY_MAX = 2000

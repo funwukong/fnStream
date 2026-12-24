@@ -472,3 +472,29 @@ def test_direct_save_token_marks_customized(monkeypatch, tmp_path):
     assert c.get()["admin_token_customized"] is False
     c.save({"admin_token": "direct-secret-1"})
     assert c.get()["admin_token_customized"] is True
+# ---------------- issue #21：缺 Sec-Fetch-Site 的 App/TV/老内核客户端 ----------------
+
+def test_admin_session_works_without_sec_fetch_site(tmp_path, monkeypatch):
+    """App/TV/旧内核 WebView 不发 Sec-Fetch-Site：登录后写操作必须走 cookie 会话放行。"""
+    cfg = _fresh_env(tmp_path, monkeypatch)
+    old = cfg.read("admin_token")
+    monkeypatch.setattr(appmod.livemod, "reset", lambda: None)
+    with TestClient(appmod.app, raise_server_exceptions=False) as client:
+        # 只带 x-fnmedia-ui，不带 sec-fetch-site（App/TV 实际行为）
+        ui_only = {"x-fnmedia-ui": "1"}
+        login = client.post("/v/api/ext/admin/login", headers=ui_only,
+                            json={"token": old, "remember": True})
+        assert login.status_code == 200
+        assert login.cookies.get("fnmedia_admin_session")
+        status = client.get("/v/api/ext/admin/token", headers=ui_only)
+        assert status.status_code == 200
+        assert status.json()["data"]["signed_in"] is True
+        write = client.post("/v/api/ext/live/clear", headers=ui_only)
+        assert write.status_code == 200, write.text
+        # 明确 cross-site 仍拒绝
+        cross = client.post("/v/api/ext/live/clear",
+                            headers={"x-fnmedia-ui": "1",
+                                     "sec-fetch-site": "cross-site"})
+        assert cross.status_code == 401
+        # 无 x-fnmedia-ui 标记不享受 cookie 会话
+        assert client.post("/v/api/ext/live/clear").status_code == 401

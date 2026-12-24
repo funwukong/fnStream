@@ -23,6 +23,8 @@ from line_state import (_autofail_on, _mid_switch_note_fail,
                         _ordered_candidates, _race_candidates,
                         _remember_fast, _remember_speed)
 from playlist_build import (_MAIN_SERVE_BG_FAILS, _MAIN_SERVE_BG_FAILS_MAX,
+                            _MAIN_SLOW_PENALTY, _MAIN_SLOW_PENALTY_MAX,
+                            _MAIN_SLOW_PENALTY_TTL,
                             _remember_episode_duration, _MAIN_SERVE_FUT,
                             _build_playlist_body, _cached_playlist_seconds,
                             _get_playlist_cached, _playlist_cache_key,
@@ -37,7 +39,7 @@ from seg_support import (_direct_to_placeholder, _ph_key,
                          _placeholder_budget_check, _placeholder_budget_clear,
                          _placeholder_master_response, _placeholder_or_502,
                          _placeholder_playlist_response, _variant_stream_inf)
-from seg_serve import _FETCH_TOTAL_BUDGET, _err_response
+from seg_serve import _FETCH_TOTAL_BUDGET, _FETCH_TOTAL_BUDGET_FAST, _err_response
 
 _log = get_logger("app")
 
@@ -62,6 +64,8 @@ def _main_serve_fut_done(bk: str, fut: asyncio.Future):
                              _MAIN_SERVE_BG_FAILS.get(bk, 0) + 1,
                              _MAIN_SERVE_BG_FAILS_MAX)
                 _log.warning("慢线后台取流失败 %s: %s", bk, exc, exc_info=exc)
+            else:
+                _MAIN_SLOW_PENALTY.pop(bk, None)
         if _MAIN_SERVE_FUT.get(bk) is fut:
             _MAIN_SERVE_FUT.pop(bk, None)
     return _drop
@@ -308,7 +312,9 @@ async def _fetch_playlist_inner(request: Request, url: str, headers: dict,
     if "/v/api/ext/pan/" in url and timeout <= 15.0:
         timeout = 45.0
     if deadline is None:
-        deadline = asyncio.get_running_loop().time() + _FETCH_TOTAL_BUDGET
+        deadline = asyncio.get_running_loop().time() + (
+            _FETCH_TOTAL_BUDGET if "/v/api/ext/pan/" in url
+            else _FETCH_TOTAL_BUDGET_FAST)
     cur, text = url, None
     for _ in range(4):
         try:
@@ -418,6 +424,14 @@ async def _hls_main_inner(mg: str, request: Request):
         idj_note_explicit_line(picked, explicit_line)
 
     async def _serve_normal(picked: dict):
+        # P0（2026-12-18 日志复盘）：解析失败是定论，没有自愈可能。旧实现带着
+        # resolve_error 继续 _ensure_playable / 取清单，日志里表现为 TV 每 2 秒
+        # 重拉 main 得到 200 占位与 502 交替（idj-b7fc4e165f2640 线 url=1），
+        # 反复触发 sidecar 解析。这里入口即定论：标坏线 + 直接 502。
+        if picked.get("resolve_error"):
+            _mark_line_bad(picked)
+            return Response(picked.get("resolve_error_msg") or "规则解析失败",
+                            status_code=502)
         # 整条“解析+换线+建清单”服务逻辑（上游 v1.0.0 _serve_normal）。
         # 解冻第 3 项：pick_faster_line（播放中静默换线）已接线——见下方
         # _maybe_mid_switch；_cached_sibling_playlist 仍是冻结功能，本次不搬。
@@ -469,6 +483,9 @@ async def _hls_main_inner(mg: str, request: Request):
             # 慢线占位会让客户端一直转圈，而解析失败没有"后台自愈"的可能。
             # resolve_error 由解析链写入（无写入方时该分支不触发，属预留钩子）。
             if picked.get("resolve_error"):
+                # P0：解析失败是定论（不是瞬时抖动），记坏线让后续起播直接
+                # 绕过（_dodge_known_bad），避免同一条死线被 TV 每 2 秒重试。
+                _mark_line_bad(picked)
                 return Response(picked.get("resolve_error_msg") or "规则解析失败",
                                 status_code=502)
             # 上游 v0.2.42/v0.2.70：普通 CMS 抓流失败直接报错，不返回假 HLS 造成无限占位；
@@ -597,6 +614,12 @@ async def _hls_main_inner(mg: str, request: Request):
     #    否则前一次探测卡住时，后续重试全部挂在同一个 _serve_normal 上。
     #  - 仅爬虫/drpy/专有解码/小雅这类慢源：短预算到点先回占位、后台自愈，
     #    播放器周期重拉转正片。
+    if picked.get("resolve_error"):
+        # 同上：解析已失败（例如 preset 阶段已解过且失败），外层不再起后台任务
+        # 或给占位，直接 502 让播放器换线。
+        _mark_line_bad(picked)
+        return Response(picked.get("resolve_error_msg") or "规则解析失败",
+                        status_code=502)
     slow_source = _is_slow_line(picked)
     if not slow_source:
         # v0.2.42：普通 CMS 每次 main 独立执行。不要在外层再做单飞合并，
@@ -632,13 +655,25 @@ async def _hls_main_inner(mg: str, request: Request):
                 _log.debug("bg stage log failed", exc_info=True)
         fut.add_done_callback(_bg_stage_log)
     try:
-        # 后续轮询不等满2.4s预算：后台未完成时立即回占位，
-        # 完成即下一次轮询转正片（日志同mg连续8次2403ms）。
+        if _existed:
+            # P0：后续轮询不再白等 0.3s。后台任务仍在跑时立即回占位，
+            # 把事件循环/连接槽让给海报、清单和分片请求（日志里同 mg
+            # 连续多次 2403ms 占位即源于此）；完成则下一次轮询转正片。
+            if not fut.done():
+                _set_state(request, _main_timed_out=True)
+                return _placeholder_or_502(mg, bk)
+            return fut.result()
+        # 首个请求仍按慢线预算有界等待，超时回占位但后台任务继续。
+        _pen = _MAIN_SLOW_PENALTY.get(bk)
+        _budget_s = _budget_left(floor=0.2)
+        if _pen and time.monotonic() - _pen < _MAIN_SLOW_PENALTY_TTL:
+            _budget_s = max(0.2, _budget_s * 0.5)
         return await asyncio.wait_for(
-            asyncio.shield(fut),
-            timeout=0.3 if _existed else _budget_left(floor=0.2))
+            asyncio.shield(fut), timeout=_budget_s)
     except asyncio.TimeoutError:
         _set_state(request, _main_timed_out=True)
+        _bounded_put(_MAIN_SLOW_PENALTY, bk, time.monotonic(),
+                     _MAIN_SLOW_PENALTY_MAX)
         # 解析已失败（picked 上已有原因）时不再给占位：解析失败没有自愈可能。
         if picked.get("resolve_error"):
             return Response(picked.get("resolve_error_msg") or "规则解析失败",

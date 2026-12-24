@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 
 from fastapi import Request
@@ -111,6 +112,7 @@ _BROWSE_PROBE_SEMS = _AppProxy("_BROWSE_PROBE_SEMS")
 _BROWSE_PROBE_STARTS = _AppProxy("_BROWSE_PROBE_STARTS")
 _BROWSE_PROBE_STATS = _AppProxy("_BROWSE_PROBE_STATS")
 _BROWSE_PROBE_TASKS = _AppProxy("_BROWSE_PROBE_TASKS")
+_DETACHED_WINDOW_TASKS = _AppProxy("_DETACHED_WINDOW_TASKS")
 _LINE_BAD = _AppProxy("_LINE_BAD")
 _RACE_CONCURRENCY = _AppProxy("_RACE_CONCURRENCY")
 _SPEED_GOOD = _AppProxy("_SPEED_GOOD")
@@ -130,6 +132,61 @@ config = _AppProxy("config")
 linepredict = _AppProxy("linepredict")
 import re
 store = _AppProxy("store")
+
+
+# 直播库是实时入口。用户从影视库返回直播库时，之前超时后转后台的分类
+# 翻页和浏览探活仍可能占用连接池/事件循环，表现为直播库首屏卡住几十秒。
+# 直播请求期间设置前台优先标志，并取消这些可重建的后台任务；直播数据
+# 本身走独立缓存，不需要等待影视库任务完成。
+# 计数 _LIVE_BROWSE_ACTIVE 的唯一真源在 app 模块（int by-value 再导出
+# 会与本模块副本脱节，测试直接写 appmod._LIVE_BROWSE_ACTIVE 须生效），
+# 这里每次经 app 模块动态读写；任务集同样经 _AppProxy 取 app 上的
+# 同一对象（_DETACHED_WINDOW_TASKS 由 app_middleware 定义、app 再导出，
+# _BROWSE_PROBE_TASKS 在 app 定义）。
+_LIVE_BROWSE_LOCK = threading.Lock()
+
+
+def _live_browse_count() -> int:
+    import app as _app
+    try:
+        return int(getattr(_app, "_LIVE_BROWSE_ACTIVE", 0) or 0)
+    except (TypeError, ValueError):
+        _log.debug("live browse count read failed", exc_info=True)
+        return 0
+
+
+def _set_live_browse_count(value: int) -> None:
+    import app as _app
+    _app._LIVE_BROWSE_ACTIVE = max(0, int(value))
+
+
+def _cancel_tasks(tasks) -> None:
+    for task in list(tasks):
+        try:
+            done = getattr(task, "done", None)
+            if callable(done) and not done():
+                task.cancel()
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            _log.debug("live browse cancel task failed", exc_info=True)
+
+
+def _live_browse_enter() -> None:
+    with _LIVE_BROWSE_LOCK:
+        _set_live_browse_count(_live_browse_count() + 1)
+    # 已经超时脱离的分类窗口不再对当前直播首屏有价值，立即取消。
+    _cancel_tasks(_DETACHED_WINDOW_TASKS)
+    # 浏览探活只用于影视线路预测，直播线路明确不需要。
+    _cancel_tasks(_BROWSE_PROBE_TASKS)
+
+
+def _live_browse_leave() -> None:
+    with _LIVE_BROWSE_LOCK:
+        _set_live_browse_count(_live_browse_count() - 1)
+
+
+def _live_browse_is_active() -> bool:
+    with _LIVE_BROWSE_LOCK:
+        return _live_browse_count() > 0
 
 
 # 全超时熔断：连续整批无一成功（真机 6/6 全超时连发）时降频冷却，
@@ -366,6 +423,8 @@ async def _browse_probe_worker(ogs: list[str], request: Request,
 
     只抓播放清单 / Range 首字节（_probe_latency，build_hls=False，不转码不转存）。
     总预算内完成多少记多少，超时即停；在途标记无论成败/超时/取消都清理。"""
+    if _live_browse_is_active():
+        return
     # 前台优先：列表/海报载入在途时探活让路；等不到空闲/
     # 熔断中不再整批丢弃，延迟重排（attempt 退避封顶），
     # 绝不与前台抢循环/连接，也不让探活预测永久缺席。
@@ -427,6 +486,8 @@ async def _browse_probe_worker(ogs: list[str], request: Request,
 
     async def _probe_one(key: str, cand: dict):
         async with sem:
+            if _live_browse_is_active():
+                return key, None, None
             if not _browse_probe_rate_ok(time.monotonic()):
                 _BROWSE_PROBE_STATS["skipped_rate"] += 1
                 return key, None, None
@@ -497,6 +558,10 @@ def _schedule_browse_probe(rows, request) -> None:
 
     调用点在各列表 handler 的 return 之前；开关关闭或无可探行时什么都不做。"""
     try:
+        # 直播库打开时让路给首屏；直播条目本身也没有 CMS 线路预测价值。
+        if _live_browse_is_active():
+            _BROWSE_PROBE_STATS["skipped_workers"] += 1
+            return
         if not _browse_probe_enabled():
             return
         ogs = _browse_probe_guids(rows)

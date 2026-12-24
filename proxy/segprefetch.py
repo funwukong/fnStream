@@ -28,6 +28,7 @@ CACHE_MAX = 512  # 条数上限仅防小片爆量，实际由字节预算淘汰
 _next: "OrderedDict[tuple, tuple]" = OrderedDict()
 # (mg, url) -> (写入时刻, 状态码, 响应头, 字节)
 _cache: "OrderedDict[tuple, tuple]" = OrderedDict()
+_cache_bytes = 0  # P1：增量记账，避免每次 put 全表求和（O(n)）
 _inflight: set = set()
 _hits = 0
 _misses = 0
@@ -87,30 +88,38 @@ def next_of(mg: str, url: str):
 
 
 def put(mg: str, url: str, status: int, headers: dict, body: bytes) -> bool:
+    global _cache_bytes
     if not url or not body:
         return False
     cap = _cache_bytes_max()
     if len(body) > max(cap // 4, 1):
         return False  # 超大分片不缓存，防挤爆共享预算
+    _old = _cache.pop((mg, url), None)
+    if _old is not None:
+        _cache_bytes = max(0, _cache_bytes - len(_old[3]))
     _cache[(mg, url)] = (time.time(), int(status), dict(headers or {}),
                          bytes(body))
+    _cache_bytes += len(body)
     _cache.move_to_end((mg, url))
     while len(_cache) > CACHE_MAX:
-        _cache.popitem(last=False)
-    total = sum(len(v[3]) for v in _cache.values())
-    while total > cap and len(_cache) > 1:
         _k, _v = _cache.popitem(last=False)
-        total -= len(_v[3])
+        _cache_bytes = max(0, _cache_bytes - len(_v[3]))
+    cap = _cache_bytes_max()
+    while _cache_bytes > cap and len(_cache) > 1:
+        _k, _v = _cache.popitem(last=False)
+        _cache_bytes = max(0, _cache_bytes - len(_v[3]))
     return True
 
 
 def take(mg: str, url: str):
-    global _hits, _misses
+    global _hits, _misses, _cache_bytes
     if not url:
         return None
     hit = _cache.get((mg, url))
     if not hit or time.time() - hit[0] > CACHE_TTL:
-        _cache.pop((mg, url), None)
+        _old = _cache.pop((mg, url), None)
+        if _old is not None:
+            _cache_bytes = max(0, _cache_bytes - len(_old[3]))
         _misses += 1
         return None
     _cache.move_to_end((mg, url))  # LRU：命中续命
@@ -121,20 +130,26 @@ def take(mg: str, url: str):
 def peek(mg: str, url: str):
     """只读命中（不消费）：Range 播放器先探一段、再整片拉取时，
     同一份验活/预取缓存要能服务两次；过期条目顺手清掉。"""
+    global _cache_bytes
     if not url:
         return None
     hit = _cache.get((mg, url))
     if not hit:
         return None
     if time.time() - hit[0] > CACHE_TTL:
-        _cache.pop((mg, url), None)
+        _old = _cache.pop((mg, url), None)
+        if _old is not None:
+            _cache_bytes = max(0, _cache_bytes - len(_old[3]))
         return None
     _cache.move_to_end((mg, url))
     return hit[1], hit[2], hit[3]
 
 
 def discard(mg: str, url: str) -> None:
-    _cache.pop((mg, url), None)
+    global _cache_bytes
+    hit = _cache.pop((mg, url), None)
+    if hit is not None:
+        _cache_bytes = max(0, _cache_bytes - len(hit[3]))
 
 
 def try_begin(mg: str, url: str) -> bool:
@@ -181,8 +196,10 @@ def mark_next_episode(scheduled: bool = False, completed: bool = False,
 
 def trim_cache(level: int = 1) -> dict:
     """memguard 回调：清预取缓存（可重建），保留顺序表。"""
+    global _cache_bytes
     n = len(_cache)
     _cache.clear()
+    _cache_bytes = 0
     if level >= 2:
         _next.clear()
     return {"seg_cached_dropped": n}
@@ -191,6 +208,7 @@ def trim_cache(level: int = 1) -> dict:
 def info() -> dict:
     return {"enabled": enabled(), "next": len(_next),
             "cached": len(_cache), "inflight": len(_inflight),
+            "cached_bytes": _cache_bytes,
             "hits": _hits, "misses": _misses, "prefetched": _prefetched,
             "joins": _joins,
             "next_ep_scheduled": _next_ep_scheduled,
@@ -205,8 +223,10 @@ def clear() -> None:
     global _next_ep_failed, _next_ep_first_seg
     _next_ep_scheduled = _next_ep_completed = 0
     _next_ep_failed = _next_ep_first_seg = 0
+    global _hits, _misses, _prefetched, _joins, _cache_bytes
     _next.clear()
     _cache.clear()
+    _cache_bytes = 0
     _inflight.clear()
     _hits = _misses = _prefetched = _joins = 0
 _joins = 0
