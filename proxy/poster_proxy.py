@@ -162,19 +162,23 @@ _POSTER_OK_LOCK = threading.RLock()
 _POSTER_OK_MAX_ITEMS = 2048
 _POSTER_OK_MAX_BYTES = 64 * 1024 * 1024
 _POSTER_OK_TTL = 6 * 3600
+# 单图大小上限（第 10 项）：海报 token 未签名，任意 URL 可构造；
+# 无上限时一张超大图就能把内存 LRU/磁盘缓存冲满并长期占带宽。
+# 8MB 覆盖高清海报/backdrop，超限拒绝入缓存并按抓取失败占位。
+POSTER_MAX_BYTES = 8 * 1024 * 1024
 
 # 海报回源预算（单张）：排队+抓取（含全部重试）总墙钟 4s 封顶，单次
 # GET 超时 3s；信号量只留一层——全局 12 + 单 host 4，排队超 2s 直接
 # 占位（不再叠加 load 层全局门）。响应慢于 3s（哪怕最终 200）也计入
 # 熔断计数：慢图床与坏图床对海报墙的伤害相同。
-_POSTER_DEADLINE_S = 3.0  # 载入慢优化：慢图床更快占位，不拖海报墙
+_POSTER_DEADLINE_S = 3.0  # 载入慢优化：慢图床更快占位+后台回填，不拖海报墙
 _POSTER_PER_TRY_TIMEOUT_S = 3.0
 _POSTER_QUEUE_WAIT_S = 1.2
 _POSTER_GLOBAL_LIMIT = 12
 _POSTER_HOST_LIMIT = 4
-_POSTER_SLOW_S = 2.0  # 超 2s 即记慢，连续慢熔断
+_POSTER_SLOW_S = 2.0  # 慢成功不再熔断（见 _record），仅保留阈值常量
 _POSTER_CIRCUIT_THRESHOLD = 3
-_POSTER_CIRCUIT_COOLDOWN_S = 60.0  # 熔断冷却拉长，慢图床少回源
+_POSTER_CIRCUIT_COOLDOWN_S = 15.0  # 真机海报墙全占位：60s 太长，15s+half-open 快恢复
 
 # 海报专用连接池（借鉴上游 poster_http）：与播放/预热/建库共用的 ext 池
 # 隔离，预热/建库高峰耗尽 ext 连接时海报墙不被抢连接；keepalive 同宽
@@ -257,6 +261,7 @@ class PosterQueue:
         self.pending = {}
         self.limits = {}  # 强引用：弱引用会让信号量被回收、限流失效
         self.failures = OrderedDict()
+        self._probing = set()  # 熔断冷却到期后的 half-open 单探针
 
     def _limit(self, host, capacity):
         limit = self.limits.get(host)
@@ -276,16 +281,20 @@ class PosterQueue:
         return count >= _POSTER_CIRCUIT_THRESHOLD and time.monotonic() < until
 
     def _record(self, host, status: int, elapsed: float) -> None:
-        """回源结果记账：0/429/5xx 或慢于 3s 计一次失败（连续 3 次熔断
-        60s）；快速 200 清零。慢 200 只记失败不清零——慢图床照样熔断，
-        但本次响应照常返回给调用方。"""
-        if (status == 0 or status in (403, 404, 429) or status >= 500
+        """回源结果记账：0/403/429/5xx 计失败（连续 3 次熔断 60s）。
+
+        真机日志/截图：慢成功计失败+60s 熔断使海报墙全占位。
+        现冷却缩到 15s 且到期 half-open 单探针、后台回填 17s
+        后补图；404 是单图缺失不熔断整 host；快速 200 清零。"""
+        if status == 404:
+            return
+        if (status == 0 or status in (403, 429) or status >= 500
                 or elapsed > _POSTER_SLOW_S):
             now = time.monotonic()
             count, until = self.failures.pop(host, (0, 0))
             count = count + 1 if now < until else 1
             if count == _POSTER_CIRCUIT_THRESHOLD:
-                _log.warning("海报图床连续失败/过慢，暂停回源 60 秒 host=%s",
+                _log.warning("海报图床连续失败/过慢，暂停回源 15 秒 host=%s",
                              host)
             self.failures[host] = (count, now + _POSTER_CIRCUIT_COOLDOWN_S)
             if len(self.failures) > 256:
@@ -320,6 +329,24 @@ class PosterQueue:
             _count("circuit")
             set_last_reason("circuit")
             return None, "circuit"
+        # half-open：冷却到期后只放一个探针，其余仍占位，
+        # 探针成功清零、失败重新熔断，避免到期瞬间整墙涌入。
+        _count_fail, _until = self.failures.get(host, (0, 0))
+        _is_probe = False
+        if _count_fail >= _POSTER_CIRCUIT_THRESHOLD:
+            if host in self._probing:
+                _count("circuit")
+                set_last_reason("circuit")
+                return None, "circuit"
+            self._probing.add(host)
+            _is_probe = True
+        try:
+            return await self._upstream_inner(host, fetch)
+        finally:
+            if _is_probe:
+                self._probing.discard(host)
+
+    async def _upstream_inner(self, host, fetch):
         started = time.monotonic()
         queue_deadline = started + _POSTER_QUEUE_WAIT_S
         # 先单 host 后全局：等 host 名额时不占全局名额，免得一个慢图床
@@ -496,6 +523,14 @@ def _poster_disk_read(url: str):
         st = p.stat()
     except OSError:
         return None
+    if st.st_size > POSTER_MAX_BYTES:
+        # 存量超限文件（上限引入前写入）：删掉不回，避免大图复活。
+        try:
+            p.unlink()
+        except OSError:
+            _log.debug("_poster_disk_read unlink oversize failed",
+                       exc_info=True)
+        return None
     if time.time() - st.st_mtime > _POSTER_DISK_TTL:
         try:
             p.unlink()
@@ -571,7 +606,8 @@ def _poster_disk_gc(force: bool = False) -> None:
 
 def _poster_disk_write(url: str, content: bytes) -> None:
     """异步落盘（线程池执行）。同一 URL 并发只写一次；写入后触发节流清理。"""
-    if not _poster_disk_enabled() or not content:
+    if not _poster_disk_enabled() or not content \
+            or len(content) > POSTER_MAX_BYTES:
         return
     with _poster_disk_lock:
         if url in _poster_disk_writing:
@@ -637,9 +673,9 @@ def _poster_ok_drop(url: str):
 
 def _poster_ok_put(url: str, content: bytes, ctype: str):
     """只缓存成功图：调用方保证 200 且为图片、内容非空。超限时从最久未用
-    起淘汰；单张超总字节上限时放完即被淘汰，等于不缓存。"""
+    起淘汰；单张超 POSTER_MAX_BYTES 直接拒绝入缓存。"""
     global _POSTER_OK_BYTES
-    if not content:
+    if not content or len(content) > POSTER_MAX_BYTES:
         return
     with _POSTER_OK_LOCK:
         _poster_ok_drop(url)
@@ -831,6 +867,16 @@ def prewarm_posters(urls, *, limit: int = LOGO_PREWARM_LIMIT,
             return "cached"
         if _poster_neg_peek(key):
             return "skipped"
+        # SSRF 私网拦截（第 10 项）：台标地址来自直播订阅，同样
+        # 不许回源内网；白名单开关见 netutil。命中按 skipped 计，
+        # 不记 host 失败（不是图床故障）。
+        try:
+            import netutil as _nu
+            _nu.validate_public_http_url(url)
+        except ValueError:
+            _log.debug("logo prewarm blocked private url host=%s",
+                       urllib.parse.urlsplit(url).hostname)
+            return "skipped"
         host = urllib.parse.urlsplit(url).hostname or ""
         with host_lock:
             if host_fails.get(host, 0) >= _LOGO_PREWARM_HOST_FAIL_LIMIT:
@@ -861,7 +907,7 @@ def prewarm_posters(urls, *, limit: int = LOGO_PREWARM_LIMIT,
             got = None
         finally:
             sem.release()
-        if not got or not got[0]:
+        if not got or not got[0] or len(got[0]) > POSTER_MAX_BYTES:
             with host_lock:
                 host_fails[host] = host_fails.get(host, 0) + 1
             return "failed"

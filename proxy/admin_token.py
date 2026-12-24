@@ -37,9 +37,11 @@ async def ext_admin_token_status(request: Request, response: Response):
     from app import config  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
     response.headers['Cache-Control'] = 'no-store'
     info = config.admin_token_info()
+    # 与 _require_admin 同口径（issue #28）：只拒显式 cross-site，
+    # 缺 Sec-Fetch-Site 头不判未登录。
     info['signed_in'] = bool(
         request.headers.get('x-fnmedia-ui') == '1' and
-        request.headers.get('sec-fetch-site') == 'same-origin' and
+        request.headers.get('sec-fetch-site') != 'cross-site' and
         config.valid_admin_session(request.cookies.get(_SESSION_COOKIE, '')))
     return {"code": 0, "msg": "", "data": info}
 

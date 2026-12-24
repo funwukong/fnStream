@@ -124,6 +124,27 @@ async def ext_source_heal(request: Request):
             "tls_insecure": bool(insecure_used)}
 
 
+def _enrich_favorites(recs: list[dict], cands: list[dict]) -> list[dict]:
+    """同步补全收藏元数据（调用方经 asyncio.to_thread 移出 loop）。
+
+    enrich_brief 对每条收藏扫全部候选并逐个 normalize_title，
+    O(收藏×候选) 纯 CPU：原先在 async 路由里跑，收藏/缓存多时
+    卡事件循环数百毫秒起。cands 的 dict 拷贝也一并在此做。
+    """
+    cands = [dict(b) for b in cands]
+    out = []
+    for r in recs:
+        brief = {"title": r.get("title", ""), "year": r.get("year", ""),
+                 "area": "", "score": "", "overview": "",
+                 "poster": r.get("poster", ""),
+                 "actor": "", "director": ""}
+        out.append({**r, **{k: v for k, v in
+                            metadata_mod.enrich_brief(brief, cands).items()
+                            if k in ("year", "area", "score",
+                                     "overview", "poster") and v}})
+    return out
+
+
 @router.post("/v/api/ext/favorite/enrich")
 async def ext_favorite_enrich(request: Request):
     """收藏元数据补全：用同名其他源的条目补齐收藏记录的空字段，不改已有值。"""
@@ -134,18 +155,13 @@ async def ext_favorite_enrich(request: Request):
             if _favorite_viewable(request, r, _ctx=_viewer_ctx(request))]
     if not config.read("metadata_enabled",True):
         return {"code": 0, "msg": "", "data": recs}
-    # 候选：当前已缓存的全部标题 brief。
+    # 候选：当前已缓存的全部标题 brief。只在 loop 里快照引用列表
+    # （防 dict 边迭代边变），拷贝 + 补全的 CPU 活移线程。
     cands = []
     try:
-        cands = [dict(b) for b in store._titles.values()] if hasattr(store, "_titles") else []
+        cands = list(store._titles.values()) if hasattr(store, "_titles") else []
     except Exception:
         _log.debug("ext_favorite_enrich failed", exc_info=True)
         cands = []
-    out = []
-    for r in recs:
-        brief = {"title": r.get("title", ""), "year": r.get("year", ""),
-                 "area": "", "score": "", "overview": "", "poster": r.get("poster", ""),
-                 "actor": "", "director": ""}
-        out.append({**r, **{k: v for k, v in metadata_mod.enrich_brief(brief, cands).items()
-                            if k in ("year", "area", "score", "overview", "poster") and v}})
+    out = await asyncio.to_thread(_enrich_favorites, recs, cands)
     return {"code": 0, "msg": "", "data": out}

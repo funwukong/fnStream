@@ -474,6 +474,29 @@ def standalone_cat_count(src: dict, cat: str) -> int:
     return int(catalog.total(cat, str(src.get("id") or "")) or 0)
 
 
+def standalone_cat_counts_batch(pairs) -> list[int]:
+    """批量分类计数（mediadb/sum 一次 to_thread 算完用）。
+
+    pairs 为 [(src, cat), ...]，返回与入参同序的计数列表，口径
+    与逐个 standalone_cat_count 完全一致。单个源/分类计数抛错
+    只记 0 不拖垮整批（脚本源分支原本就这样降级，CMS/dblib
+    分支此前会让整个 sum 失败，现统一隔离）。
+    同步函数：调用方整体移入一个工作线程，禁止逐项 to_thread
+    串行往返（200 源压测时逐源逐类 await 是 sum 冻 loop 主因）。
+    """
+    out: list[int] = []
+    for src, cat in pairs:
+        try:
+            out.append(int(standalone_cat_count(src, cat) or 0))
+        except (AttributeError, TypeError, ValueError, KeyError,
+                OSError, RuntimeError):
+            _log.debug("standalone cat count batch failed: %s/%s",
+                       src.get("id") if isinstance(src, dict) else "?",
+                       cat, exc_info=True)
+            out.append(0)
+    return out
+
+
 def standalone_cat_posters(src: dict, cat: str,
                            limit: int = 8) -> list[str]:
     """分类卡海报（原始 URL 列表，调用方过 inj._poster）。

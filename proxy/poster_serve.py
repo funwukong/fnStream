@@ -11,9 +11,11 @@ import urllib.parse
 from fastapi import Request
 from fastapi.responses import Response
 
+import netutil as _netutil
 import poster_placeholder
 from fnlog import get_logger
-from poster_proxy import (_POSTER_NETWORK_ERRORS, _POSTER_PER_TRY_TIMEOUT_S,
+from poster_proxy import (POSTER_MAX_BYTES, _POSTER_NETWORK_ERRORS,
+                          _POSTER_PER_TRY_TIMEOUT_S,
                           _decode_poster_tok, _poster_disk_read,
                           _poster_disk_write, _poster_fallback,
                           _poster_fetch_headers, _poster_ok_get,
@@ -155,11 +157,23 @@ async def _poster_upstream_get(request: Request, url: str,
     try:
         _mirrored = adfilter_mod.mirror_poster_url(url)
         if _mirrored != url:
-            _log.info("poster mirror %s -> %s", host, _mirrored)
+            _log.debug("poster mirror %s -> %s", host, _mirrored)
             url = _mirrored
             host = urllib.parse.urlsplit(url).netloc.lower()
     except Exception:  # noqa: BLE001
         _log.debug("poster mirror failed", exc_info=True)
+    # SSRF 私网拦截（第 10 项）：海报 token 未签名，任意内网地址
+    # 都可构造；回源前按单脚本导入口径校验（fake-ip 放行、局域网
+    # 自建源走白名单开关，见 netutil）。命中不进队列/不记熔断，
+    # 按真失败出占位并入负缓存。镜像改写后的地址同样校验。
+    try:
+        await _netutil.validate_public_http_url_async(url, timeout=0.8)
+    except _netutil.BlockedUrlError:
+        _log.warning("海报地址命中私网拦截 host=%s",
+                     urllib.parse.urlsplit(url).hostname)
+        import poster_proxy as _pp_blocked
+        _pp_blocked.set_last_reason("fetch_fail")
+        return None
     _deadline = asyncio.get_running_loop().time() + _POSTER_DEADLINE_S
     return await poster_queue().upstream(
         urllib.parse.urlsplit(url).hostname or "",
@@ -259,6 +273,12 @@ async def _load_poster_image(request, url, extra, key):
     poster_proxy 的 ContextVar 带回；_poster_upstream_get 被替换
     （单测 patch）未写原因时默认 fetch_fail，与旧行为一致。"""
     import poster_proxy as _pp_reason
+    # 字面私网地址连磁盘缓存也不回（上限/拦截引入前的存量缓存
+    # 不得复活内网图）；域名型地址的 DNS 层判定在回源前做。
+    if _netutil.url_blocked_literal(url):
+        _log.warning("海报地址命中私网拦截 host=%s",
+                     urllib.parse.urlsplit(url).hostname)
+        return None, "fetch_fail"
     disk = await asyncio.to_thread(_poster_disk_read, key)
     if disk is not None:
         _poster_ok_put(key, *disk)
@@ -271,6 +291,26 @@ async def _load_poster_image(request, url, extra, key):
     host = urllib.parse.urlsplit(url).hostname
     if response.status_code != 200 or not response.content:
         _log.warning("海报抓取失败 host=%s status=%s", host, response.status_code)
+        return None, "fetch_fail"
+    # 重定向终址复核：上游 302 到字面私网时请求虽已发出，内容
+    # 不回传/不入缓存（逐跳拦截需 ext_get_retry 配合，见报告）。
+    try:
+        _final = str(getattr(response, "url", "") or "")
+    except RuntimeError:
+        _final = ""  # mock/未绑定 request 的响应无终址可查
+    if _final.startswith(("http://", "https://")) and \
+            _netutil.url_blocked_literal(_final):
+        _log.warning("海报重定向终址命中私网拦截 host=%s",
+                     urllib.parse.urlsplit(_final).hostname)
+        return None, "fetch_fail"
+    # 单图大小上限（第 10 项）：声明长度或实际内容超限都拒绝，
+    # 不入内存/磁盘缓存。ext_get_retry 整包读回，流式截断需其
+    # 配合（见报告集成点）；此处至少封住缓存与回传。
+    _declared = str(response.headers.get("content-length") or "")
+    if (_declared.isdigit() and int(_declared) > POSTER_MAX_BYTES) \
+            or len(response.content) > POSTER_MAX_BYTES:
+        _log.warning("海报超过单图上限 host=%s bytes=%s",
+                     host, len(response.content))
         return None, "fetch_fail"
     ctype = (response.headers.get("content-type") or "").lower()
     if not ctype.startswith("image/"):
@@ -292,8 +332,8 @@ async def _poster_refill(request, url, extra, key,
     """排队占位后台回填：同 host 冷缓存首屏 22 张只有前 4 张能回源，
     其余排队超时出占位且不回填，重进每轮只补几张（.db 库 991/1000
     海报同 host 时整墙占位）。后台错峰重试入正/磁盘缓存，下次进墙
-    直接命中；单 key 单飞，最多 3 轮。熔断（circuit）冷却约 20s，
-    重试间隔须盖过冷却，否则 3 轮全打在熔断期内白费。候选图成功
+    直接命中；单 key 单飞，最多 3 轮。熔断（circuit）冷却 15s，
+    重试间隔须盖过冷却（17s），否则 3 轮全打在熔断期内白费。候选图成功
     同时回填主 key，下次不先试已坏主图。"""
     delay = 2.0
     try:
@@ -315,7 +355,7 @@ async def _poster_refill(request, url, extra, key,
                 return
             if reason not in ("queue", "circuit"):
                 return
-            delay = 22.0 if reason == "circuit" else 2.0
+            delay = 17.0 if reason == "circuit" else 2.0
     except (OSError, RuntimeError, ValueError, TypeError, KeyError):
         _log.debug("poster refill failed", exc_info=True)
     finally:
@@ -370,6 +410,12 @@ async def _serve_online_poster(tok_path: str, request: Request) -> Response:
     if not u.startswith("http"):
         return _poster_fallback()
     u, _poster_extra = _split_poster_suffix(u)
+    # 字面私网主图直接占位，连内存/磁盘正缓存都不查（存量缓存
+    # 不复活）；域名型地址在回源前做 DNS 层判定。
+    if _netutil.url_blocked_literal(u):
+        _log.warning("海报地址命中私网拦截 host=%s",
+                     urllib.parse.urlsplit(u).hostname)
+        return _poster_fallback()
     want_badge = bool(pan_label) or health_grade is not None
     # 横幅裁切（播放历史 backdrop，?crop=16x9）：中心裁成 16:9，GIF 不动，
     # 失败回退原图。移植上游 beta.4（B15）；无 Pillow 时 available() 为
@@ -416,6 +462,8 @@ async def _serve_online_poster(tok_path: str, request: Request) -> Response:
                 cand_clean, cand_extra = _split_poster_suffix(cand_url)
             if not cand_clean.startswith("http"):
                 continue
+            if _netutil.url_blocked_literal(cand_clean):
+                continue  # 私网候选跳过，继续试下一候选图
             cand_key = cand_clean
             if cand_extra:
                 _payload = json.dumps([cand_clean, cand_extra],

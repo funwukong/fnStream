@@ -15,6 +15,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from pathlib import Path
 from typing import Optional
 
@@ -44,6 +45,16 @@ _STREAM_LOAD_MIN_BYTES = 1024 * 1024
 # 单集布尔字段：落盘时省略 False 值，读盘时补默认 False（见 _compact_brief）。
 _EP_BOOL_FIELDS = ("direct", "resolve", "redirect", "xsrc", "t4",
                    "catvod", "drpy")
+# remember_merged 分片（冻结根因②）：索引预计算在锁外逐片做，
+# 每片只短暂持 _lock 应用 dict 更新；片大小按 brief 数封顶，
+# 长剧 brief 的逐集索引构建不再整批堵住读者/事件循环。
+_REMEMBER_CHUNK = 8
+# _ensure_loaded 等待上限（冻结根因⑥）：载入线程卡死/慢盘时
+# 等待者（常是事件循环线程）不得无超时 event.wait 冻死全站；
+# 超时降级先行服务，降级窗内后续等待只等一小步，载入完成
+# 后自动恢复并合并降级期写入。
+_LOAD_WAIT_S = float(os.environ.get("FNM_TITLES_LOAD_WAIT_S", "10"))
+_LOAD_DEGRADED_S = 5.0
 
 
 def _compact_brief(brief: dict) -> dict:
@@ -314,6 +325,16 @@ class Store:
         self._t4_episode_guids: dict[str, list] = {}
         self._season_index: dict[str, dict] = {}
         self._t4_seasons: dict[str, list] = {}
+        # 冷 miss 反向索引/负缓存（第 12 项）：非 T4 季 guid -> online
+        # guid（此前 get_season 每次全池 md5 扫描）；guid miss 负缓存
+        # 按标题池指纹失效，避免未知 guid 反复数万次 md5 扫描。
+        self._season_guid_index: dict[str, str] = {}
+        self._guid_miss_cache: OrderedDict = OrderedDict()
+        # remember 批次互斥（只串行化写批次之间，不堵读者）与
+        # 载入降级状态（见 _ensure_loaded / remember_merged）。
+        self._remember_lock = threading.Lock()
+        self._load_degraded_until = 0.0
+        self._pending_during_load: dict[str, dict] = {}
         # 不在此 _load()：构造零读盘，首次访问/后台线程再载入。
 
     # ---- 懒加载 ----
@@ -330,6 +351,9 @@ class Store:
             self.__dict__.setdefault("_persisted_data", {})
             self.__dict__.setdefault("_ep_index_data", {})
             self.__dict__.setdefault("_media_index_data", {})
+            self.__dict__.setdefault("_season_guid_index", {})
+            self.__dict__.setdefault("_guid_miss_cache", OrderedDict())
+            self.__dict__.setdefault("_lock", threading.RLock())
 
     def _ensure_loaded(self) -> None:
         """确保标题池已载入。并发首次访问单飞：一个线程载入，
@@ -354,10 +378,32 @@ class Store:
                 event = self._load_event
                 claim = True
         if not claim:
-            event.wait()
+            # 有界等待+降级（根因⑥）：超时不冻死等待线程（事件
+            # 循环），先按当前（可能为空的）池服务；降级窗内
+            # 后续调用只等 50ms 步进复查，载入线程完成即恢复。
+            # 降级期 remember 的写入登记 _pending_during_load，
+            # 载入完成时合并，不被磁盘快照覆盖丢弃。
+            degraded_until = getattr(self, "_load_degraded_until", 0.0)
+            wait_s = 0.05 if time.monotonic() < degraded_until \
+                else _LOAD_WAIT_S
+            if not event.wait(wait_s):
+                self._load_degraded_until = \
+                    time.monotonic() + _LOAD_DEGRADED_S
+                _log.warning(
+                    "titles load still running after %.1fs; "
+                    "serving degraded until it finishes", wait_s)
             return
         try:
             self._load()
+            pending = getattr(self, "_pending_during_load", None)
+            if pending:
+                # 合并降级期写入（比磁盘快照新，覆盖同 guid）。
+                for g, b in pending.items():
+                    self._titles_data[g] = b
+                    if b.get("online_id"):
+                        self._orig_data[g] = b["online_id"]
+                pending.clear()
+                self._rebuild_index()
         except (KeyError, TypeError, ValueError, AttributeError,
                 RuntimeError, OSError):
             # _load 内部已兜底大部分失败（空库启动）；这里只防
@@ -467,6 +513,56 @@ class Store:
         """标题池内容变化（入库/更新/删除/裁剪/清空）后调用，使关联缓存失效。"""
         with self._lock:
             self._titles_version += 1
+
+    # ---- guid 冷 miss 负缓存（第 12 项）----
+    _GUID_MISS_MAX = 4096
+
+    def _guid_fingerprint(self) -> tuple:
+        """负缓存失效指纹：标题代际 + 三张索引规模。入库/删除/
+        裁剪都会改变其一（remember_*/forget_* 另 bump 代际），
+        外部直接增删 _titles/_ep_index 靠规模变化兜底。"""
+        return (getattr(self, "_titles_version", 0),
+                len(getattr(self, "_titles_data", {}) or {}),
+                len(getattr(self, "_ep_index_data", {}) or {}))
+
+    def _miss_cache_map(self) -> OrderedDict:
+        cache = getattr(self, "_guid_miss_cache", None)
+        if cache is None:
+            cache = self._guid_miss_cache = OrderedDict()
+        return cache
+
+    def _guid_miss_cached(self, kind: str, guid: str) -> bool:
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            return self._guid_miss_cached_locked(kind, guid)
+        with lock:
+            return self._guid_miss_cached_locked(kind, guid)
+
+    def _guid_miss_cached_locked(self, kind: str, guid: str) -> bool:
+        cache = self._miss_cache_map()
+        fp = cache.get((kind, guid))
+        if fp is None:
+            return False
+        if fp != self._guid_fingerprint():
+            cache.pop((kind, guid), None)
+            return False
+        cache.move_to_end((kind, guid))
+        return True
+
+    def _guid_miss_remember(self, kind: str, guid: str) -> None:
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            self._guid_miss_remember_locked(kind, guid)
+            return
+        with lock:
+            self._guid_miss_remember_locked(kind, guid)
+
+    def _guid_miss_remember_locked(self, kind: str, guid: str) -> None:
+        cache = self._miss_cache_map()
+        cache[(kind, guid)] = self._guid_fingerprint()
+        cache.move_to_end((kind, guid))
+        while len(cache) > self._GUID_MISS_MAX:
+            cache.popitem(last=False)
 
     def _ensure_writer(self):
         """惰性启动后台写线程（daemon，仅一个）。"""
@@ -824,16 +920,29 @@ class Store:
         return titles, {k: v for k, v in orig.items() if k in keep_keys}
 
 
+    @staticmethod
+    def _playable_eps(eps: list[dict]) -> list[dict]:
+        """可播集统一口径：标记命中，或存量标记全 False 时按 URL
+        形态复判（vodplay 播放页/.mpd 等旧判定漏标，issue#27）；
+        复判命中的集回填 direct/resolve 副本，下游播放链按标记走。
+        存量 pyspider 集一律排除。idj 占位集（direct=False、url 是
+        vid token）不算可播，详情加载后 direct=True 才进。"""
+        out = []
+        for e in eps or []:
+            if not isinstance(e, dict) or e.get("pyspider"):
+                continue
+            if (e.get("direct") or e.get("resolve") or e.get("t4")
+                    or e.get("drpy") or e.get("catvod")
+                    or e.get("dblib")):
+                out.append(e)
+                continue
+            direct, resolvable = providers.ep_url_shape(e.get("url") or "")
+            if direct or resolvable:
+                out.append(dict(e, direct=direct, resolve=resolvable))
+        return out
+
     def _direct_eps(self, brief: dict, line: str) -> list[dict]:
-        # 可直接播放，或可按需解析的播放页（/share/<id>）。
-        # 存量 pyspider 标记集（模块已移除，url 是 playerContent
-        # token、详情集 direct=True）一律排除：不可播、不进选集，
-        # brief 本身保留不崩；drpy/idj 等其它标记不受影响。
-        return [e for e in brief.get("lines", {}).get(line, [])
-                if not e.get("pyspider")
-                and (e.get("direct") or e.get("resolve") or e.get("t4")
-                     or e.get("drpy") or e.get("catvod")
-                     or e.get("dblib"))]
+        return self._playable_eps(brief.get("lines", {}).get(line, []))
 
     def _t4_rows(self, brief: dict) -> list[dict]:
         rows = {}
@@ -866,6 +975,10 @@ class Store:
         return _h(f"t4ep:{og}:{key}")
 
     def _index_t4(self, g: str, brief: dict):
+        # T4 季走 _season_index，非 T4 反向索引里不得残留同 guid。
+        _sg_index = getattr(self, "_season_guid_index", None)
+        if _sg_index is not None:
+            _sg_index.pop(season_guid(g), None)
         rows = self._t4_rows(brief)
         self._t4_episode_guids[g] = []
         numbered = any(t4.episode_number(row["key"]) for row in rows)
@@ -902,6 +1015,9 @@ class Store:
                 self._media_index.pop(ep_video_guid(eg, ln), None)
         self._t4_episode_guids.pop(g, None)
         self._t4_seasons.pop(g, None)
+        _sg_index = getattr(self, "_season_guid_index", None)
+        if _sg_index is not None:
+            _sg_index.pop(season_guid(g), None)
         for sg in [k for k, v in self._season_index.items()
                    if v.get("online_guid") == g]:
             self._season_index.pop(sg, None)
@@ -918,6 +1034,26 @@ class Store:
             return True
         self._index_brief(g, old, drop=True)
         return False
+
+    _COLD_SCAN_COOLDOWN_S = 30.0
+
+    def _cold_scan_due(self, kind: str) -> bool:
+        """冷 miss 全扫冷却：同类全扫 30s 内只做一次。
+
+        入库走 _index_brief 同步登记 media/season 索引，冷扫只补
+        外部直接注入的索引缺口；活跃期 titles_version 持续 bump
+        使负缓存失效，未知 guid 逐个全扫曾冻死事件循环（真机
+        43 源 item/list 96 行 >90s 被看门狗杀）。冷却内 miss 直接
+        返回 None，新入库条目靠正索引命中不受影响。"""
+        import time as _time
+        now = _time.monotonic()
+        last = getattr(self, "_cold_scan_at", None)
+        if last is None:
+            last = self._cold_scan_at = {}
+        if now - last.get(kind, 0.0) < self._COLD_SCAN_COOLDOWN_S:
+            return False
+        last[kind] = now
+        return True
 
     def _index_title_locked(self, b: dict) -> bool:
         """写入单个标题的 ep/media 索引；返回是否碰过 T4。调用时须已持 _lock。"""
@@ -962,26 +1098,40 @@ class Store:
                     "online_guid": g, "season": ep["season"], "episode_guids": [],
                 })["episode_guids"].append(eg)
 
-    def _index_brief(self, g: str, brief: dict, drop: bool = False) -> None:
-        """单个标题写入（drop=True 时从）ep/media 反查索引。"""
-        def put(d: dict, k: str, v: str) -> None:
-            if drop:
-                d.pop(k, None)
-            else:
-                d[k] = v
+    @staticmethod
+    def _best_line_of(brief: dict) -> str | None:
+        """best_line 纯版：只看 brief 本体（锁外预计算用）。"""
+        best, best_key = None, None
+        for ln, eps in (brief.get("lines") or {}).items():
+            play = Store._playable_eps(eps)
+            if not play:
+                continue
+            nd = sum(1 for e in play if e.get("direct"))
+            key = (nd * 1.5 + (len(play) - nd), nd, len(play))
+            if best_key is None or key > best_key:
+                best, best_key = ln, key
+        return best
 
-        put(self._media_index, media_guid(g), "t:" + json.dumps({"og": g, "line": ""}))
-        put(self._media_index, video_guid(g), "t:" + json.dumps({"og": g, "line": ""}))
-        default = self.best_line(g)
+    def _build_brief_index(self, g: str, brief: dict):
+        """逐集索引纯预计算（根因②）：返回 (ep_entries, media_entries)。
+
+        旧版在 _lock 内逐集逐线建 dict + md5 guid + json.dumps，
+        72 brief × 40 集 × 3 线持锁 85ms+。现纯计算移锁外，
+        锁内只做 dict.update；per_line 瘦身只留非空字段
+        （_ep_resolve 全 .get 读），media meta 字符串同集复用
+        同一对象不再重复 dumps。"""
+        title_meta = "t:" + json.dumps({"og": g, "line": ""})
+        media = {media_guid(g): title_meta, video_guid(g): title_meta}
+        eps_entries: dict[str, dict] = {}
+        default = self._best_line_of(brief)
         if not default:
-            return
-        line_names = list(brief.get("lines", {}).keys())
-        # 每条线路的可播集只算一次（原先在集循环里重复算，长剧集是 O(集数²)）
-        eps_by_line = {ln: self._direct_eps(brief, ln) for ln in line_names}
-        # 集索引按最长线路建：默认线集数少于他线时，他线后面的集
-        # 也要有 ep/media 索引，否则选集墙点第 N 集解析不到。
+            return eps_entries, media
+        line_names = list((brief.get("lines") or {}).keys())
+        eps_by_line = {ln: self._direct_eps(brief, ln)
+                       for ln in line_names}
         base = max(eps_by_line.values(), key=len, default=[])
         default_eps = eps_by_line.get(default) or []
+        sg = season_guid(g)
         for i, base_e in enumerate(base):
             if i < len(default_eps):
                 base_e = default_eps[i]
@@ -991,41 +1141,70 @@ class Store:
                 eps = eps_by_line[ln]
                 if i < len(eps):
                     e = eps[i]
-                    per_line[ln] = {"url": e["url"],
-                                    "headers": e.get("headers", {}),
-                                    "ep_title": e.get("title", ""),
-                                    "resolve": bool(e.get("resolve")),
-                                    "redirect": bool(e.get("redirect")),
-                                    "xsrc": bool(e.get("xsrc") or e.get("dduo")),
-                                    "idj": bool(e.get("idj")), "zhibo": bool(e.get("zhibo")),
-                                    "dblib": bool(e.get("dblib")),
-                                    "series_id": e.get("series_id", ""),
-                                    # >>> PRIVATE:CATVOD
-                                    "catvod": bool(e.get("catvod")),
-                                    # <<< PRIVATE:CATVOD
-                                    # >>> PRIVATE:DRPY
-                                    "drpy": bool(e.get("drpy")),
-                                    # <<< PRIVATE:DRPY
-                                    "play_from": e.get("play_from", "")}
-            if drop:
+                    one = {"url": e["url"],
+                           "ep_title": e.get("title", "")}
+                    if e.get("headers"):
+                        one["headers"] = e["headers"]
+                    for flag in ("resolve", "redirect", "idj",
+                                 "zhibo", "dblib",
+                                 # >>> PRIVATE:CATVOD
+                                 "catvod",
+                                 # <<< PRIVATE:CATVOD
+                                 # >>> PRIVATE:DRPY
+                                 "drpy",
+                                 # <<< PRIVATE:DRPY
+                                 ):
+                        if e.get(flag):
+                            one[flag] = True
+                    if e.get("xsrc") or e.get("dduo"):
+                        one["xsrc"] = True
+                    if e.get("series_id"):
+                        one["series_id"] = e["series_id"]
+                    if e.get("play_from"):
+                        one["play_from"] = e["play_from"]
+                    per_line[ln] = one
+            eps_entries[eg] = {
+                "ep_guid": eg, "online_guid": g, "index": i, "season": 1,
+                "season_guid": sg, "title": brief.get("title", ""),
+                "default_line": default, "lines": list(per_line.keys()),
+                "_per": per_line,
+                "ep_title": base_e.get("title", ""), "line": default,
+            }
+            # 全部线路名都登记 media/video guid（issue#27 口径不变）。
+            for ln in line_names:
+                eff = ln if ln in per_line else default
+                meta = "e:" + json.dumps({"ep": eg, "line": eff})
+                media[ep_media_guid(eg, ln)] = meta
+                media[ep_video_guid(eg, ln)] = meta
+            meta = "e:" + json.dumps({"ep": eg, "line": default})
+            media[ep_media_guid(eg, "")] = meta
+            media[ep_video_guid(eg, "")] = meta
+        return eps_entries, media
+
+    def _apply_brief_index_locked(self, g: str, eps_entries: dict,
+                                  media: dict, drop: bool = False,
+                                  season: bool = True) -> None:
+        """锁内应用预计算索引（只做 dict 更新/摘除）。"""
+        _sg_index = getattr(self, "_season_guid_index", None)
+        if _sg_index is None:
+            _sg_index = self._season_guid_index = {}
+        if drop:
+            for eg in eps_entries:
                 self._ep_index.pop(eg, None)
-            else:
-                self._ep_index[eg] = {
-                    "ep_guid": eg, "online_guid": g, "index": i, "season": 1,
-                    "season_guid": season_guid(g), "title": brief.get("title", ""),
-                    "default_line": default, "lines": list(per_line.keys()),
-                    "_per": per_line,
-                    "ep_title": base_e.get("title", ""), "line": default,
-                }
-            for ln in per_line:
-                put(self._media_index, ep_media_guid(eg, ln),
-                    "e:" + json.dumps({"ep": eg, "line": ln}))
-                put(self._media_index, ep_video_guid(eg, ln),
-                    "e:" + json.dumps({"ep": eg, "line": ln}))
-            put(self._media_index, ep_media_guid(eg, ""),
-                "e:" + json.dumps({"ep": eg, "line": default}))
-            put(self._media_index, ep_video_guid(eg, ""),
-                "e:" + json.dumps({"ep": eg, "line": default}))
+            for k in media:
+                self._media_index.pop(k, None)
+            if season:
+                _sg_index.pop(season_guid(g), None)
+        else:
+            self._ep_index.update(eps_entries)
+            self._media_index.update(media)
+            if season:
+                _sg_index[season_guid(g)] = g
+
+    def _index_brief(self, g: str, brief: dict, drop: bool = False) -> None:
+        """单个标题写入（drop=True 时从）ep/media 反查索引。"""
+        eps_entries, media = self._build_brief_index(g, brief)
+        self._apply_brief_index_locked(g, eps_entries, media, drop=drop)
 
     def _rebuild_index(self):
         """重建 ep / media 反查索引（集身份与线路解耦，media guid 携带线路）。"""
@@ -1034,6 +1213,8 @@ class Store:
         self._t4_episode_guids = {}
         self._season_index = {}
         self._t4_seasons = {}
+        self._season_guid_index = {}
+        self._miss_cache_map().clear()
         for g, brief in self._titles.items():
             if brief.get("locator", {}).get("kind") == "t4":
                 self._media_index[media_guid(g)] = "t:" + json.dumps({"og": g, "line": ""})
@@ -1045,20 +1226,35 @@ class Store:
 
     def resolve_media_guid(self, mg: str) -> Optional[dict]:
         """media/video guid -> 可播放目标（含 url/line/index）。"""
+        if not mg:
+            return None
         ref = self._media_index.get(mg)
-        # Cold-start recovery for T4 episode media GUIDs: rebuild the deterministic
-        # mapping from the episode index instead of returning an opaque 404.
+        # 冷 miss 恢复（索引不完整时从集索引重建确定性映射）：
+        # 第 12 项后只扫一次——扫描途中把遇到的 ep/line 映射回填
+        # _media_index（反向索引补全，后续同类 guid 直接命中），
+        # 扫不到的 guid 入负缓存（指纹失效），未知 guid 被播放器
+        # 反复轮询时不再每次数万次 md5 全扫。
         if not ref:
-            for ep_g, ep in self._ep_index.items():
-                for line in ep.get("_per", {}):
-                    if mg in (ep_media_guid(ep_g, line), ep_video_guid(ep_g, line)):
+            if self._guid_miss_cached("media", mg):
+                return None
+            if not self._cold_scan_due("media"):
+                return None
+            for ep_g, ep in list(self._ep_index.items()):
+                for line in list(ep.get("_per", {})):
+                    cands = (ep_media_guid(ep_g, line),
+                             ep_video_guid(ep_g, line))
+                    if mg not in cands and all(
+                            c in self._media_index for c in cands):
+                        continue
+                    meta = "e:" + json.dumps({"ep": ep_g, "line": line})
+                    for cand in cands:
+                        self._media_index.setdefault(cand, meta)
+                    if mg in cands:
                         target = self._ep_resolve(ep_g, line)
                         if target:
-                            self._media_index[mg] = "e:" + json.dumps(
-                                {"ep": ep_g, "line": line})
+                            self._media_index[mg] = meta
                             return target
-            return None
-        if not ref:
+            self._guid_miss_remember("media", mg)
             return None
         kind, payload = ref[:1], ref[2:]
         try:
@@ -1149,10 +1345,39 @@ class Store:
         meta = self._season_index.get(sg)
         if meta is not None:
             return dict(meta)
-        for g, brief in self._titles.items():
-            if brief.get("locator", {}).get("kind") != "t4" and season_guid(g) == sg:
-                return {"online_guid": g, "season": 1,
-                        "episode_guids": self.tv_episode_guids(g)}
+        # 非 T4 季 guid 反向索引（第 12 项）：命中先自校验（标题
+        # 仍在、未转 T4、guid 对得上），外部直接改 _titles 造成
+        # 的陈旧条目当场摘除，不回幽灵季。
+        index = getattr(self, "_season_guid_index", None)
+        if index is None:
+            index = self._season_guid_index = {}
+        og = index.get(sg)
+        if og:
+            brief = self._titles.get(og)
+            if brief is not None and brief.get(
+                    "locator", {}).get("kind") != "t4" \
+                    and season_guid(og) == sg:
+                return {"online_guid": og, "season": 1,
+                        "episode_guids": self.tv_episode_guids(og)}
+            index.pop(sg, None)
+        if self._guid_miss_cached("season", sg):
+            return None
+        if not self._cold_scan_due("season"):
+            return None
+        # 索引未覆盖（外部直接注入 _titles 等）：全扫一次并把
+        # 全部非 T4 季 guid 建进反向索引，之后命中/miss 都 O(1)。
+        found = None
+        for g, brief in list(self._titles.items()):
+            if brief.get("locator", {}).get("kind") == "t4":
+                continue
+            s = season_guid(g)
+            index[s] = g
+            if s == sg:
+                found = g
+        if found is not None:
+            return {"online_guid": found, "season": 1,
+                    "episode_guids": self.tv_episode_guids(found)}
+        self._guid_miss_remember("season", sg)
         return None
 
     def episode_lines(self, ep_g: str) -> list[str]:
@@ -1501,6 +1726,8 @@ class Store:
                 self._season_index = {}
                 self._t4_episode_guids = {}
                 self._t4_seasons = {}
+                self._season_guid_index = {}
+                self._miss_cache_map().clear()
                 self._detail_cache = {}
                 self._play = {}
                 self._dirty = False
@@ -1528,21 +1755,35 @@ class Store:
 
         停用后影片同步从库/搜索/详情消失；重新启用后浏览/搜索会按
         同一 guid 重新入库，历史进度按 guid 自然接回。返回移除数。
-        """
+        只动 brief 池，历史/收藏记录（history/marks）不在此列。"""
         provider = str(provider or "")
         if not provider:
             return 0
+        return self.forget_providers({provider})
+
+    def forget_providers(self, providers) -> int:
+        """批量移除多个 provider 的 brief（订阅重置清被删源用）。
+
+        单遍扫描标题池（逐源调 forget_provider 是源数×标题数）；
+        聚合 brief 剥掉被删源线路、无线可播整条删，口径与单源版
+        一致。历史/收藏记录不动，重新订阅后同 guid 自然接回。"""
+        wanted = {str(p or "") for p in (providers or ()) if str(p or "")}
+        if not wanted:
+            return 0
         self._ensure_loaded()
-        prefix = provider + ":"
+
+        def _oid_provider(oid) -> str:
+            return str(oid or "").split(":", 1)[0]
+
         with self._lock:
             keys = [g for g, b in self._titles.items()
-                    if str(b.get("online_id") or "").startswith(prefix)
+                    if _oid_provider(b.get("online_id")) in wanted
                     or str((b.get("locator") or {}).get("source_id")
-                           or "") == provider]
+                           or "") in wanted]
             key_set = set(keys)
-            # 聚合 brief 的 rep 是他源、线路里混着本源 provider::线：
-            # 只删 rep 匹配的 brief 会让停用/成人切换后的 .db 线路
-            # 仍可经聚合 brief 播放。剥掉本源线路，无线可播的整条删。
+            # 聚合 brief 的 rep 是他源、线路里混着被删源 provider::线：
+            # 只删 rep 匹配的 brief 会让被删源线路仍可经聚合 brief
+            # 播放。剥掉被删源线路，无线可播的整条删。
             stripped: list[str] = []
             for g, b in list(self._titles.items()):
                 if g in key_set:
@@ -1550,12 +1791,13 @@ class Store:
                 lines = b.get("lines") or {}
                 kept = {}
                 for name, eps in lines.items():
-                    if str(name).startswith(provider + "::"):
+                    if "::" in str(name) and str(name).split(
+                            "::", 1)[0] in wanted:
                         continue
                     if eps and all(
                             isinstance(e, dict) and str(
                                 e.get("play_from") or "")
-                            .split(":", 1)[0] == provider
+                            .split(":", 1)[0] in wanted
                             for e in eps):
                         continue
                     kept[name] = eps
@@ -1563,7 +1805,7 @@ class Store:
                 origins = [o for o in (loc.get("origins") or [])
                            if not (isinstance(o, dict)
                                    and str(o.get("source_id") or "")
-                                   == provider)]
+                                   in wanted)]
                 if len(kept) == len(lines) and len(origins) == len(
                         loc.get("origins") or []):
                     continue
@@ -1590,8 +1832,10 @@ class Store:
                 self._titles.pop(g, None)
                 self._orig.pop(g, None)
             for oid in [k for k in self._detail_cache
-                        if str(k).startswith(prefix)]:
+                        if _oid_provider(k) in wanted]:
                 self._detail_cache.pop(oid, None)
+            # 被删源 guid 的负缓存一并失效（指纹本也会变，双保险）。
+            self._miss_cache_map().clear()
             changed = keys + stripped
             if changed:
                 if t4_touched:
@@ -1649,57 +1893,113 @@ class Store:
     def remember_merged(self, briefs: list[dict]) -> list[dict]:
         """保存跨源合并后的 brief（guid 已在 brief 内确定）。
 
-        只增量更新本批 brief 的索引：全量重建在几千条缓存下要 5 秒以上，
-        会拖慢每次搜索。替换前先用旧 brief 摘除索引项，避免线路/集数变化后
-        残留指向旧线路的死链。
+        只增量更新本批 brief 的索引。分片放锁（冻结根因②）：
+        旧版整批持 _lock 逐集建索引（72×40集×3线持锁 85ms+，
+        loop 上调用时直接冻住全站）。现批次间用 _remember_lock
+        串行（防同 guid 并发覆盖语义回退），每片：锁内快照旧
+        brief 并做防覆盖归一 → 锁外预计算新旧索引载荷 →
+        锁内短暂应用（标题+索引同片原子）→ sleep(0) 让出。
+        读者只在单片应用的 dict 更新期间等待。
         """
         self._ensure_loaded()
-        with self._lock:
-            t4_touched = False
-            # P1-18：只有标题/来源真实变化才记脏；T4 分支先按旧线路归一化
-            # 再比较，避免“线路沿用旧值”这种无实质变化也触发写盘。
-            changed = False
-            changed_keys = set()
-            for _bi, b in enumerate(briefs):
-                old = self._titles.get(b["guid"])
-                if b.get("locator", {}).get("kind") == "t4" and old and old.get("lines"):
-                    # A search card must not erase loaded detail or historical episode IDs.
-                    locator = dict(b["locator"], loaded_at=0)
-                    b = dict(b, lines=old["lines"], locator=locator)
-                    briefs[_bi] = b
-                elif old:
-                    # 防覆盖（issue#25 P0-3）：idj/drpy 占位 brief 与
-                    # CMS 1 集 brief 都不得擦掉已补 detail 的全集选集。
-                    b = self._protect_brief(old, b)
-                    briefs[_bi] = b
-                if b["guid"] not in self._orig or old is None or old != b:
-                    changed = True
-                    changed_keys.add(b["guid"])
-                if old is not None:
-                    if old.get("locator", {}).get("kind") == "t4":
-                        self._drop_t4(b["guid"])
-                        t4_touched = True
-                    else:
-                        self._index_brief(b["guid"], old, drop=True)
-                self._titles[b["guid"]] = b
-                self._orig.setdefault(b["guid"], b.get("online_id", ""))
-            pruned = self._prune_memory_locked({b["guid"] for b in briefs})
-            if changed or pruned:
-                self._titles_version += 1
-            if changed:
-                self._schedule_flush(changed_keys)
-            for b in briefs:
-                if b.get("locator", {}).get("kind") == "t4":
-                    self._media_index[media_guid(b["guid"])] = "t:" + json.dumps(
-                        {"og": b["guid"], "line": ""})
-                    self._media_index[video_guid(b["guid"])] = "t:" + json.dumps(
-                        {"og": b["guid"], "line": ""})
-                    self._index_t4(b["guid"], b)
-                    t4_touched = True
-                else:
-                    self._index_brief(b["guid"], b)
-            if t4_touched:
-                self._rebuild_season_index()
+        if not briefs:
+            return briefs
+        remember_lock = getattr(self, "_remember_lock", None)
+        if remember_lock is None:
+            remember_lock = self._remember_lock = threading.Lock()
+        changed = False
+        changed_keys: set = set()
+        t4_touched = False
+        with remember_lock:
+            for chunk_start in range(0, len(briefs), _REMEMBER_CHUNK):
+                chunk = briefs[chunk_start:chunk_start + _REMEMBER_CHUNK]
+                # 片内同 guid 只留最后一份（旧份索引不残留）。
+                order: dict[str, int] = {}
+                for i, b in enumerate(chunk):
+                    order[b["guid"]] = chunk_start + i
+                prepared = []
+                with self._lock:
+                    for b in chunk:
+                        old = self._titles.get(b["guid"])
+                        prepared.append([b, old])
+                # 防覆盖归一 + 索引预计算全在锁外（old 为引用快照，
+                # brief 对象不原地改写，归一产生新 dict）。
+                seen_guids: set = set()
+                items = []
+                for b, old in reversed(prepared):
+                    if b["guid"] in seen_guids:
+                        continue
+                    seen_guids.add(b["guid"])
+                    items.append((b, old))
+                items.reverse()
+                payloads = []
+                for b, old in items:
+                    if b.get("locator", {}).get("kind") == "t4" \
+                            and old and old.get("lines"):
+                        locator = dict(b["locator"], loaded_at=0)
+                        b = dict(b, lines=old["lines"], locator=locator)
+                    elif old:
+                        b = self._protect_brief(old, b)
+                    briefs[order[b["guid"]]] = b
+                    is_t4 = b.get("locator", {}).get("kind") == "t4"
+                    old_t4 = bool(old) and \
+                        old.get("locator", {}).get("kind") == "t4"
+                    drop_payload = None
+                    if old is not None and not old_t4:
+                        drop_payload = self._build_brief_index(
+                            b["guid"], old)
+                    new_payload = None
+                    if not is_t4:
+                        new_payload = self._build_brief_index(
+                            b["guid"], b)
+                    payloads.append(
+                        (b, old, is_t4, old_t4, drop_payload, new_payload))
+                with self._lock:
+                    for (b, old, is_t4, old_t4,
+                         drop_payload, new_payload) in payloads:
+                        g = b["guid"]
+                        if g not in self._orig or old is None or old != b:
+                            changed = True
+                            changed_keys.add(g)
+                        if old is not None:
+                            if old_t4:
+                                self._drop_t4(g)
+                                t4_touched = True
+                            elif drop_payload is not None:
+                                self._apply_brief_index_locked(
+                                    g, drop_payload[0], drop_payload[1],
+                                    drop=True)
+                        self._titles[g] = b
+                        self._orig.setdefault(g, b.get("online_id", ""))
+                        if is_t4:
+                            title_meta = "t:" + json.dumps(
+                                {"og": g, "line": ""})
+                            self._media_index[media_guid(g)] = title_meta
+                            self._media_index[video_guid(g)] = title_meta
+                            self._index_t4(g, b)
+                            t4_touched = True
+                        elif new_payload is not None:
+                            self._apply_brief_index_locked(
+                                g, new_payload[0], new_payload[1])
+                    if getattr(self, "_load_state", "ready") != "ready":
+                        # 载入降级期写入登记，载入完成时合并（根因⑥）。
+                        pending = getattr(
+                            self, "_pending_during_load", None)
+                        if pending is None:
+                            pending = self._pending_during_load = {}
+                        for b, *_rest in payloads:
+                            pending[b["guid"]] = b
+                if chunk_start + _REMEMBER_CHUNK < len(briefs):
+                    time.sleep(0)
+            with self._lock:
+                pruned = self._prune_memory_locked(
+                    {b["guid"] for b in briefs})
+                if changed or pruned:
+                    self._titles_version += 1
+                if changed:
+                    self._schedule_flush(changed_keys)
+                if t4_touched:
+                    self._rebuild_season_index()
         return briefs
 
     def replace_t4_detail(self, guid: str, title: providers.OnlineTitle) -> dict:
@@ -1819,41 +2119,63 @@ class Store:
             return self._detail_cache.get(online_id)
 
     def online_guid_by_media(self, mg: str) -> Optional[str]:
+        """media/video guid -> online guid（第 12 项走反向索引）。
+
+        _media_index 本就是 media guid 反查表：标题级条目直接给
+        og，集级条目经 _ep_index 给 og；命中自校验标题仍在。
+        索引未覆盖时全扫一次并回填标题级映射，扫不到入负缓存
+        （指纹失效），不再每次全池 md5 扫描。"""
+        if not mg:
+            return None
         self._ensure_loaded()
         with self._lock:
-            for g in self._titles:
-                if media_guid(g) == mg or video_guid(g) == mg:
-                    return g
-        return None
+            ref = self._media_index.get(mg)
+            if ref:
+                try:
+                    meta = json.loads(ref[2:])
+                except (ValueError, TypeError):
+                    meta = {}
+                if ref[:1] == "t":
+                    og = str(meta.get("og") or "")
+                    if og and og in self._titles:
+                        return og
+                elif ref[:1] == "e":
+                    ep = self._ep_index.get(str(meta.get("ep") or ""))
+                    og = str((ep or {}).get("online_guid") or "")
+                    if og and og in self._titles:
+                        return og
+            if self._guid_miss_cached("online", mg):
+                return None
+            if not self._cold_scan_due("online"):
+                return None
+            found = None
+            for g in list(self._titles):
+                mg_g, vg_g = media_guid(g), video_guid(g)
+                if mg not in (mg_g, vg_g) and mg_g in self._media_index \
+                        and vg_g in self._media_index:
+                    continue
+                meta = "t:" + json.dumps({"og": g, "line": ""})
+                self._media_index.setdefault(mg_g, meta)
+                self._media_index.setdefault(vg_g, meta)
+                if mg in (mg_g, vg_g):
+                    found = g
+            if found is not None:
+                return found
+            self._guid_miss_remember("online", mg)
+            return None
 
     # ---- 季 / 集（原生 TV 选集）----
     @staticmethod
     def _playable(eps: list[dict]) -> list[dict]:
-        # 与 _direct_eps 同口径（存量 pyspider 标记集不可播）：
-        # drpy/catvod/dblib 集 direct 可能为 False 但可播，漏了
-        # 会让 best_line/episode_count 把整线判无集。
-        return [e for e in eps if not e.get("pyspider")
-                and (e.get("direct") or e.get("resolve") or e.get("t4")
-                     or e.get("drpy") or e.get("catvod")
-                     or e.get("dblib"))]
+        # 与 _direct_eps 同口径，见 _playable_eps。
+        return Store._playable_eps(eps)
 
     def best_line(self, guid: str) -> str | None:
         brief = self.get_title_by_guid(guid)
         if not brief:
             return None
-        # 直链集权重 1.5、解析集 1.0：集数接近时直链优先，但
-        # 1 集直链不得压过全集解析线（issue#25 P1）——旧口径
-        # 任一直链线恒胜，选集墙/集索引被钳在 1 集。
-        best, best_key = None, None
-        for ln, eps in brief.get("lines", {}).items():
-            play = self._playable(eps)
-            if not play:
-                continue
-            nd = sum(1 for e in play if e.get("direct"))
-            key = (nd * 1.5 + (len(play) - nd), nd, len(play))
-            if best_key is None or key > best_key:
-                best, best_key = ln, key
-        return best
+        # 直链集权重 1.5、解析集 1.0（口径见 _best_line_of）。
+        return self._best_line_of(brief)
 
     def episode_count(self, guid: str, line: str | None = None) -> int:
         brief = self.get_title_by_guid(guid)

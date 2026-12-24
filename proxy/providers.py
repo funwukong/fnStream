@@ -96,7 +96,9 @@ def _source_health_enabled() -> bool:
     """
     try:
         from config import config as _cfg
-        return bool(_cfg.get().get("source_health_enabled", True))
+        # 热路径单键读：config.get() 整份深拷贝（~370µs）在此每源
+        # 搜索都要付一次，read() 只取一键（语义含打桩兼容，见 config.read）。
+        return bool(_cfg.read("source_health_enabled", True))
     except Exception:
         _log.debug("_source_health_enabled failed", exc_info=True)
         return True
@@ -208,7 +210,64 @@ _bootstrap_pansou_source()
 
 HTTP_TIMEOUT = 12.0
 _DIRECT_RE = re.compile(r"^https?://", re.I)
-_MEDIA_RE = re.compile(r"\.(m3u8|mp4|flv|mkv|ts)(\?|$)", re.I)
+_MEDIA_RE = re.compile(
+    r"(?:\.(?:m3u8|mp4|flv|mkv|ts|mpd|mov|webm|m4v)(?:[?#]|$)"
+    r"|/m3u8(?:[/?#]|$)|[?&](?:format|type)=m3u8(?:[&#]|$))", re.I)
+# 播放页形态：苹果 CMS /vodplay/<id>-<线>-<集>.html、/share|play|player/<id>
+# 等非直链页，播放时走 resolve_share/sniff 解析真实媒体（issue#27）。
+_PLAY_PAGE_RE = re.compile(
+    r"/(?:vodplay|share|play|player|videoplay)/[^?#\s]+", re.I)
+_NON_MEDIA_EXT_RE = re.compile(
+    r"\.(?:jpe?g|png|gif|webp|svg|ico|css|js|json|xml|txt|woff2?|ttf)"
+    r"(?:[?#]|$)", re.I)
+
+
+def ep_url_shape(url: str) -> tuple[bool, bool]:
+    """URL 形态 -> (direct, resolvable)。存量 brief 的 direct/resolve
+    标记是旧判定写的（vodplay 页/.mpd 等全 False），读侧用本函数
+    按现行口径复判，避免集数显示与可播口径不一致（issue#27）。"""
+    u = str(url or "").strip()
+    if not _DIRECT_RE.match(u):
+        return False, False
+    if _MEDIA_RE.search(u):
+        return True, False
+    if _NON_MEDIA_EXT_RE.search(u):
+        return False, False
+    if _PLAY_PAGE_RE.search(u) or re.search(r"\.(?:html?|php)(?:[?#]|$)", u, re.I):
+        return False, True
+    # 无扩展名的深路径多为播放页/跳转页，标 resolve 候选由 sniff
+    # 判定；根路径（站点首页）不是集，不标。
+    path = u.split("://", 1)[-1].split("/", 1)
+    if len(path) > 1 and path[1].strip("/"):
+        return False, True
+    return False, False
+
+
+def ep_is_playable(ep) -> bool:
+    """单集可播统一口径（dict/Episode 通用）：标记或 URL 形态任一
+    命中；存量 pyspider 标记集不可播。集数/选集/集索引共用。"""
+    if isinstance(ep, dict):
+        if ep.get("pyspider"):
+            return False
+        if (ep.get("direct") or ep.get("resolve") or ep.get("t4")
+                or ep.get("drpy") or ep.get("catvod") or ep.get("dblib")
+                or ep.get("idj") or ep.get("zhibo")):
+            return True
+        # 无 url 的占位集（详情未加载）计入集数判 TV，集索引
+        # 仍不收（store._playable_eps 按形态/标记），懒加载补齐。
+        if not str(ep.get("url") or "").strip():
+            return True
+        return any(ep_url_shape(ep.get("url") or ""))
+    if getattr(ep, "pyspider", False):
+        return False
+    if (getattr(ep, "direct", False) or getattr(ep, "resolve", False)
+            or getattr(ep, "t4", False) or getattr(ep, "drpy", False)
+            or getattr(ep, "catvod", False)
+            or getattr(ep, "idj", False)):
+        return True
+    if not str(getattr(ep, "url", "") or "").strip():
+        return True
+    return any(ep_url_shape(getattr(ep, "url", "") or ""))
 # 可由自有账号转存原画播放的网盘分享链接（夸克 / UC）。
 _PAN_SHARE_RE = re.compile(
     r"https?://(?:pan\.quark\.cn/s/|(?:pan|drive)\.uc\.cn/s/)[A-Za-z0-9]+", re.I)
@@ -358,10 +417,7 @@ def _parse_play(vod_play_from: str, vod_play_note: str, vod_play_url: str,
             except Exception:
                 _log.debug("_parse_play failed", exc_info=True)
                 pass
-            direct = bool(_MEDIA_RE.search(url))
-            # /share/<id> 等播放页：非直链但可按需解析出媒体地址
-            resolvable = (not direct) and bool(
-                re.search(r"/(share|play|player)/[A-Za-z0-9]+", url))
+            direct, resolvable = ep_url_shape(url)
             # ac=videodiag 等：请求该地址会 302 到真实 m3u8/mp4
             redirect_ep = bool(re.search(r"[?&]ac=videodiag\b", url, re.I))
             eps.append(Episode(
@@ -1854,12 +1910,6 @@ async def _drpy_fill(source: dict, need: int,
             if not _standalone_gen_ok(_drpy_key(source), gen) \
                     or _drpy_browse.get(_drpy_key(source)) is not st:
                 return st  # 源已删除：不再打源站、不回写
-            if background:
-                try:
-                    import foreground as _fg
-                    await _fg.wait_idle(timeout=3.0)
-                except (ImportError, RuntimeError):
-                    _log.debug("foreground gate unavailable", exc_info=True)
             added_round = 0
             fetched_round = 0
             errors_round = 0
@@ -1869,6 +1919,20 @@ async def _drpy_fill(source: dict, need: int,
                     continue
                 if not _deep_cat_ready(cat):
                     continue  # 退避未到期：本轮跳过，不打源站
+                if background:
+                    # 前台闸门每 cat 检查（旧实现每轮只查一次，
+                    # 一轮多 cat 串行打 sidecar 时前台中途进来
+                    # 也要等整轮跑完）；有界等待防饿死，超时
+                    # 照跑一页、下一 cat 再查。与 idj 深翻同口径。
+                    try:
+                        import foreground as _fg
+                        await _fg.wait_idle(timeout=3.0)
+                    except (ImportError, RuntimeError):
+                        _log.debug("foreground gate unavailable",
+                                   exc_info=True)
+                    if not _standalone_gen_ok(_drpy_key(source), gen) \
+                            or _drpy_browse.get(_drpy_key(source)) is not st:
+                        return st  # 等待期间源已删除
                 await asyncio.sleep(0)
                 if cat["page"] > _DRPY_DEEP_MAX_PAGES:
                     cat["done"] = True; continue
@@ -3036,7 +3100,14 @@ def _schedule_snapshot_save() -> None:
     def _fire():
         global _snapshot_save_handle
         _snapshot_save_handle = None
-        save_standalone_snapshot_now()
+        # 真机日志：快照落盘（收集+序列化+fsync）同步跑在事件循环，
+        # saved 日志后紧跟 loop lag 3.5-4.4s。移线程池执行。
+        try:
+            loop.create_task(asyncio.to_thread(
+                save_standalone_snapshot_now),
+                name="standalone-snapshot-save")
+        except RuntimeError:
+            _log.debug("snapshot save fire without loop", exc_info=True)
 
     _snapshot_save_handle = (loop, loop.call_later(
         _SNAPSHOT_SAVE_DELAY, _fire))
@@ -3166,7 +3237,8 @@ def brief_max_eps(lines) -> int:
     """单条线路最大集数（多线平行资源不能跨线求和，issue#25 P0-2）。"""
     if not isinstance(lines, dict):
         return 0
-    return max((len(v or []) for v in lines.values()), default=0)
+    return max((sum(1 for e in (v or []) if ep_is_playable(e))
+                for v in lines.values()), default=0)
 
 
 def title_needs_detail(item) -> bool:

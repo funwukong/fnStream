@@ -157,6 +157,142 @@ def _circuit_note(ok_count: int, total: int) -> None:
               cooldown, _CIRCUIT["fails"])
 
 
+# 延迟重排队列（fix8）：前台忙/熔断/worker 满/建库中时不再
+# 整批丢弃探活——og 去重合并进有界队列，延迟后自动重排；
+# 尝试次数封顶防无限保留 request，超限才丢弃并计数。
+_DEFER_MAX_OGS = 64
+_DEFER_MAX_ATTEMPTS = 6
+_DEFER_DELAY_S = 4.0
+_DEFER_DELAY_CAP_S = 30.0
+_deferred: dict[str, tuple[object, int]] = {}  # og -> (request, attempts)
+_deferred_task: asyncio.Task | None = None
+_deferred_loop = None
+
+
+def _deferred_pending() -> int:
+    return len(_deferred)
+
+
+def _clear_deferred_for_test() -> None:
+    global _deferred_task, _deferred_loop
+    _deferred.clear()
+    if _deferred_task is not None and not _deferred_task.done():
+        try:
+            _deferred_task.cancel()
+        except RuntimeError:
+            _log.debug("browse probe deferred clear on closed loop",
+                       exc_info=True)
+    _deferred_task = None
+    _deferred_loop = None
+
+
+def _defer_browse_probe(ogs, request, attempt: int = 0,
+                        delay: float | None = None) -> int:
+    """把一批 og 延迟重排（去重合并）。返回实际入队数。
+
+    同 og 已在队列时保留较大 attempt 口径不重复入队；队列满
+    时新 og 丢弃计数（有界防翻页连发把队列撑爆）。
+    """
+    global _deferred_task, _deferred_loop
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        _log.debug("browse probe defer without loop")
+        return 0
+    if _deferred_loop is not loop:
+        # 换 loop（测试/重启）：旧队列的 request 已失效，丢弃。
+        _deferred.clear()
+        _deferred_task = None
+        _deferred_loop = loop
+    queued = 0
+    for og in ogs or []:
+        og = str(og or "")
+        if not og:
+            continue
+        if og in _deferred:
+            _req, _att = _deferred[og]
+            _deferred[og] = (request, max(_att, attempt))
+            continue
+        if len(_deferred) >= _DEFER_MAX_OGS:
+            _BROWSE_PROBE_STATS["deferred_dropped"] = \
+                _BROWSE_PROBE_STATS.get("deferred_dropped", 0) + 1
+            continue
+        _deferred[og] = (request, attempt)
+        queued += 1
+    if queued:
+        _BROWSE_PROBE_STATS["deferred"] = \
+            _BROWSE_PROBE_STATS.get("deferred", 0) + queued
+    if _deferred and (_deferred_task is None or _deferred_task.done()):
+        wait = _DEFER_DELAY_S if delay is None else max(0.0, delay)
+        wait = min(wait, _DEFER_DELAY_CAP_S)
+        _deferred_task = loop.create_task(
+            _deferred_flush(wait), name="browse-probe-deferred")
+        _deferred_task.add_done_callback(_deferred_done)
+    return queued
+
+
+def _deferred_done(task: asyncio.Task) -> None:
+    global _deferred_task
+    if _deferred_task is task:
+        _deferred_task = None
+    # flush 期间 worker 再次 defer 的条目没有新定时器（当时
+    # _deferred_task 还是本 flush），这里补起一轮防永久搁置。
+    if _deferred and _deferred_task is None:
+        try:
+            loop = task.get_loop()
+            if not loop.is_closed():
+                _deferred_task = loop.create_task(
+                    _deferred_flush(_DEFER_DELAY_S),
+                    name="browse-probe-deferred")
+                _deferred_task.add_done_callback(_deferred_done)
+        except RuntimeError:
+            _log.debug("browse probe deferred reschedule failed",
+                       exc_info=True)
+    try:
+        exc = task.exception()
+    except asyncio.CancelledError:
+        return
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return
+    if exc is not None:
+        _log.warning("browse probe deferred flush failed: %s",
+                     type(exc).__name__)
+
+
+async def _deferred_flush(delay: float) -> None:
+    """延迟到期把队列 og 按 request 分组重排 worker。
+
+    worker 仍可能因前台忙/熔断再次 defer（attempt+1，退避
+    拉长）；attempt 超上限的 og 丢弃计数，不无限保留。
+    """
+    await asyncio.sleep(delay)
+    items = list(_deferred.items())
+    _deferred.clear()
+    if not items or not _browse_probe_enabled():
+        return
+    by_request: dict[int, tuple[object, list[str], int]] = {}
+    for og, (request, attempt) in items:
+        if attempt >= _DEFER_MAX_ATTEMPTS:
+            _BROWSE_PROBE_STATS["deferred_dropped"] = \
+                _BROWSE_PROBE_STATS.get("deferred_dropped", 0) + 1
+            continue
+        slot = by_request.setdefault(id(request), (request, [], attempt))
+        slot[1].append(og)
+    for request, ogs, attempt in by_request.values():
+        # 分批重排：一批至多 MAX_TITLES 部，与正常调度同口径，
+        # 其余留队列下一轮（不丢弃）。
+        batch, rest = ogs[:int(_BROWSE_PROBE_MAX_TITLES)], \
+            ogs[int(_BROWSE_PROBE_MAX_TITLES):]
+        if rest:
+            _defer_browse_probe(rest, request, attempt=attempt,
+                                delay=_DEFER_DELAY_S)
+        if batch:
+            _BROWSE_PROBE_STATS["deferred_requeued"] = \
+                _BROWSE_PROBE_STATS.get("deferred_requeued", 0) + len(batch)
+            await _browse_probe_worker(batch, request,
+                                       _attempt=attempt + 1)
+
+
 def _browse_probe_global_sem() -> asyncio.Semaphore:
     loop = asyncio.get_running_loop()
     sem = _BROWSE_PROBE_SEMS.get(id(loop))
@@ -178,6 +314,7 @@ def _browse_probe_rate_ok(now: float) -> bool:
 
 def _browse_probe_stats() -> dict:
     return {**_BROWSE_PROBE_STATS,
+            "deferred_pending": len(_deferred),
             "workers": len(_BROWSE_PROBE_TASKS),
             "starts_last_min": len(_BROWSE_PROBE_STARTS)}
 
@@ -223,20 +360,30 @@ def _browse_probe_guids(rows) -> list[str]:
     return ogs
 
 
-async def _browse_probe_worker(ogs: list[str], request: Request) -> None:
+async def _browse_probe_worker(ogs: list[str], request: Request,
+                               _attempt: int = 0) -> None:
     """后台探活：对每部片第 0 集的前若干候选线做轻量探测，记最快线。
 
     只抓播放清单 / Range 首字节（_probe_latency，build_hls=False，不转码不转存）。
     总预算内完成多少记多少，超时即停；在途标记无论成败/超时/取消都清理。"""
-    # 前台优先：列表/海报载入在途时探活让路；等不到空闲整批丢弃
-    # （下次浏览再探），绝不与前台抢循环/连接。
+    # 前台优先：列表/海报载入在途时探活让路；等不到空闲/
+    # 熔断中不再整批丢弃，延迟重排（attempt 退避封顶），
+    # 绝不与前台抢循环/连接，也不让探活预测永久缺席。
     if _circuit_open():
         _BROWSE_PROBE_STATS["skipped_circuit"] = \
             _BROWSE_PROBE_STATS.get("skipped_circuit", 0) + 1
+        remain = max(0.0, _CIRCUIT["until"] - time.monotonic())
+        _defer_browse_probe(ogs, request, attempt=_attempt,
+                            delay=min(_DEFER_DELAY_CAP_S,
+                                      max(_DEFER_DELAY_S, remain)))
         return
     if not await _fg.wait_idle(timeout=8.0):
         _BROWSE_PROBE_STATS["skipped_foreground"] = \
             _BROWSE_PROBE_STATS.get("skipped_foreground", 0) + 1
+        _defer_browse_probe(
+            ogs, request, attempt=_attempt,
+            delay=min(_DEFER_DELAY_CAP_S,
+                      _DEFER_DELAY_S * (2 ** min(_attempt, 3))))
         return
     try:
         max_lines = int(config.read("linepredict_max_lines",3) or 3)
@@ -352,16 +499,19 @@ def _schedule_browse_probe(rows, request) -> None:
     try:
         if not _browse_probe_enabled():
             return
+        ogs = _browse_probe_guids(rows)
         # 建库探测进行中错峰：catalog probe 已占满慢源连接时再叠
         # 浏览探活会把事件循环/源站一起拖卡（日志探活超时时段）。
+        # 不再丢弃：延迟重排，建库结束后再探。
         if getattr(catalog, "_refreshing", False):
+            _defer_browse_probe(ogs, request)
             return
-        # 全局 worker 上限（⑥）：在途已满直接跳过，探活丢弃无害，
-        # 不让连续翻页的 worker 排队叠加抢播放资源。
+        # 全局 worker 上限（⑥）：在途已满不叠加 worker 抢播放
+        # 资源，改为延迟重排（去重合并，翻页连发不撑爆队列）。
         if len(_BROWSE_PROBE_TASKS) >= _BROWSE_PROBE_MAX_WORKERS:
             _BROWSE_PROBE_STATS["skipped_workers"] += 1
+            _defer_browse_probe(ogs, request)
             return
-        ogs = _browse_probe_guids(rows)
         if not ogs:
             return
         _BROWSE_PROBE_STATS["scheduled"] += 1

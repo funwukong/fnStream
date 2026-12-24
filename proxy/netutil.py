@@ -19,6 +19,9 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import ipaddress
+import os
+import socket
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -124,7 +127,8 @@ def source_proxy() -> str:
     """当前资源站代理 URL（空串=直连）。惰性读 config，避免循环导入。"""
     try:
         from config import config as _cfg
-        return str(_cfg.get().get("source_proxy") or "").strip()
+        # 热路径单键读，避免 config.get() 整份深拷贝（见 config.read）。
+        return str(_cfg.read("source_proxy") or "").strip()
     except Exception:  # noqa: BLE001
         _log.debug("source_proxy failed", exc_info=True)
         return ""
@@ -152,6 +156,278 @@ def host_of(url: str | httpx.URL) -> str:
         except (ValueError, TypeError, AttributeError):
             _log.debug("host_of failed", exc_info=True)
             return ""
+
+
+# ---- SSRF 地址判定（第 10 项：seg/poster 私网拦截）----
+# 口径复用单脚本导入 admin_import._validate_script_url：仅 http(s)、
+# 禁凭证、禁 localhost/内网后缀、字面 IP 非全局拒绝、域名解析结果
+# 逐个校验、198.18.0.0/15 fake-ip 应答放行（Clash 隧道，非真内网）。
+# 与单脚本导入的差异（海报/分片是播放热路径，地址来自源站而非用户
+# 粘贴）：DNS 解析失败/超时放行（同 idj._validate_download_url 口径，
+# httpx 自会报错；解析成功且指向私网仍拦截）。校验与实际连接之间
+# 仍有 DNS 重绑定窗口，不做 IP 钉连以免破坏 TLS SNI/证书校验。
+# 局域网自建源白名单：config allow_private_sources=true 全放行私网，
+# 或 private_source_hosts 列主机/IP/CIDR 只放行列内目标（推荐窄口）；
+# 环境变量 FNM_ALLOW_PRIVATE_SOURCES=1 / FNM_PRIVATE_SOURCE_HOSTS=
+# a.lan,192.168.1.0/24 同效。默认全关，公网源行为不变。
+_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
+_LOCAL_SUFFIXES = (".local", ".lan", ".internal", ".home.arpa")
+_DNS_CACHE: dict[str, tuple[float, tuple[str, ...]]] = {}
+_DNS_CACHE_TTL = 300.0
+_DNS_CACHE_MAX = 1024
+_DNS_LOCK = threading.RLock()
+
+
+class BlockedUrlError(ValueError):
+    """URL 命中 SSRF 判定（私网/协议/凭证），调用方应拒绝回源。"""
+
+
+def _env_truthy(name: str) -> bool:
+    return str(os.environ.get(name) or "").strip().lower() in (
+        "1", "true", "yes", "on")
+
+
+def private_sources_allowed() -> bool:
+    """局域网自建源总开关：环境变量或 config allow_private_sources。"""
+    if (_env_truthy("FNM_ALLOW_PRIVATE_SOURCES")
+            or _env_truthy("FNSTREAM_ALLOW_PRIVATE_SOURCES")):
+        return True
+    try:
+        from config import config as _cfg
+        v = _cfg.read("allow_private_sources", False)
+        if isinstance(v, str):
+            return v.strip().lower() in ("1", "true", "yes", "on")
+        return bool(v)
+    except (ImportError, AttributeError, TypeError, ValueError):
+        _log.debug("private_sources_allowed failed", exc_info=True)
+        return False
+
+
+def private_source_hosts() -> tuple[str, ...]:
+    """私网白名单条目：config private_source_hosts + 环境变量合并。"""
+    entries: list[str] = []
+    try:
+        from config import config as _cfg
+        raw = _cfg.read("private_source_hosts", []) or []
+        if isinstance(raw, str):
+            raw = raw.replace("\n", ",").split(",")
+        entries.extend(str(x or "") for x in raw)
+    except (ImportError, AttributeError, TypeError, ValueError):
+        _log.debug("private_source_hosts failed", exc_info=True)
+    for name in ("FNM_PRIVATE_SOURCE_HOSTS",
+                 "FNSTREAM_PRIVATE_SOURCE_HOSTS"):
+        entries.extend(str(os.environ.get(name) or "").split(","))
+    out: list[str] = []
+    for e in entries:
+        e = e.strip().lower().removeprefix("*.").lstrip(".")
+        # 条目带端口（nas.lan:8096）按主机匹配，端口不参与判定；
+        # IPv6/CIDR 含多个冒号或斜杠，不在此剥。
+        if e.count(":") == 1 and "/" not in e:
+            host_part, _, port_part = e.partition(":")
+            if port_part.isdigit():
+                e = host_part
+        if e and e not in out:
+            out.append(e[:120])
+    return tuple(out[:64])
+
+
+def _host_whitelisted(host: str, ips=()) -> bool:
+    """host 或其解析 IP 是否命中私网白名单（主机后缀/IP/CIDR）。"""
+    for entry in private_source_hosts():
+        try:
+            net = ipaddress.ip_network(entry, strict=False)
+        except ValueError:
+            net = None
+        if net is not None:
+            for raw in (host, *ips):
+                try:
+                    ip = ipaddress.ip_address(
+                        str(raw).split("%", 1)[0])
+                except ValueError:
+                    continue
+                if ip.version == net.version and ip in net:
+                    return True
+            continue
+        if host == entry or host.endswith("." + entry):
+            return True
+    return False
+
+
+def _parse_numeric_host(host: str):
+    """inet_aton 形态数字主机（2130706433/0x7f000001/0177.0.0.1）
+    → IPv4Address；非数字形态回 None，数字形态但越界抛 Blocked。"""
+    parts = host.split(".")
+    if not 1 <= len(parts) <= 4:
+        return None
+    vals = []
+    for p in parts:
+        try:
+            if p.lower().startswith("0x"):
+                vals.append(int(p, 16))
+            elif len(p) > 1 and p.startswith("0") and p.isdigit():
+                vals.append(int(p, 8))
+            elif p.isdigit():
+                vals.append(int(p, 10))
+            else:
+                return None
+        except ValueError:
+            return None
+    if any(v < 0 for v in vals):
+        raise BlockedUrlError(f"地址主机无效: {host}")
+    # inet_aton：末段填满剩余字节，其余段各占一字节。
+    if any(v > 255 for v in vals[:-1]) or \
+            vals[-1] >= 256 ** (5 - len(vals)):
+        raise BlockedUrlError(f"地址主机无效: {host}")
+    addr = vals[-1]
+    for i, v in enumerate(vals[:-1]):
+        addr += v << (8 * (3 - i))
+    return ipaddress.IPv4Address(addr)
+
+
+def _literal_ip(host: str):
+    try:
+        return ipaddress.ip_address(host.split("%", 1)[0])
+    except ValueError:
+        return _parse_numeric_host(host)
+
+
+def _ip_is_private(ip) -> bool:
+    """非全局即私网口径；IPv4-mapped/6to4/Teredo 内嵌私网同样拦。"""
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None:
+        ip = mapped
+    if not ip.is_global:
+        return True
+    for embedded in (getattr(ip, "sixtofour", None),
+                     getattr(ip, "teredo", None)):
+        if embedded is not None:
+            server = embedded[0] if isinstance(embedded, tuple) \
+                else embedded
+            if server is not None and not server.is_global:
+                return True
+    return False
+
+
+def _validate_url_literal(url: str):
+    """字面层校验（不查 DNS）：返回 (host, literal_ip|None, 放行私网)。
+    协议/凭证/localhost 后缀/字面私网在此拦截；域名待 DNS 层。"""
+    try:
+        parts = urlsplit(str(url or "").strip())
+        _port = parts.port  # 端口越界/非数字在此抛 ValueError
+    except ValueError:
+        raise BlockedUrlError("地址无效") from None
+    if parts.scheme.lower() not in ("http", "https"):
+        raise BlockedUrlError("地址只支持 http(s)")
+    host = (parts.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise BlockedUrlError("地址无主机名")
+    allow_all = private_sources_allowed()
+    whitelisted = _host_whitelisted(host)
+    allowed = allow_all or whitelisted
+    if (parts.username or parts.password) and not allowed:
+        raise BlockedUrlError("地址不可携带凭证")
+    if allowed:
+        return host, _literal_ip(host), True
+    if host == "localhost" or host.endswith(_LOCAL_SUFFIXES):
+        raise BlockedUrlError(f"地址禁内网主机: {host}")
+    ip = _literal_ip(host)
+    if ip is not None and _ip_is_private(ip):
+        raise BlockedUrlError(f"地址禁私网地址: {host}")
+    return host, ip, False
+
+
+def _resolve_host_ips(host: str, resolver=None) -> tuple[str, ...]:
+    """域名解析（成功结果缓存 300s，失败不缓存防开窗）；失败抛 OSError。"""
+    if resolver is not None:
+        return tuple(str(x) for x in (resolver(host) or ()))
+    now = time.monotonic()
+    with _DNS_LOCK:
+        hit = _DNS_CACHE.get(host)
+        if hit and now - hit[0] < _DNS_CACHE_TTL:
+            return hit[1]
+    infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+    ips = tuple(str(info[4][0]) for info in infos if info[4])
+    if ips:
+        with _DNS_LOCK:
+            if len(_DNS_CACHE) >= _DNS_CACHE_MAX:
+                for old in list(_DNS_CACHE)[:_DNS_CACHE_MAX // 2]:
+                    _DNS_CACHE.pop(old, None)
+            _DNS_CACHE[host] = (now, ips)
+    return ips
+
+
+def clear_dns_cache() -> None:
+    with _DNS_LOCK:
+        _DNS_CACHE.clear()
+
+
+def validate_public_http_url(url: str, *, resolver=None,
+                             resolve_dns: bool = True) -> str:
+    """SSRF 校验入口：合规返回原 URL，命中私网抛 BlockedUrlError。
+
+    resolver(host)->[ip,...] 供单测注入（不走缓存）；resolve_dns
+    False 只做字面层（分片地址生成等同步热路径用）。DNS 解析
+    失败/为空放行（见上方口径说明），解析到私网一律拦截，
+    fake-ip 段（198.18/15）放行。"""
+    host, ip, allowed = _validate_url_literal(url)
+    if allowed or ip is not None or not resolve_dns:
+        return str(url).strip()
+    try:
+        resolved = _resolve_host_ips(host, resolver)
+    except (OSError, UnicodeError):
+        _log.debug("ssrf dns resolve failed host=%s (allow)", host)
+        return str(url).strip()
+    if not resolved:
+        return str(url).strip()
+    if _host_whitelisted(host, resolved):
+        return str(url).strip()
+    for raw in resolved:
+        try:
+            rip = ipaddress.ip_address(str(raw).split("%", 1)[0])
+        except ValueError:
+            continue
+        if rip in _FAKE_IP_NET:
+            continue
+        if _ip_is_private(rip):
+            raise BlockedUrlError(
+                f"地址解析到私网: {host} -> {rip}")
+    return str(url).strip()
+
+
+def validate_public_http_url_literal(url: str) -> str:
+    """只做字面层校验（不查 DNS），同步热路径用。"""
+    return validate_public_http_url(url, resolve_dns=False)
+
+
+def url_blocked_literal(url: str) -> bool:
+    """字面层是否命中拦截（重定向终址/缓存命中复核用，不查 DNS）。"""
+    try:
+        validate_public_http_url_literal(url)
+        return False
+    except BlockedUrlError:
+        return True
+
+
+async def validate_public_http_url_async(
+        url: str, *, timeout: float = 1.0) -> str:
+    """异步版：字面层同步判，DNS 层移线程池且有界等待。
+
+    DNS 超时放行（与解析失败同口径，线程仍会把结果入缓存，
+    下次同 host 直接命中缓存判定）；命中私网抛 BlockedUrlError。"""
+    host, ip, allowed = _validate_url_literal(url)
+    if allowed or ip is not None:
+        return str(url).strip()
+    with _DNS_LOCK:
+        cached = _DNS_CACHE.get(host)
+    if cached and time.monotonic() - cached[0] < _DNS_CACHE_TTL:
+        return validate_public_http_url(url)
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(validate_public_http_url, url),
+            timeout=max(0.05, float(timeout)))
+    except asyncio.TimeoutError:
+        _log.debug("ssrf dns resolve timeout host=%s (allow)", host)
+        return str(url).strip()
 
 
 def host_needs_proxy(host: str) -> bool:

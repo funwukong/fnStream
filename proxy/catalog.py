@@ -30,8 +30,9 @@ import providers
 from store import make_guid
 
 from catalog_dense import (_PAGE_CACHE_MAX, DenseWindowMixin,
-                           blocked_source_ids, count_visible_briefs,
-                           filter_blocked_briefs, take_visible_briefs)
+                           _source_snapshot, blocked_source_ids,
+                           count_visible_briefs, filter_blocked_briefs,
+                           take_visible_briefs)
 from catalog_routes import (CATALOG_SCHEMA_VERSION, CLASS_REFRESH,
                             DEEP_FETCH_CONCURRENCY, DENSE_STATE, EMPTY_TTL,
                             MAX_PAGES, PAGE_TTL, PROBE_CONCURRENCY,
@@ -223,6 +224,12 @@ class Catalog(RouteRefreshMixin, DenseWindowMixin):
         # 已删除源墓碑：forget_source 后在飞独立库/分类构建不回写
         # 缓存防复活；源重新出现在 refresh_routes 入参时解除。
         self._forgotten_sources: set[str] = set()
+        # 载入慢优化缓存（指纹+短 TTL，见 total/routes_stale/
+        # _routes_for）：routes_stale 每页全扫分类表、total 逐类
+        # 扫 dense/合成源，周期性 lag 的主要来源。
+        self._synthetic_cache: tuple | None = None
+        self._total_cache: dict[tuple, tuple] = {}
+        self._routes_stale_cache: tuple | None = None
         # 快照回填必须在 _dense/_dense_count/_seen_guids/_scanned_page 初始化之后。
         self._load_dense()
 
@@ -248,7 +255,12 @@ class Catalog(RouteRefreshMixin, DenseWindowMixin):
             self._subcat_pc.clear()
             self._idj_categories.clear()
             self._standalone_cache.clear()
+            self._guid_index = None
+            self._guid_index_fp = None
             self._forgotten_sources.clear()
+            self._synthetic_cache = None
+            self._total_cache.clear()
+            self._routes_stale_cache = None
             for task in self._standalone_warm_tasks.values():
                 task.cancel()
             self._standalone_warm_tasks.clear()
@@ -261,6 +273,12 @@ class Catalog(RouteRefreshMixin, DenseWindowMixin):
             self._cms_signature = None
             self._route_state_sequence += 1
             self._cache_generation += 1
+        try:
+            from catalog_routes import clear_dead_source_cooldown
+            clear_dead_source_cooldown()
+        except Exception:
+            _log.debug("catalog reset dead cooldown clear failed",
+                       exc_info=True)
         # Serialize deletion with an in-progress atomic snapshot write. Acquiring
         # this lock after releasing _lock avoids holding the catalog lock on I/O.
         with self._route_state_lock:
@@ -314,7 +332,39 @@ class Catalog(RouteRefreshMixin, DenseWindowMixin):
         if scope != AGG_SCOPE or cat != AI_ADULT_CAT:
             return stored
         cms = [r for r in stored if r.get("kind") != "idj"]
-        return _merge_ai_adult_routes(cms, ai_adult_synthetic_routes())
+        return _merge_ai_adult_routes(cms, self._synthetic_routes_cached())
+
+    def _synthetic_routes_cached(self) -> list[dict]:
+        """ai_adult 合成路由短缓存：原每调 all_sources 全拷贝 +
+        健康表拷贝扫描，total/pagecount/status/取页逐次付费。
+        config revision 入键（启停/安装/删除立即失效），健康
+        冷却到期靠 2s TTL 反映（动态入选延迟 ≤2s，口径不变）。
+        返回列表拷贝，防调用方改动污染缓存。"""
+        rev = None
+        raw_sources = None
+        try:
+            from config import config as _cfg
+            maybe_reload = getattr(_cfg, "maybe_reload", None)
+            if callable(maybe_reload):
+                maybe_reload()
+            rev = getattr(_cfg, "revision", None)
+            raw = getattr(_cfg, "_cfg", None)
+            if isinstance(raw, dict):
+                raw_sources = raw.get("sources")
+        except (ImportError, AttributeError, RuntimeError, OSError):
+            _log.debug("synthetic routes config failed", exc_info=True)
+        now = _monotonic()
+        cached = getattr(self, "_synthetic_cache", None)
+        # sources 列表对象身份入键：原地替换 _cfg["sources"]
+        # （不经 save、不 bump revision）同样立即失效。
+        if cached is not None and cached[0] == rev \
+                and cached[1] is raw_sources \
+                and cached[2] == _welfare_on() and now < cached[3]:
+            return list(cached[4])
+        routes = ai_adult_synthetic_routes()
+        self._synthetic_cache = (rev, raw_sources, _welfare_on(),
+                                 now + 2.0, routes)
+        return list(routes)
 
     @staticmethod
     def _ai_adult_est_total(routes: list[dict]) -> int:
@@ -431,11 +481,18 @@ class Catalog(RouteRefreshMixin, DenseWindowMixin):
     def standalone_scopes(self) -> list[str]:
         """当前需要独立成库的源 id（来源配置中的 standalone 标记）。"""
         try:
-            from config import config
             # 红果已移除：存量红果源不进独立作用域（不建路由/不预热）；
             # idj/guoapp 红果插件（idj-hongguo）不受影响。
+            # 走 revision 源快照索引（插入序=源表序），不再每调
+            # all_sources 全拷贝；不可缓存时退回旧路径。
             blocked = blocked_source_ids()
-            return [s["id"] for s in config.all_sources()
+            snap = _source_snapshot()
+            if snap is not None:
+                rows = snap[0].values()
+            else:
+                from config import config
+                rows = config.all_sources()
+            return [s["id"] for s in rows
                     if s.get("standalone") and s.get("enabled", True)
                     and s["id"] not in blocked
                     and not features.hongguo_source_blocked(s)]
@@ -444,7 +501,15 @@ class Catalog(RouteRefreshMixin, DenseWindowMixin):
             return []
 
     def _source_by_id(self, sid: str) -> dict | None:
+        # revision 源 id 索引 O(1) 查找：原每探测/每页 all_sources
+        # 全拷贝 + 线性找，源数百时探测轮次里重复付费数百次。
+        # 返回拷贝防调用方改动污染索引；不可缓存（无 revision
+        # 替身）退回旧线性路径保正确。
         try:
+            snap = _source_snapshot()
+            if snap is not None:
+                row = snap[0].get(sid)
+                return dict(row) if row is not None else None
             from config import config
             return next((s for s in config.all_sources() if s["id"] == sid), None)
         except Exception:
@@ -619,18 +684,117 @@ class Catalog(RouteRefreshMixin, DenseWindowMixin):
         """
         if not guid:
             return None
-        # 锁内只取列表引用快照，扫描在锁外：dense 可达数万条，
-        # 持锁全扫会堵住其它请求取 catalog 锁（事件循环饿死帮凶）。
+        # guid 索引缓存（冻结根因⑦）：旧版每次全扫 dense+page_cache
+        # （5 万条级、锁内拷贝全部列表），二级线路墙/榜单绑定
+        # 连发时反复占 loop。现按池指纹（每池长度/对象身份/首尾
+        # guid，O(池数)）失效重建 guid→brief 索引，命中/未命中
+        # 均 O(1)；指纹看不见的同长替换靠 5s TTL 兜底。索引
+        # 重建在锁外做，锁内只取列表引用快照与指纹。
+        now = _monotonic()
         with self._lock:
-            pools = [list(v) for v in self._dense.values()]
-            pools += [list(e[1]) for e in self._page_cache.values()]
+            dense_items = list(self._dense.items())
+            page_items = list(self._page_cache.items())
+            generation = getattr(self, "_cache_generation", 0)
+            index = getattr(self, "_guid_index", None)
+            index_fp = getattr(self, "_guid_index_fp", None)
+            index_at = getattr(self, "_guid_index_at", 0.0)
+        def _pool_fp(items, is_page):
+            out = []
+            for k, v in items:
+                rows = v[1] if is_page else v
+                out.append((str(k), len(rows), id(rows),
+                            rows[0].get("guid") if rows else "",
+                            rows[-1].get("guid") if rows else ""))
+            return tuple(out)
+        fp = (generation, _pool_fp(dense_items, False),
+              _pool_fp(page_items, True))
+        if index is not None and index_fp == fp and now - index_at < 5.0:
+            return index.get(guid)
+        pools = [list(v) for _k, v in dense_items]
+        pools += [list(e[1]) for _k, e in page_items]
+        fresh: dict[str, dict] = {}
         for briefs in pools:
             for b in briefs:
-                if b.get("guid") == guid:
-                    return b
-        return None
+                g = b.get("guid")
+                if g and g not in fresh:
+                    fresh[g] = b
+        if len(fresh) <= 150000:
+            with self._lock:
+                self._guid_index = fresh
+                self._guid_index_fp = fp
+                self._guid_index_at = now
+        return fresh.get(guid)
+
+    def _count_fingerprint(self, cat: str, scope: str) -> tuple:
+        """total/pagecount 缓存指纹（O(1)，ai_adult O(路由数)）。
+
+        路由列表对象身份+长度+首/尾路由页数（ai_adult 全部路由
+        页数/est，est 求和口径需要）、dense 对象身份+长度、
+        子类回填页数、福利开关、ai_adult 合成入选源序、uhd/
+        ai_adult 的 blocked 集合（dense_count 口径）。任一变化
+        立即失效；指纹看不见的原地改动（brief 换源等）靠 2s
+        TTL 兜底反映。
+        """
+        base, genre = _split_subcat(cat)
+        sk = self._scope_key(scope, cat)
+        with self._lock:
+            routes = self._routes.get(sk)
+            movie = self._routes.get(self._scope_key(scope, "movie"))
+            dense = self._dense.get(sk)
+            subcat_pc = self._subcat_pc.get(
+                (scope, base, _genre_key(genre))) if genre else None
+        def _route_sig(rs):
+            if not rs:
+                return None
+            first, last = rs[0], rs[-1]
+            return (id(rs), len(rs),
+                    first.get("source_id"), first.get("pagecount"),
+                    first.get("est_total"), bool(first.get("derived")),
+                    last.get("source_id"), last.get("pagecount"))
+        ai_sig = None
+        synthetic_sig = None
+        if cat == AI_ADULT_CAT and not genre:
+            if routes:
+                ai_sig = tuple(
+                    (r.get("source_id"), r.get("pagecount"),
+                     r.get("est_total"), bool(r.get("derived")),
+                     r.get("kind")) for r in routes)
+            if scope == AGG_SCOPE:
+                synthetic_sig = tuple(
+                    r.get("source_id")
+                    for r in self._synthetic_routes_cached())
+        blocked_sig = None
+        if not genre and cat in ("uhd", AI_ADULT_CAT):
+            blocked_sig = frozenset(blocked_source_ids())
+        return (_route_sig(routes), _route_sig(movie), ai_sig,
+                synthetic_sig, blocked_sig,
+                (id(dense), len(dense)) if dense is not None else None,
+                subcat_pc, _welfare_on())
+
+    def _cached_count(self, kind: str, cat: str, scope: str,
+                      compute) -> int:
+        """total/pagecount 结果缓存：指纹命中且未过 2s TTL 直接
+        返回，逐类逐页重复调用不再扫 dense/合成源/路由。"""
+        fingerprint = self._count_fingerprint(cat, scope)
+        cache = getattr(self, "_total_cache", None)
+        if cache is None:
+            cache = self._total_cache = {}
+        key = (kind, cat, scope)
+        now = _monotonic()
+        hit = cache.get(key)
+        if hit is not None and hit[1] == fingerprint and now < hit[0]:
+            return hit[2]
+        value = compute(cat, scope)
+        if len(cache) > 4096:
+            cache.clear()
+        cache[key] = (now + 2.0, fingerprint, value)
+        return value
 
     def pagecount(self, cat: str, scope: str = AGG_SCOPE) -> int:
+        return self._cached_count(
+            "pagecount", cat, scope, self._pagecount_uncached)
+
+    def _pagecount_uncached(self, cat: str, scope: str = AGG_SCOPE) -> int:
         base, genre = _split_subcat(cat)
         if genre:
             gk = _genre_key(genre)
@@ -668,9 +832,10 @@ class Catalog(RouteRefreshMixin, DenseWindowMixin):
 
     def dense_count(self, cat: str, scope: str = AGG_SCOPE) -> int:
         """已实际找到并去重的可见条目数（停用/失效源影片不计）。"""
-        with self._lock:
-            dense = list(self._dense.get(self._scope_key(scope, cat)) or [])
-        return count_visible_briefs(dense)
+        # 不整表拷贝：count_visible 无 blocked 时 O(1) 取长，
+        # 有 blocked 时同步扫描段无 await，引用不会被并发改写。
+        return count_visible_briefs(
+            self._dense.get(self._scope_key(scope, cat)) or [])
 
     def cached_dense(self, cat: str, limit: int = 40,
                      scope: str = AGG_SCOPE) -> list[dict]:
@@ -680,9 +845,9 @@ class Catalog(RouteRefreshMixin, DenseWindowMixin):
         未物化的分类返回 []，不触发任何网络拉取。供详情页关联作品冷启动
         兜底用：新装/未浏览时已浏览池为空，靠它补候选。
         """
-        with self._lock:
-            dense = list(self._dense.get(self._scope_key(scope, cat)) or [])
-        return take_visible_briefs(dense, max(0, int(limit)))
+        return take_visible_briefs(
+            self._dense.get(self._scope_key(scope, cat)) or [],
+            max(0, int(limit)))
 
     def search_dense(self, cat: str, keyword: str, limit: int = 40,
                      scope: str = AGG_SCOPE) -> list[dict]:
@@ -694,8 +859,12 @@ class Catalog(RouteRefreshMixin, DenseWindowMixin):
         import search_rank
         key = self._scope_key(scope, cat)
         with self._lock:
-            dense = list(self._dense.get(key) or [])
+            dense_ref = self._dense.get(key) or []
+            dense_len = len(dense_ref)
             cached = self._dense_index.get(key)
+            # 索引命中不整表拷贝；只有重建时才取快照。
+            dense = list(dense_ref) if (
+                cached is None or cached[0] != dense_len) else dense_ref
         if cached is None or cached[0] != len(dense):
             # TitleIndex 构建 50k 条约 250ms：锁外构建，避免持
             # catalog 锁阻塞事件循环上其它请求；并发重复构建无害，
@@ -737,6 +906,10 @@ class Catalog(RouteRefreshMixin, DenseWindowMixin):
                          for c in CATS)
 
     def total(self, cat: str, scope: str = AGG_SCOPE) -> int:
+        return self._cached_count(
+            "total", cat, scope, self._total_uncached)
+
+    def _total_uncached(self, cat: str, scope: str = AGG_SCOPE) -> int:
         # 用规范源页数估算 total；最后一页条数未知，前端以空页自然停止。
         # 例外：4K 没有原生路由时是派生库，电影页数 × 20 是虚数——源备注里
         # 没有 4K 信号时库是空的，却报几十条，前端会一直翻空页转圈；
@@ -779,40 +952,74 @@ class Catalog(RouteRefreshMixin, DenseWindowMixin):
         # 自愈：分类表有叶子但无路由（如 ai_adult 被清空落盘）且距
         # 上次刷新 >10 分钟，判 stale 触发重建，不等 6 小时。
         if self._updated and (time.time() - self._updated) > 600:
-            cats = list(CATS) + (list(WELFARE_CATS) if _welfare_on() else [])
+            # 贵分支结果缓存（指纹+5s TTL）：原每页全扫分类表
+            # （源数百×叶子数十，ai 候选逐叶归一）+ 合成源全扫，
+            # 是周期性 lag 主因。指纹含分类/路由表对象身份与
+            # 规模、_updated、福利开关、入参源语义字段；任一
+            # 变化立即重算，健康冷却等指纹外变化 ≤5s 反映
+            # （本分支本就 >600s 门控，判定口径不变）。
             with self._lock:
-                have = {cl.get("cat") for cls in self._classes.values()
-                        for cl in cls}
-                routed = {c for c in cats
-                          if self._routes.get(self._scope_key(AGG_SCOPE, c))}
-                # ai_adult 派生自愈：无显式叶子时 have 里没有
-                # ai_adult，上面的判定看不见它；有候选叶子却无路由
-                # （派生探测超时/失败）同样判 stale，10 分钟后重探，
-                # 不等 6 小时。候选命中真不足时也会周期重探，属
-                # 已知代价（每轮至多 28 个第一页请求）。
-                ai_candidate = _welfare_on() and any(
-                    _ai_adult_candidate_priority(
-                        str(cl.get("type_name") or "")) is not None
-                    for cls in self._classes.values() for cl in cls)
-            if (have & set(cats)) - routed:
+                fingerprint = (
+                    self._updated, id(self._classes), len(self._classes),
+                    sum(len(v) for v in self._classes.values()),
+                    id(self._routes), len(self._routes),
+                    sum(len(v) for v in self._routes.values()),
+                    _welfare_on(),
+                    None if sources is None else tuple(
+                        (str(s.get("id") or ""), s.get("kind"),
+                         bool(s.get("enabled", True)),
+                         bool(s.get("adult")), s.get("engine"),
+                         s.get("_script_key"))
+                        for s in sources if isinstance(s, dict)))
+            now = _monotonic()
+            cached = getattr(self, "_routes_stale_cache", None)
+            if cached is not None and cached[1] == fingerprint \
+                    and now < cached[0]:
+                return cached[2]
+            result = self._routes_stale_slow(sources)
+            self._routes_stale_cache = (now + 5.0, fingerprint, result)
+            return result
+        return False
+
+    def _routes_stale_slow(self, sources=None) -> bool:
+        """routes_stale 的 >600s 自愈判定本体（全扫分类表）。"""
+        cats = list(CATS) + (list(WELFARE_CATS) if _welfare_on() else [])
+        with self._lock:
+            have = {cl.get("cat") for cls in self._classes.values()
+                    for cl in cls}
+            routed = {c for c in cats
+                      if self._routes.get(self._scope_key(AGG_SCOPE, c))}
+            # ai_adult 派生自愈：无显式叶子时 have 里没有
+            # ai_adult，上面的判定看不见它；有候选叶子却无路由
+            # （派生探测超时/失败）同样判 stale，10 分钟后重探，
+            # 不等 6 小时。候选命中真不足时也会周期重探，属
+            # 已知代价（每轮至多 28 个第一页请求）。
+            # 按唯一叶子名判候选（同名跨源重复，逐叶归一是热点），
+            # 判定结果与逐叶扫描一致。
+            ai_candidate = _welfare_on() and any(
+                _ai_adult_candidate_priority(name) is not None
+                for name in {str(cl.get("type_name") or "")
+                             for cls in self._classes.values()
+                             for cl in cls})
+        if (have & set(cats)) - routed:
+            return True
+        if ai_candidate and AI_ADULT_CAT not in routed:
+            return True
+        # 合成入选变化（新装/启停/健康冷却到期恢复）与落盘路由
+        # 不一致时判 stale 重建落盘；动态入选已先行生效，这里
+        # 只负责把底稿追平，不让健康抖动触发高频全量重探
+        # （已由 >600s 门控）。
+        if _welfare_on():
+            want = {r["source_id"]
+                    for r in ai_adult_synthetic_routes(sources)}
+            with self._lock:
+                have_syn = {str(r.get("source_id") or "")
+                            for r in self._routes.get(
+                                self._scope_key(AGG_SCOPE,
+                                                AI_ADULT_CAT)) or []
+                            if r.get("kind") == "idj"}
+            if want != have_syn:
                 return True
-            if ai_candidate and AI_ADULT_CAT not in routed:
-                return True
-            # 合成入选变化（新装/启停/健康冷却到期恢复）与落盘路由
-            # 不一致时判 stale 重建落盘；动态入选已先行生效，这里
-            # 只负责把底稿追平，不让健康抖动触发高频全量重探
-            # （已由 >600s 门控）。
-            if _welfare_on():
-                want = {r["source_id"]
-                        for r in ai_adult_synthetic_routes(sources)}
-                with self._lock:
-                    have_syn = {str(r.get("source_id") or "")
-                                for r in self._routes.get(
-                                    self._scope_key(AGG_SCOPE,
-                                                    AI_ADULT_CAT)) or []
-                                if r.get("kind") == "idj"}
-                if want != have_syn:
-                    return True
         return False
 
 

@@ -155,14 +155,17 @@ async def _run(key: str, factory, kind: str = "detail") -> bool:
         while time.monotonic() < wait_until:
             await asyncio.sleep(min(
                 0.25, wait_until - time.monotonic()))
-        # 前台闸门：API/海报载入在途时让路（next_ep 与播放相邻豁免，
-        # 它本身就是为下一次起播服务）。等待封顶防饿死。
-        if kind != "next_ep":
-            try:
-                import foreground as _fg
+        # 前台闸门：API/海报载入在途时让路。next_ep 与播放相邻
+        # 豁免全闸门（它本身为下一次起播服务），但起播短窗内
+        # 仍让路——起播解析/竞速正忙时不叠 detail 请求抢源站。
+        try:
+            import foreground as _fg
+            if kind == "next_ep":
+                await _fg.wait_playback_idle(timeout=5.0)
+            else:
                 await _fg.wait_idle(timeout=_FOREGROUND_WAIT_MAX)
-            except (ImportError, RuntimeError):
-                _log.debug("foreground gate unavailable", exc_info=True)
+        except (ImportError, RuntimeError, AttributeError):
+            _log.debug("foreground gate unavailable", exc_info=True)
         async with _gate():
             ok = bool(await factory())
     except asyncio.CancelledError:

@@ -195,9 +195,22 @@ async def lifespan(app: FastAPI):
     try:
         import faulthandler as _fh
         import signal as _signal
-        _fh.register(_signal.SIGUSR1, all_threads=True, chain=False)
+        # 转储写专用文件：默认 stderr 进 systemd journal，用户给的
+        # fnlog 文件日志里永远看不到堆栈（真机三次冻结无堆栈）。
+        _fh_path = None
+        try:
+            from fnlog import log_dir as _log_dir
+            _fh_path = _log_dir() / "faulthandler.log"
+            _fh_path.parent.mkdir(parents=True, exist_ok=True)
+            _fh_file = open(_fh_path, "a", buffering=0)
+            globals()["_faulthandler_file"] = _fh_file
+            _fh.register(_signal.SIGUSR1, file=_fh_file,
+                         all_threads=True, chain=False)
+        except (ImportError, OSError, RuntimeError, ValueError):
+            _fh.register(_signal.SIGUSR1, all_threads=True, chain=False)
+        _log.info("faulthandler SIGUSR1 dump -> %s", _fh_path or "stderr")
     except (ImportError, OSError, RuntimeError, ValueError):
-        _log.debug("faulthandler register failed", exc_info=True)
+        _log.warning("faulthandler register failed", exc_info=True)
     app.state.up = httpx.AsyncClient(
         transport=httpx.AsyncHTTPTransport(uds=UPSTREAM_SOCK),
         timeout=httpx.Timeout(120), trust_env=False)
@@ -514,6 +527,14 @@ async def lifespan(app: FastAPI):
 # 只限流、不多发请求，不放大对源站的压力。
 HOT_PREWARM_CONCURRENCY = 4
 HOT_PREWARM_BUDGET_SECONDS = 120.0
+# 启动预热全局后台预算（冻结根因④）：路由+分类+独立库三阶段
+# 共用一个总截止，独立库阶段信号量 2 且逐源先等前台空闲
+# （忙则跳过本源，下轮 _hot_worker 再试）；旧版独立库与分类
+# 共用信号量 4、全源 gather 无前台让路，启动后用户打开影视
+# 与几十个独立库首屏构建抢 loop/连接池。
+STARTUP_PREWARM_BUDGET_SECONDS = 60.0
+STARTUP_STANDALONE_CONCURRENCY = 2
+STARTUP_STANDALONE_PER_SOURCE_TIMEOUT = 12.0
 # 修 bug「打开影视卡死崩溃-启动预热双路重叠饿死事件循环」：
 # startup_prewarm_hot（启动+8s）与 _hot_worker（启动+4s、每300s）
 # 原先各跑一份分类预热，叠加建库探测/独立库深翻/健康探测把单
@@ -608,6 +629,8 @@ async def startup_prewarm_hot() -> None:
         if not _prewarm_try_acquire():
             _log.info("startup prewarm skipped: another prewarm active")
             return
+        _deadline = asyncio.get_running_loop().time() \
+            + STARTUP_PREWARM_BUDGET_SECONDS
         try:
             if catalog.routes_stale():
                 await asyncio.wait_for(
@@ -637,17 +660,34 @@ async def startup_prewarm_hot() -> None:
                 await asyncio.wait_for(
                     asyncio.gather(*[_warm_one(c)
                                      for c, _t, _ in catalogmod.CATALOG_CATEGORIES]),
-                    timeout=30)
+                    timeout=max(1.0, min(
+                        30.0,
+                        _deadline - asyncio.get_running_loop().time())))
                 _log.info("startup catalog home prewarmed")
             except Exception:
                 _log.info("startup catalog home prewarm partial", exc_info=True)
             # 预热 standalone 独立源库首屏窗口：这些库根首次打开要跨四类深翻
             # （1~5s），与二级目录冷片搜索争抢连接池。预热后命中短时缓存，秒回。
+            _sa_sem = asyncio.Semaphore(STARTUP_STANDALONE_CONCURRENCY)
+
             async def _warm_standalone(sid):
-                async with _warm_sem:
+                # 前台让路：用户已在载入时跳过本源预热（不排队
+                # 挤占），信号量 2 封顶并发构建数。
+                try:
+                    import foreground as _fg
+                    if not await _fg.wait_idle(timeout=8.0):
+                        return
+                except (ImportError, RuntimeError):
+                    _log.debug("foreground gate unavailable",
+                               exc_info=True)
+                async with _sa_sem:
+                    if asyncio.get_running_loop().time() >= _deadline:
+                        return
                     try:
                         if catalog.standalone_available(sid):
-                            await catalog.standalone_window(sid, 0, 72)
+                            await asyncio.wait_for(
+                                catalog.standalone_window(sid, 0, 72),
+                                timeout=STARTUP_STANDALONE_PER_SOURCE_TIMEOUT)
                     except Exception:
                         _log.debug("startup prewarm warm_standalone failed: sid=%s",
                                    sid, exc_info=True)
@@ -656,7 +696,9 @@ async def startup_prewarm_hot() -> None:
                 await asyncio.wait_for(
                     asyncio.gather(*[_warm_standalone(s["id"])
                                      for s in standalone_sources_active()]),
-                    timeout=30)
+                    timeout=max(1.0, min(
+                        30.0,
+                        _deadline - asyncio.get_running_loop().time())))
                 _log.info("startup standalone home prewarmed")
             except Exception:
                 _log.info("startup standalone prewarm partial", exc_info=True)

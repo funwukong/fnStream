@@ -100,6 +100,10 @@ def warn_sampled(logger: logging.Logger, key: str, msg: str, *args,
         slot[1] = 0
 
 
+def log_dir() -> Path:
+    return Path(__file__).resolve().parent.parent / "state" / "logs"
+
+
 def setup_logging(level: str | None = None) -> None:
     """配置根 logger（幂等）。只在进程入口调用一次。"""
     global _CONFIGURED
@@ -124,7 +128,7 @@ def setup_logging(level: str | None = None) -> None:
         root.addHandler(sh)
     # 文件日志：尽力而为，失败不影响启动。
     try:
-        log_dir = Path(__file__).resolve().parent.parent / "state" / "logs"
+        log_dir = globals()["log_dir"]()
         log_dir.mkdir(parents=True, exist_ok=True)
         fh = TimedRotatingFileHandler(
             log_dir / "fnstream.log", when="midnight", backupCount=7,

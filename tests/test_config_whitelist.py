@@ -60,6 +60,8 @@ WHITELIST = {
     "playlist_ttl_vod", "playlist_ttl_live",
     # 独立库按分类建库开关/全局卡数上限
     "standalone_cat_libs_enabled", "standalone_cat_libs_max",
+    # SSRF 局域网自建源白名单（6-12）
+    "allow_private_sources", "private_source_hosts",
 }
 
 DEDICATED = {
@@ -199,7 +201,7 @@ def test_defaults_fully_classified():
     # 119 → 116：红果模块移除，删 hgdj_enabled/hgdj_url/hgdj_cache_max_mb。
     # 117 → 119：独立库按分类建库开关/上限 2 键
     # 119 → 121：资源站置顶/标签 source_pinned / source_tags 2 键
-    assert len(keys) == 121  # +ad_rules 用户去广告规则
+    assert len(keys) == 123  # +ad_rules +SSRF白名单2键
     assert WHITELIST & DEDICATED == set()
     assert WHITELIST & NOT_WRITABLE == set()
     assert DEDICATED & NOT_WRITABLE == set()

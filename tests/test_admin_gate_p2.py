@@ -6,7 +6,8 @@
   收紧与否是 P0 决策，不在此改）；
 - POST/PUT/PATCH/DELETE 须有效令牌（Bearer 或 x-fnmedia-admin-token，
   永不从 query 取），login 与 token/display 两端点豁免写门；
-- 会话 cookie 须同时带 x-fnmedia-ui=1 与 sec-fetch-site=same-origin；
+- 会话 cookie 须带 x-fnmedia-ui=1，sec-fetch-site 只拒显式 cross-site
+  （缺头/same-site/none 放行，issue #28）；空令牌失败不计限流；
 - 安装生成的随机令牌未修改时 display 返回原文，自定义/轮换/直存后
   永久 403 且响应不含令牌；customized 标记缺失时默认按已自定义处理。
 配置一律打到 tmp_path，绝不碰仓库真实 state/。
@@ -118,16 +119,21 @@ def test_bearer_precedence_and_malformed_fallback(tmp_path, monkeypatch):
 
 # ---------------------------------------------------------------- 会话 cookie
 
-def test_session_cookie_needs_ui_and_same_origin(tmp_path, monkeypatch):
+def test_session_cookie_needs_ui_and_not_cross_site(tmp_path, monkeypatch):
     cfg = _fresh_env(tmp_path, monkeypatch)
     raw = cfg.read("admin_token")
     cookie = admin_auth.issue_session(raw)
     cookies = {admin_common._SESSION_COOKIE: cookie}
     both = {"x-fnmedia-ui": "1", "sec-fetch-site": "same-origin"}
     assert _gate(_req(headers=both, cookies=cookies)) is None
-    # 缺任一头、或跨站，都不认会话
-    assert _denied(_req(headers={"x-fnmedia-ui": "1"},
-                        cookies=cookies)).code == 401
+    # issue #28：缺 Sec-Fetch-Site / same-site / none 都认会话，
+    # 只拒显式 cross-site；缺 x-fnmedia-ui 仍不认
+    assert _gate(_req(headers={"x-fnmedia-ui": "1"},
+                      cookies=cookies)) is None
+    for site in ("same-site", "none"):
+        assert _gate(_req(headers={"x-fnmedia-ui": "1",
+                                   "sec-fetch-site": site},
+                          cookies=cookies)) is None
     assert _denied(_req(headers={"sec-fetch-site": "same-origin"},
                         cookies=cookies)).code == 401
     assert _denied(_req(headers={"x-fnmedia-ui": "1",
@@ -156,6 +162,43 @@ def test_gate_failures_count_toward_lockout(tmp_path, monkeypatch):
     # 锁定期间正确令牌也被挡（先查锁）
     raw = cfg.read("admin_token")
     assert _denied(_req(headers={"x-fnmedia-admin-token": raw})).code == 429
+
+
+def test_empty_token_failures_never_lock(tmp_path, monkeypatch):
+    # issue #28 连带问题：空令牌被拒不计限流，反复空请求后
+    # 正确令牌仍可登录、写门仍放行（不被锁 429）。
+    cfg = _fresh_env(tmp_path, monkeypatch)
+    cfg.save({"admin_auth_max_failures": 3,
+              "admin_auth_lockout_seconds": 60,
+              "admin_auth_window_seconds": 60})
+    for _ in range(10):
+        assert _denied(_req()).code == 401
+    raw = cfg.read("admin_token")
+    assert _gate(_req(headers={"x-fnmedia-admin-token": raw})) is None
+    with TestClient(appmod.app, raise_server_exceptions=False) as cli:
+        for _ in range(10):
+            assert cli.post("/v/api/ext/admin/login",
+                            json={"token": ""}).status_code == 401
+        r = cli.post("/v/api/ext/admin/login", json={"token": raw})
+        assert r.status_code == 200
+
+
+def test_token_status_signed_in_without_sec_fetch_site(tmp_path, monkeypatch):
+    # issue #28：无 Sec-Fetch-Site 时 signed_in 也须为 true；
+    # 显式 cross-site 仍为 false。
+    cfg = _fresh_env(tmp_path, monkeypatch)
+    raw = cfg.read("admin_token")
+    cookie = admin_auth.issue_session(raw)
+    with TestClient(appmod.app, raise_server_exceptions=False) as cli:
+        cli.cookies.set(admin_common._SESSION_COOKIE, cookie)
+        r = cli.get("/v/api/ext/admin/token",
+                    headers={"x-fnmedia-ui": "1"})
+        assert r.status_code == 200
+        assert r.json()["data"]["signed_in"] is True
+        r = cli.get("/v/api/ext/admin/token",
+                    headers={"x-fnmedia-ui": "1",
+                             "sec-fetch-site": "cross-site"})
+        assert r.json()["data"]["signed_in"] is False
 
 
 def test_gate_success_resets_failure_count(tmp_path, monkeypatch):

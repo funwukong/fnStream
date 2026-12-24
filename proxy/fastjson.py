@@ -40,3 +40,28 @@ def loads(data):
 def deepcopy(obj):
     """JSON roundtrip 深拷贝（config 全是 JSON 安全类型）。"""
     return loads(dumps_bytes(obj))
+
+
+def _default(obj):
+    # orjson 不认的类型（datetime/Decimal/Path/set）回退 str/列表，
+    # 与 stdlib json 的报错相比更宽容，响应不因个别字段 500。
+    if isinstance(obj, (set, frozenset, tuple)):
+        return list(obj)
+    return str(obj)
+
+
+try:
+    from fastapi.responses import JSONResponse as _JSONResponse
+
+    class ORJSONResponse(_JSONResponse):
+        """orjson 序列化响应：大列表响应在 loop 内 stdlib dumps
+        1000 brief 约 16ms，orjson 约 1/4。"""
+        media_type = "application/json"
+
+        def render(self, content) -> bytes:
+            if _orjson is not None:
+                return _orjson.dumps(content, default=_default)
+            return _json.dumps(content, ensure_ascii=False,
+                               separators=(",", ":"), default=_default).encode()
+except ImportError:  # pragma: no cover
+    ORJSONResponse = None

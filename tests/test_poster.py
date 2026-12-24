@@ -549,7 +549,7 @@ def test_poster_slow_response_counts_toward_circuit(monkeypatch):
             assert (await queue.upstream("slow.test", slow_ok)).status_code == 200
         assert queue.failures["slow.test"][0] == 3
         assert await queue.upstream("slow.test", slow_ok) is None
-        assert len(calls) == 3  # 熔断后不再回源
+        assert len(calls) == 3  # 熔断后不再回源（冷却 15s）
 
         async def slow_err():
             await asyncio.sleep(0.02)

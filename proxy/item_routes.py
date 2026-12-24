@@ -19,6 +19,7 @@ from fastapi import Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 
 import catalog as catalogmod
+import foreground as _foreground
 import standalone_libs as _standalone_libs
 from fnlog import get_logger
 from t4_browser import LIB_GUID as T4_LIB_GUID, LIB_TITLE as T4_LIB_TITLE
@@ -246,7 +247,9 @@ def _parse_line_season_guid(guid: str) -> tuple[str, str, int] | None:
     try:
         token = guid[len(_LINE_SEASON_PREFIX):]
         token += "=" * (-len(token) % 4)
-        og, line, season = base64.urlsafe_b64decode(token.encode()).decode().split("|", 2)
+        # 线路名可含 "|"：og 无 "|"、季号在尾，首尾切分而非全切
+        og, rest = base64.urlsafe_b64decode(token.encode()).decode().split("|", 1)
+        line, season = rest.rsplit("|", 1)
         return og, line, int(season or 1)
     except (ValueError, AttributeError):
         _log.debug("_parse_line_season_guid failed: guid=%s", guid, exc_info=True)
@@ -309,7 +312,9 @@ def _parse_line_item_guid(guid: str) -> tuple[str, str, int] | None:
     try:
         token = guid[len(_LINE_ITEM_PREFIX):]
         token += "=" * (-len(token) % 4)
-        og, line, index = base64.urlsafe_b64decode(token.encode()).decode().split("|", 2)
+        # 线路名可含 "|"：og 无 "|"、集号在尾，首尾切分而非全切
+        og, rest = base64.urlsafe_b64decode(token.encode()).decode().split("|", 1)
+        line, index = rest.rsplit("|", 1)
         return og, line, int(index or 0)
     except (ValueError, AttributeError):
         _log.debug("_parse_line_item_guid failed: guid=%s", guid, exc_info=True)
@@ -528,6 +533,7 @@ def _seeded_media_target(mg: str, request: Request | None = None) -> dict | None
                     title=brief.get("title", ""),
                     ep_guid=episode_guid(og, "", index) if is_tv else "",
                     kind="episode" if is_tv else "title", _line_seed=line)
+    line, index = _normalize_line_index(og, line, index)
     target = store.resolve_episode(og, line, index)
     if not target:
         return None
@@ -661,6 +667,109 @@ async def _ensure_title_detail(guid: str) -> dict | None:
         _log.debug("cms detail lazy load failed: guid=%s", guid,
                    exc_info=True)
     return brief
+
+
+def _normalize_line_index(og: str, line: str, index: int) -> tuple[str, int]:
+    """(线,集) 组合校验（issue#27）：指定线集数短于请求集时换到
+    有该集的最长线（集身份不变）；集号超出全部线路时钳到末集。
+    避免生成索引里不存在的 media_guid 组合落官方。"""
+    brief = store.get_title_by_guid(og)
+    if not brief or _is_pansou_line_name(line):
+        return line, max(0, int(index or 0))
+    lines = brief.get("lines", {}) or {}
+    counts = {ln: len(store._playable_eps(eps))
+              for ln, eps in lines.items()}
+    counts = {ln: n for ln, n in counts.items() if n > 0}
+    if not counts:
+        return line, max(0, int(index or 0))
+    index = max(0, int(index or 0))
+    if counts.get(line, 0) > index:
+        return line, index
+    longest = max(counts, key=lambda ln: counts[ln])
+    if counts[longest] > index:
+        return longest, index
+    return longest, counts[longest] - 1
+
+
+def _log_play_miss(entry: str, guid: str, reason: str) -> None:
+    """播放链解析 miss 落上游前记一条可观测日志（issue#27）：
+    入口/guid 类型/og/线/集/brief 与集索引命中情况，凭日志定性。
+    只记身份与计数，不记 URL/标题。"""
+    try:
+        parsed = _parse_line_item_guid(guid or "")
+        if parsed:
+            og, line, index = parsed
+            kind = "line_item"
+        else:
+            og, line, index = guid or "", "", -1
+            kind = "title_or_ep"
+            ep = store.get_episode(guid) if guid else None
+            if ep:
+                og, index, kind = ep.get("online_guid", ""), ep.get("index", -1), "episode"
+            else:
+                target = store.resolve_media_guid(guid) if guid else None
+                if target:
+                    og = target.get("online_guid", "")
+                    line, index = target.get("line", ""), target.get("index", -1)
+                    kind = "media"
+        brief = store.get_title_by_guid(og) if og else None
+        ep_hit = bool(brief and index is not None and index >= 0
+                      and store.get_episode(episode_guid(og, "", int(index))))
+        lines_n = {ln: len(store._playable_eps(eps))
+                   for ln, eps in (brief or {}).get("lines", {}).items()} \
+            if brief else {}
+        _log.warning(
+            "play miss entry=%s reason=%s kind=%s guid=%s og=%s line=%s "
+            "index=%s brief=%s ep_index_hit=%s playable_lines=%s",
+            entry, reason, kind, guid, og, line, index,
+            bool(brief), ep_hit, lines_n)
+    except (AttributeError, TypeError, ValueError, KeyError):
+        _log.debug("play miss log failed", exc_info=True)
+
+
+async def _ensure_playable_detail(guid: str) -> dict | None:
+    """播放三入口（play/info、stream/list、play/play）懒加载兜底
+    （issue#27）：guid 能定位到标题且集解析不到/详情未补时，先有界
+    _ensure_title_detail 再让调用方重试；已可播直接返回不等待，
+    不给正常起播加延迟。定位不到标题（未知 media guid）返回 None。"""
+    if not guid:
+        return None
+    parsed = _parse_line_item_guid(guid)
+    if parsed:
+        og, line, index = parsed
+        brief = store.get_title_by_guid(og)
+        # resolve_episode 会钳集号，不能只看它非空：请求集必须
+        # 真在集索引里（或电影单集可播）才算已加载。
+        if brief and store.resolve_episode(og, line, index) \
+                and (not inj.is_tv(brief)
+                     or store.get_episode(episode_guid(og, "", index))):
+            return brief
+        return await _ensure_title_detail(og)
+    ep = store.get_episode(guid)
+    if ep:
+        return store.get_title_by_guid(ep.get("online_guid", ""))
+    brief = store.get_title_by_guid(guid)
+    if brief:
+        if inj.is_tv(brief) and not store.tv_episode_guids(
+                guid, regular_only=True):
+            return await _ensure_title_detail(guid) or brief
+        try:
+            if providers.title_needs_detail(brief):
+                return await _ensure_title_detail(guid) or brief
+        except (AttributeError, TypeError, ValueError, KeyError):
+            _log.debug("playable detail check failed", exc_info=True)
+        return brief
+    target = store.resolve_media_guid(guid)
+    if target:
+        return store.get_title_by_guid(target.get("online_guid", ""))
+    return None
+
+
+def _pending_chart_put(mg: str, guid: str) -> None:
+    """_PENDING_MEDIA_CHART 有界写（上限 1000，淘汰最旧）。"""
+    _PENDING_MEDIA_CHART[mg] = guid
+    while len(_PENDING_MEDIA_CHART) > 1000:
+        _PENDING_MEDIA_CHART.pop(next(iter(_PENDING_MEDIA_CHART)), None)
 
 
 async def _vod_line_folder(parent: str, body: dict, client) -> JSONResponse:
@@ -890,6 +999,7 @@ def _vod_play_info(guid: str, client) -> JSONResponse | None:
     if not parsed:
         return None
     og, line, index = parsed
+    line, index = _normalize_line_index(og, line, index)
     brief = store.get_title_by_guid(og)
     if not brief:
         return _vod_play_info_from_snapshot(og, line, index, client)
@@ -984,6 +1094,19 @@ def _normalize_history_guid(guid: str) -> str:
     season = _parse_line_season_guid(guid)
     if season:
         return season[0]
+    # 已知标题/集 guid 直接返回：列表逐行 _apply_marks 都走这里，
+    # 此前无条件落到 resolve_media_guid 冷 miss 全扫 _ep_index，
+    # 43 源时 96 行同步段超 90s 冻死事件循环被看门狗杀（真机日志）。
+    if store.get_title_by_guid(guid) or store.get_episode(guid):
+        return guid
+    # 普通季卡 guid（season_guid hash，turbo 借鉴 5）：反查所属标题。
+    if True:
+        try:
+            meta = store.get_season(guid)
+        except (AttributeError, TypeError, ValueError, KeyError):
+            meta = None
+        if meta and meta.get("online_guid"):
+            return meta["online_guid"]
     # media/video guid（play/info 返回给播放器的那两个 hash guid）：
     # 客户端上报进度/收藏/已看时 item_guid 可能直接用它们。hash 不可逆推，
     # 只能查 store 的反查索引：标题级（"t:"）归一化到标题 guid；集级
@@ -1014,8 +1137,9 @@ def _record_item_guid(body: dict) -> str:
     即标题 guid，续播仍能接上。
     """
     cands: list[str] = []
-    for key in ("item_guid", "video_guid", "media_guid"):
-        v = body.get(key)
+    raw = [body.get(k) for k in
+           ("item_guid", "guid", "video_guid", "media_guid", "parent_guid")]
+    for v in raw:
         if isinstance(v, str) and v:
             n = _normalize_history_guid(v)
             if n and n not in cands:
@@ -1024,8 +1148,38 @@ def _record_item_guid(body: dict) -> str:
         if store.get_episode(n):
             return n
     for n in cands:
-        if store.get_title_by_guid(n):
-            return n
+        brief = store.get_title_by_guid(n)
+        if not brief:
+            continue
+        if inj.is_tv(brief):
+            # turbo 借鉴 3：目录/季卡 guid 上报时反查真实集写入。
+            # 显式集号字段优先；否则目录类上报落到该剧最近未看完
+            # 的集级记录那一集（正在播的那集），不落标题键只回填第1集。
+            idx = None
+            for k in ("episode_index", "index"):
+                if isinstance(body.get(k), int) and body[k] >= 0:
+                    idx = body[k]; break
+            if idx is None:
+                for k in ("episode_number", "episode"):
+                    if isinstance(body.get(k), int) and body[k] >= 1:
+                        idx = body[k] - 1; break
+            is_directory = any(
+                isinstance(v, str) and v and v != n and
+                _normalize_history_guid(v) == n for v in raw)
+            if idx is None and is_directory:
+                try:
+                    rec = history.latest_episode_record(n)
+                except (AttributeError, TypeError, ValueError, KeyError):
+                    rec = None
+                snap = (rec or {}).get("snapshot") or {}
+                if rec and not history._finished(rec) \
+                        and snap.get("_ep_index") is not None:
+                    idx = int(snap["_ep_index"])
+            if idx is not None:
+                eg = episode_guid(n, "", idx)
+                if store.get_episode(eg):
+                    return eg
+        return n
     for key in ("video_guid", "media_guid"):
         v = body.get(key)
         if isinstance(v, str) and v:
@@ -1034,49 +1188,201 @@ def _record_item_guid(body: dict) -> str:
                 return cg
     return cands[0] if cands else ""
 
+def _resolve_play_guid(guid: str) -> str:
+    """播放载荷 guid 兼容（turbo 借鉴 5）：季卡/目录卡/media/video
+    guid 归一到标题/集 guid；线路卡保留（带线+集序号语义）；
+    未知 guid 原样返回（调用方透传官方，不误吞本地条目）。"""
+    if not isinstance(guid, str) or not guid:
+        return ""
+    if _parse_line_item_guid(guid):
+        return guid
+    return _normalize_history_guid(guid)
+
+
+def _play_payload_guid(body: dict) -> str:
+    """从播放请求 body 提取可播 guid，兼容 4 种载荷形态：
+    仅 item_guid / guid 字段 / 仅 media|video_guid（本地反查）/
+    季卡·目录卡 guid。集身份优先于标题身份。"""
+    if not isinstance(body, dict):
+        return ""
+    cands: list[str] = []
+    for k in ("item_guid", "guid", "media_guid", "video_guid",
+              "parent_guid"):
+        v = body.get(k)
+        if isinstance(v, str) and v:
+            n = _resolve_play_guid(v)
+            if n and n not in cands:
+                cands.append(n)
+    for n in cands:
+        if _parse_line_item_guid(n) or store.get_episode(n):
+            return n
+    for n in cands:
+        if store.get_title_by_guid(n) or chart_cache.is_chart_guid(n):
+            return n
+    return cands[0] if cands else ""
 
 
 # ---- item/list 请求合并 + 短缓存 ----
 # 真机日志：同一 item/list 连发 3 次各 4.5s（客户端重试重复打源站）。
-# 同 viewer + 同参数并发只执行一次；成功 JSON 缓存 120s，过期后
-# 再 120s stale-while-revalidate（先回旧、后台单飞刷新）。旧 20s
-# TTL 比真机单请求耗时 22s 还短，缓存永远冷算（载入慢优化）。
+# 同 viewer + 同参数并发只执行一次。分级 TTL（第 6 项）：正常结果
+# 120s 新鲜 + 再 120s stale-while-revalidate（先回旧、后台单飞
+# 刷新）；空结果只缓存 12s（慢源一次抖动不把空墙冻结两分钟）；
+# 错误结果（非 200 / code!=0 的 JSON）只缓存 3s 吸收客户端连发
+# 重试，不长期喂错误。SWR 后台刷新失败（异常/错误/空结果覆盖
+# 旧好结果时）记 45s 冷却，冷却内只回旧结果不再后台打源。
+# 旧 20s TTL 比真机单请求耗时 22s 还短，缓存永远冷算（载入慢优化）。
 _ITEM_LIST_TTL_S = 120.0
+_ITEM_LIST_EMPTY_TTL_S = 12.0
+_ITEM_LIST_ERROR_TTL_S = 3.0
+_ITEM_LIST_REFRESH_FAIL_COOLDOWN_S = 45.0
 _ITEM_LIST_CACHE_MAX = 128
+_ITEM_LIST_CACHE_MAX_BYTES = 32 * 1024 * 1024
+# 条目形状 (ts, body, kind, status)；kind ∈ normal/empty/error。
+# 旧两元组 (ts, body) 读侧按 normal/200 兼容（memguard 只读 v[0]）。
 _ITEM_LIST_CACHE: dict = {}
 _ITEM_LIST_INFLIGHT: dict = {}
 _ITEM_LIST_WAITERS: dict = {}
+_ITEM_LIST_REFRESH_FAIL: dict = {}
+# 第 9 项指纹缓存：sources 指纹按 (config 对象, revision) 复用，
+# revision 不变热路径不再 O(源数) 拼键；blocked 指纹短 TTL 复用
+# （失效插件集合变化不经 config revision，15s 内反映，远小于
+# 列表 TTL）；marks 版本用落盘文件 mtime/size（收藏/已看每次
+# 变更都落盘，O(1) stat，不扫记录）。
+_SOURCES_FP_CACHE: tuple | None = None
+_BLOCKED_FP_CACHE: tuple | None = None
+_BLOCKED_FP_TTL_S = 15.0
+
+
+def _client_key(client) -> tuple:
+    """client 只取语义字段入键：UA 原文（版本号/机型）不进键，
+    同端不同 UA 版本共享缓存；严格卡片开关等影响输出形态的
+    字段保留。字符串替身（测试）原样入键。"""
+    if isinstance(client, str):
+        return ("str", client)
+    kind = getattr(client, "kind", None)
+    if kind is None:
+        return ("str", str(client))
+    return (str(kind), bool(getattr(client, "is_tv", False)),
+            bool(getattr(client, "is_mobile", False)),
+            bool(getattr(client, "is_web", False)),
+            bool(getattr(client, "strict_card", False)))
+
+
+def _canonical_params_key(method: str, raw: bytes) -> str:
+    """请求参数规范化后哈希：JSON 键序/空白/转义差异、GET query
+    参数顺序差异不再各占一份缓存。解析不了按原文哈希（与内层
+    解析失败走空 body 的语义不冲突：不同原文不同键，只少命中）。"""
+    raw = raw or b""
+    try:
+        if method == "GET":
+            pairs = sorted(urllib.parse.parse_qsl(
+                raw.decode("utf-8", "replace"), keep_blank_values=True))
+            canon = json.dumps(pairs, ensure_ascii=False,
+                               separators=(",", ":")).encode("utf-8")
+        else:
+            canon = json.dumps(json.loads(raw or b"{}"),
+                               ensure_ascii=False, sort_keys=True,
+                               separators=(",", ":")).encode("utf-8")
+    except (ValueError, TypeError):
+        canon = raw
+    return hashlib.sha256(canon).hexdigest()
+
+
+def _sources_fingerprint(cfg) -> str:
+    """源列表语义指纹：(config 对象, revision) 不变直接复用，
+    热路径零源扫描；revision 变化（任何 config 写操作）重算一次。
+    无 revision 的替身对象不缓存、每次重算保正确。"""
+    global _SOURCES_FP_CACHE
+    rev = getattr(cfg, "revision", None)
+    cached = _SOURCES_FP_CACHE
+    if rev is not None and cached is not None \
+            and cached[0] is cfg and cached[1] == rev:
+        return cached[2]
+    rows = tuple(
+        (x.get("id"), x.get("api"), x.get("name"), x.get("kind"),
+         x.get("engine"), bool(x.get("enabled")),
+         bool(x.get("standalone")), bool(x.get("adult")))
+        for x in (cfg.all_sources() or []) if isinstance(x, dict))
+    fp = hashlib.sha256(repr(rows).encode("utf-8")).hexdigest()[:16]
+    if rev is not None:
+        _SOURCES_FP_CACHE = (cfg, rev, fp)
+    return fp
+
+
+def _blocked_fingerprint() -> str:
+    """停用/失效源集合指纹（15s TTL 复用）：停用源已由 sources
+    指纹覆盖，这里主要兜失效插件（健康状态变化不 bump config
+    revision）；短 TTL 让热路径不每请求扫源+拷贝健康表。"""
+    global _BLOCKED_FP_CACHE
+    now = time.monotonic()
+    cached = _BLOCKED_FP_CACHE
+    if cached is not None and now - cached[0] < _BLOCKED_FP_TTL_S:
+        return cached[1]
+    try:
+        blocked = catalogmod.blocked_source_ids() or set()
+        fp = hashlib.sha256(
+            "\n".join(sorted(str(b) for b in blocked))
+            .encode("utf-8")).hexdigest()[:16]
+    except (AttributeError, TypeError, ValueError, RuntimeError,
+            OSError, ImportError):
+        _log.debug("item_list blocked fingerprint failed", exc_info=True)
+        fp = ""
+    _BLOCKED_FP_CACHE = (now, fp)
+    return fp
+
+
+def _marks_version(_app) -> tuple:
+    """收藏/已看版本：marks.json 的 (mtime_ns, size)。每次收藏/
+    已看变更都原子落盘，版本随之变化，星标不再被列表缓存冻结；
+    文件不存在（从未标记）为 (0, 0)。"""
+    try:
+        st = os.stat(_app.marksmod._STATE)
+        return (st.st_mtime_ns, st.st_size)
+    except FileNotFoundError:
+        return (0, 0)
+    except (AttributeError, TypeError, ValueError, OSError):
+        _log.debug("item_list marks version failed", exc_info=True)
+        return (0, 0)
 
 
 def _item_list_key(request, raw: bytes):
     try:
         from viewer_acl import _viewer_ctx
         user = _viewer_ctx(request).user or {}
+        # viewer scope 保留到人（guid+管理员标记），防 ACL 串号；
+        # 未知身份统一一档（只看默认开关，与具体是谁无关）。
         viewer = (str(user.get("guid") or ""), bool(user.get("is_admin"))) \
             if user.get("known") else ("unknown", False)
     except (AttributeError, TypeError, ValueError, KeyError):
         _log.debug("item_list key viewer failed", exc_info=True)
         viewer = ("unknown", False)
     try:
-        client = str(_client_of(request))
+        client = _client_key(_client_of(request))
     except (AttributeError, TypeError, ValueError):
-        client = ""
-    # 配置代际 + 标题池代际入键：改源/改配置/入库后旧缓存自动失效，
+        _log.debug("item_list key client failed", exc_info=True)
+        client = ("str", "")
+    # 配置代际 + 标题池代际 + sources/blocked/marks 指纹入键：
+    # 改源/改配置/入库/源失效/收藏变更后旧缓存自动失效，
     # 不会把改之前的列表继续喂给用户（也防跨场景串结果）。
     try:
         import app as _app
-        _srcs = tuple((x.get("id"), x.get("api"), bool(x.get("enabled")))
-                      for x in (_app.config.all_sources() or [])
-                      if isinstance(x, dict))
-        gen = (getattr(_app.config, "revision", None),
+        cfg = _app.config
+        # 手动改 config.json 靠 maybe_reload 发现（内部 1s 节流
+        # stat）；不调它 revision 永远不变、指纹复用会喂旧列表。
+        maybe_reload = getattr(cfg, "maybe_reload", None)
+        if callable(maybe_reload):
+            maybe_reload()
+        gen = (getattr(cfg, "revision", None),
                getattr(_app.store, "titles_version", None),
-               hashlib.sha256(repr(_srcs).encode()).hexdigest()[:12],
+               _sources_fingerprint(cfg),
+               _blocked_fingerprint(),
+               _marks_version(_app),
                id(getattr(_app, "t4_browser", None)), id(_app.store))
-    except (AttributeError, TypeError, ValueError, ImportError):
+    except (AttributeError, TypeError, ValueError, ImportError, OSError):
         _log.debug("item_list key gen failed", exc_info=True)
         gen = (None, None)
     return (request.method, viewer, client, gen,
-            hashlib.sha256(raw or b"").hexdigest())
+            _canonical_params_key(request.method, raw))
 
 
 _DBLIB_TMDB_INFLIGHT: set = set()
@@ -1152,24 +1458,104 @@ def _schedule_dblib_tmdb_fill(briefs: list[dict]) -> None:
                       name="dblib-tmdb-poster-fill")
 
 
-async def _item_list_leader(request, key, fut):
+def _item_list_classify(status, body) -> tuple[str, bool]:
+    """响应分级 (kind, cacheable)：normal/empty/error。
+    空 = code 0 且 data.list 为空（或 data 为空）；无 list 字段
+    的正常 data 不误判为空。非 JSON 不缓存（形状未知不长期喂，
+    等待者走重试各自计算，与旧行为一致）。"""
+    if not isinstance(body, (bytes, bytearray)) or not body:
+        return "error", False
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        _log.debug("item_list classify non-json status=%s", status)
+        return "error", False
+    if status != 200:
+        return "error", True
+    if isinstance(payload, list):
+        return ("empty" if not payload else "normal"), True
+    if not isinstance(payload, dict):
+        return "error", False
+    if payload.get("code", 0) not in (0, "0", None):
+        return "error", True
+    data = payload.get("data")
+    if data is None or data == []:
+        return "empty", True
+    if isinstance(data, dict):
+        rows = data.get("list")
+        if isinstance(rows, list) and not rows:
+            return "empty", True
+        if rows is None and data.get("total") == 0:
+            return "empty", True
+    return "normal", True
+
+
+def _item_list_ttl(kind: str) -> float:
+    if kind == "empty":
+        return _ITEM_LIST_EMPTY_TTL_S
+    if kind == "error":
+        return _ITEM_LIST_ERROR_TTL_S
+    return _ITEM_LIST_TTL_S
+
+
+def _item_list_cache_put(key, body: bytes, kind: str, status: int):
+    _ITEM_LIST_CACHE[key] = (time.monotonic(), body, kind, status)
+    while (len(_ITEM_LIST_CACHE) > _ITEM_LIST_CACHE_MAX
+           or sum(len(v[1]) for v in _ITEM_LIST_CACHE.values())
+           > _ITEM_LIST_CACHE_MAX_BYTES):
+        _ITEM_LIST_CACHE.pop(next(iter(_ITEM_LIST_CACHE)), None)
+
+
+def _item_list_note_refresh_fail(key):
+    """SWR 刷新失败冷却登记（有界，淘汰最旧）。"""
+    _ITEM_LIST_REFRESH_FAIL[key] = time.monotonic()
+    while len(_ITEM_LIST_REFRESH_FAIL) > 512:
+        _ITEM_LIST_REFRESH_FAIL.pop(
+            next(iter(_ITEM_LIST_REFRESH_FAIL)), None)
+
+
+def _item_list_refresh_cooling(key) -> bool:
+    ts = _ITEM_LIST_REFRESH_FAIL.get(key)
+    if ts is None:
+        return False
+    if time.monotonic() - ts < _ITEM_LIST_REFRESH_FAIL_COOLDOWN_S:
+        return True
+    _ITEM_LIST_REFRESH_FAIL.pop(key, None)
+    return False
+
+
+async def _item_list_leader(request, key, fut, refresh: bool = False):
     """leader 计算：回填缓存并唤醒等待者。独立成 task 才能在
-    客户端断开且无等待者时被取消，不再白烧源站/循环。"""
+    客户端断开且无等待者时被取消，不再白烧源站/循环。
+    refresh=True 是 SWR 后台刷新：结果为错误/空时不覆盖旧的
+    正常结果，记失败冷却防连续打源；前台计算按分级 TTL 回填。"""
     try:
         resp = await _item_list_impl_inner(request)
+        status = getattr(resp, "status_code", 0) or 0
         body = getattr(resp, "body", None)
-        cacheable = (getattr(resp, "status_code", 0) == 200
-                     and isinstance(body, (bytes, bytearray)) and body)
+        kind, cacheable = _item_list_classify(status, body)
+        if cacheable and len(body) <= _ITEM_LIST_CACHE_MAX_BYTES:
+            old = _ITEM_LIST_CACHE.get(key)
+            old_normal = bool(old) and (len(old) < 3 or old[2] == "normal")
+            if refresh and kind != "normal" and old_normal:
+                _item_list_note_refresh_fail(key)
+            else:
+                _item_list_cache_put(key, bytes(body), kind, status)
+                if kind == "normal":
+                    _ITEM_LIST_REFRESH_FAIL.pop(key, None)
+                elif refresh:
+                    _item_list_note_refresh_fail(key)
+        elif refresh:
+            _item_list_note_refresh_fail(key)
         if cacheable:
-            _ITEM_LIST_CACHE[key] = (time.monotonic(), bytes(body))
-            while len(_ITEM_LIST_CACHE) > _ITEM_LIST_CACHE_MAX:
-                _ITEM_LIST_CACHE.pop(next(iter(_ITEM_LIST_CACHE)), None)
             if not fut.done():
-                fut.set_result(bytes(body))
+                fut.set_result((status, bytes(body)))
         elif not fut.done():
             fut.set_exception(RuntimeError("item_list not cacheable"))
         return resp
     except BaseException as exc:
+        if refresh:
+            _item_list_note_refresh_fail(key)
         if not fut.done():
             fut.set_exception(exc if isinstance(exc, Exception)
                               else RuntimeError("item_list leader cancelled"))
@@ -1178,13 +1564,20 @@ async def _item_list_leader(request, key, fut):
         _ITEM_LIST_INFLIGHT.pop(key, None)
 
 
-def _item_list_start_leader(request, key):
+def _item_list_start_leader(request, key, refresh: bool = False):
     loop = asyncio.get_running_loop()
     fut = loop.create_future()
     fut.add_done_callback(
         lambda f: None if f.cancelled() else f.exception())
     _ITEM_LIST_INFLIGHT[key] = fut
-    task = loop.create_task(_item_list_leader(request, key, fut))
+
+    async def _run_leader():
+        # SWR/前台 leader 计算计入前台闸门：响应返回或客户端断开后
+        # leader 仍在打源时，后台不应误判空闲同步 burst。
+        with _foreground.swr_leader():
+            return await _item_list_leader(request, key, fut, refresh)
+
+    task = loop.create_task(_run_leader())
     # SWR 后台刷新无人 await：取走异常防 never-retrieved 刷日志。
     task.add_done_callback(
         lambda t: None if t.cancelled() else t.exception())
@@ -1205,29 +1598,39 @@ async def item_list_impl(request: Request):
     now = time.monotonic()
     hit = _ITEM_LIST_CACHE.get(key)
     if hit:
+        kind = hit[2] if len(hit) > 2 else "normal"
+        status = hit[3] if len(hit) > 3 else 200
         age = now - hit[0]
-        if age < _ITEM_LIST_TTL_S:
+        ttl = _item_list_ttl(kind)
+        if age < ttl:
             _ITEM_LIST_CACHE[key] = _ITEM_LIST_CACHE.pop(key)
-            return Response(content=hit[1], status_code=200,
+            return Response(content=hit[1], status_code=status,
                             media_type="application/json")
-        if age < _ITEM_LIST_TTL_S * 2:
-            # SWR：先回旧结果，后台单飞刷新（无在途 leader 才起）。
-            if key not in _ITEM_LIST_INFLIGHT:
-                _item_list_start_leader(request, key)
-            return Response(content=hit[1], status_code=200,
+        if kind == "normal" and age < ttl + _ITEM_LIST_TTL_S:
+            # SWR：先回旧结果，后台单飞刷新（无在途 leader 且
+            # 不在刷新失败冷却内才起，防失败时连续打源）。
+            if key not in _ITEM_LIST_INFLIGHT \
+                    and not _item_list_refresh_cooling(key):
+                _item_list_start_leader(request, key, refresh=True)
+            return Response(content=hit[1], status_code=status,
                             media_type="application/json")
+        # 空/错误短 TTL 已过、或正常结果超 stale 窗口：前台重算。
+        _ITEM_LIST_CACHE.pop(key, None)
     fut = _ITEM_LIST_INFLIGHT.get(key)
     if fut is not None and not fut.done():
         _ITEM_LIST_WAITERS[key] = _ITEM_LIST_WAITERS.get(key, 0) + 1
         try:
-            body = await asyncio.shield(fut)
-            return Response(content=body, status_code=200,
+            status, body = await asyncio.shield(fut)
+            return Response(content=body, status_code=status,
                             media_type="application/json")
         except (RuntimeError, ValueError, OSError):
             _log.debug("item_list leader failed, retry", exc_info=True)
         finally:
-            _ITEM_LIST_WAITERS[key] = max(
-                0, _ITEM_LIST_WAITERS.get(key, 1) - 1)
+            _left = _ITEM_LIST_WAITERS.get(key, 1) - 1
+            if _left > 0:
+                _ITEM_LIST_WAITERS[key] = _left
+            else:
+                _ITEM_LIST_WAITERS.pop(key, None)
     fut, task = _item_list_start_leader(request, key)
     # 断开取消：leader 客户端已断开且无其他等待者时取消计算；
     # 有等待者则照常算完喂等待者。轮询 is_disconnected 有界。
@@ -2079,6 +2482,15 @@ async def t4_resource_impl(token: str, request: Request):
     return await t4_media.resource_response(ext_client(request), token, request)
 
 
+
+async def _attach_related_async(data: dict, brief: dict) -> None:
+    """详情关联作品（异步）：打分在 play_proxy 里进 to_thread，
+    万级标题池不阻塞事件循环。经 play_proxy 直引（app 未再导出
+    异步版，_AppProxy 解析不到）；同步版 _attach_related 保留兼容。"""
+    from play_proxy import _attach_related_async as _impl
+    await _impl(data, brief)
+
+
 async def item_detail_impl(guid: str, request: Request):
     # —— 库可见权限 ——：guid 本身就是某虚拟库（库根/T4 节点等）时，无权打开
     # 按不存在处理（与 mdb/<guid> 的 -6 一致）。标题 guid 在此不受影响
@@ -2351,7 +2763,7 @@ async def item_detail_impl(guid: str, request: Request):
             # 详情接口也不能把用户卡在海报墙：后台搜源 + 极短窗口，超时先返回
             # 可播骨架（play/info/stream/preset 会在播放页内继续等待同一任务）。
             fut = start_resolve_chart(guid)
-            _PENDING_MEDIA_CHART[media_guid(guid)] = guid
+            _pending_chart_put(media_guid(guid), guid)
             if fut is not None:
                 try:
                     await asyncio.wait_for(asyncio.shield(fut), timeout=_CHART_DETAIL_WAIT)
@@ -2377,7 +2789,7 @@ async def item_detail_impl(guid: str, request: Request):
                 data["vote_average"] = str(meta["rating"])
             if meta.get("desc") and not data.get("overview"):
                 data["overview"] = meta["desc"]
-            _attach_related(data, bound)
+            await _attach_related_async(data, bound)
             return JSONResponse({"code": 0, "msg": "",
                                  "data": clientmod.normalize_detail(data, client)})
         # 未绑定资源站标题的榜单条目：唯一归属就是榜单库本身。
@@ -2583,7 +2995,7 @@ async def item_detail_impl(guid: str, request: Request):
         except (asyncio.TimeoutError, ValueError, TypeError, OSError):
             _log.debug("tmdb detail enrichment skipped", exc_info=True)
     _apply_marks(data)
-    _attach_related(data, brief)
+    await _attach_related_async(data, brief)
     return JSONResponse({"code": 0, "msg": "",
                          "data": clientmod.normalize_detail(data, client)})
 
@@ -2667,6 +3079,8 @@ async def episode_list_impl(guid: str, request: Request):
             for i, fpath in enumerate(files):
                 eg = _xlib_ep_guid(show_g, i)
                 _XLIB_EP_MAP[eg] = (show_g, i)
+                while len(_XLIB_EP_MAP) > 20000:
+                    _XLIB_EP_MAP.pop(next(iter(_XLIB_EP_MAP)), None)
                 # 同步登记播放 media_guid，供 App/TV 的 /media/range 入口反查
                 _xlib_register_media(eg, show_g, i)
                 base = os.path.splitext(os.path.basename(fpath))[0]

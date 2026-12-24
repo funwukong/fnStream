@@ -245,6 +245,10 @@ class LoginAttemptLimiter:
         return rem > 0, rem
 
     def record_failure(self, ip: str, candidate: str) -> None:
+        # 空令牌不可能校验通过，计入失败只会把会话失效等正常被拒
+        # 累积成 IP 锁定（issue #28），对防爆破无作用：不计数。
+        if not (candidate or "").strip():
+            return
         now = self._now()
         with self._lock:
             ipk, tokk = self.ip_key(ip), self.token_key(candidate)

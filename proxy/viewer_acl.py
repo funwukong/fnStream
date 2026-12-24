@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import inspect
 import re
 import time
 
@@ -181,23 +182,28 @@ class _ViewerCtx:
       现一次 ``config.all_sources()`` 建成 ``{guid: sid}`` 表，查表 O(1)；
     - ``xlib`` 反查表同样懒建一次（公开构建下恒空）；
     - 每键判定结果按 key/guid 记 memo：同一请求内同一库只走一次
-      ``vlibs.account_can_see``（该函数本身也已改为单次深拷贝快照）。
+      ``vlibs.account_can_see``；
+    - ``vlibs.ViewerContext`` 配置快照每请求懒建一份、整请求复用：
+      不同库键的判定经 ``account_can_see(..., _ctx=快照)`` 共享，
+      不再每键 read_many 一次。
 
     判定语义不重写：最终仍走 ``vlibs.account_can_see``（可打桩的既有
-    语义缝）与既有的键→guid→键往返校验；本对象只做缓存。
+    语义缝；打桩函数不接受 ``_ctx`` 时自动退回两参调用）与既有的
+    键→guid→键往返校验；本对象只做缓存。
     挂在 ``request.state._fnmedia_viewer_ctx`` 上复用（见 ``_viewer_ctx``）；
     无 ``request.state`` 的调用方每次新建，正确性不受影响。
     第 1、3 项组的新代码可直接拿本对象当每请求上下文（与 vlibs
     ``ViewerContext`` 快照同一形态：一次快照、整请求复用）。
     """
 
-    __slots__ = ("request", "_user", "_standalone_by_guid",
+    __slots__ = ("request", "_user", "_viewer", "_standalone_by_guid",
                  "_xlib_by_guid", "_key_memo",
                  "_lib_memo", "_vkey_memo")
 
     def __init__(self, request):
         self.request = request
         self._user = None
+        self._viewer = None
         self._standalone_by_guid = None
         self._xlib_by_guid = None
         self._key_memo = {}
@@ -215,6 +221,30 @@ class _ViewerCtx:
                 self._user = {"known": False, "guid": "", "name": "",
                               "is_admin": False, "token": ""}
         return self._user
+
+    @property
+    def viewer(self):
+        """vlibs 配置快照（每请求懒建一份，整请求复用）。"""
+        if self._viewer is None:
+            self._viewer = vlibsmod.ViewerContext.for_user(self.user)
+        return self._viewer
+
+    def _can_see(self, key):
+        """经 account_can_see 判定，复用本请求快照。
+
+        打桩替换的 account_can_see 若不接受 _ctx 参数，退回两参
+        调用（既有语义缝不破），且不白建快照。
+        """
+        fn = vlibsmod.account_can_see
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "_ctx" in params or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD
+                for p in params.values()):
+            return fn(self.user, key, _ctx=self.viewer)
+        return fn(self.user, key)
 
     def _standalone_map(self):
         """库 guid → source_id（一次全源扫描建成）。
@@ -317,7 +347,7 @@ class _ViewerCtx:
         if guid in self._lib_memo:
             return self._lib_memo[guid]
         key = self.vkey_for_guid(guid)
-        ok = True if not key else vlibsmod.account_can_see(self.user, key)
+        ok = True if not key else self._can_see(key)
         self._lib_memo[guid] = ok
         return ok
 

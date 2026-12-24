@@ -25,12 +25,19 @@ _WATCH: dict = {"thread": None, "stop": False, "trims": 0, "last_used": 0,
                 "errors": 0}
 
 
+_MEMINFO_MB = None
+
+
 def _meminfo_mb() -> int:
+    global _MEMINFO_MB
+    if _MEMINFO_MB is not None:
+        return _MEMINFO_MB
     try:
         with open("/proc/meminfo", encoding="ascii") as f:
             for line in f:
                 if line.startswith("MemTotal:"):
-                    return int(line.split()[1]) // 1024
+                    _MEMINFO_MB = int(line.split()[1]) // 1024
+                    return _MEMINFO_MB
     except (OSError, ValueError, IndexError):
         _log.debug("meminfo read failed", exc_info=True)
     return 0

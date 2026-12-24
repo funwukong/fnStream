@@ -83,10 +83,54 @@ async def ext_config_restore(request: Request):
     return {"code": 0 if data.get("ok") else 400, "msg": "", "data": data}
 
 
+def _clear_runtime_caches() -> dict:
+    """reset 统一清理（第 11 项）：聚合搜索/海量库/item 列表/
+    mediadb 列表四处运行缓存一并失效，避免重置后旧源结果经
+    SWR/短缓存继续出墙。只清可重建缓存，不动历史/收藏/标题池。
+    直播缓存由 zhibo.reset_subscriptions 自清（订阅重置路径）。
+    单项失败不拖垮其余项，逐项记日志并在返回值里标明。"""
+    done: dict = {}
+    try:
+        from app import _agg_cache_clear
+        _agg_cache_clear()
+        done["agg"] = True
+    except (ImportError, AttributeError, RuntimeError, TypeError,
+            ValueError):
+        _log.debug("reset agg cache clear failed", exc_info=True)
+        done["agg"] = False
+    try:
+        catalog.reset()
+        done["catalog"] = True
+    except (AttributeError, RuntimeError, TypeError, ValueError,
+            OSError):
+        _log.debug("reset catalog cache failed", exc_info=True)
+        done["catalog"] = False
+    try:
+        import item_routes as _item_routes
+        _item_routes._ITEM_LIST_CACHE.clear()
+        done["item"] = True
+    except (ImportError, AttributeError, RuntimeError, TypeError,
+            ValueError):
+        _log.debug("reset item cache clear failed", exc_info=True)
+        done["item"] = False
+    try:
+        import mediadb_list as _mediadb_list
+        _mediadb_list._invalidate_mediadb_list_cache()
+        done["mediadb"] = True
+    except (ImportError, AttributeError, RuntimeError, TypeError,
+            ValueError):
+        _log.debug("reset mediadb cache clear failed", exc_info=True)
+        done["mediadb"] = False
+    return done
+
+
 @router.post("/v/api/ext/config/reset")
 async def ext_reset_config():
-    """一键重置：清空所有设置与资源站列表（内置源可用「恢复内置」找回）。"""
-    from app import app, config  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
+    """一键重置：清空所有设置与资源站列表（内置源可用「恢复内置」找回）。
+
+    重置后统一清运行缓存（第 11 项，含 catalog.reset）：旧设置/
+    旧源的分类路由与列表缓存不残留，路由后台按内置源重建。"""
+    from app import _schedule_routes_refresh, app, config  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
     try:
         ok, msg = await asyncio.to_thread(config.reset_all)
     except Exception as exc:  # noqa: BLE001
@@ -94,7 +138,13 @@ async def ext_reset_config():
         return JSONResponse({"code": 500, "msg": str(exc)[:200]})
     if not ok:
         return JSONResponse({"code": 500, "msg": msg})
-    return JSONResponse({"code": 0, "msg": "", "data": {"reset": True}})
+    caches = _clear_runtime_caches()
+    try:
+        _schedule_routes_refresh()
+    except (AttributeError, RuntimeError, TypeError, ValueError):
+        _log.debug("config reset routes refresh failed", exc_info=True)
+    return JSONResponse({"code": 0, "msg": "",
+                         "data": {"reset": True, "caches": caches}})
 
 
 def _reset_subscriptions_sync(config) -> dict:
@@ -106,12 +156,19 @@ def _reset_subscriptions_sync(config) -> dict:
     在重置后原样恢复，state/dblib 文件不动。
     """
     detail: dict = {}
-    dblib_rows = [dict(s) for s in config.all_sources()
+    before_sources = config.all_sources()
+    dblib_rows = [dict(s) for s in before_sources
                   if str(s.get("kind") or "") == "dblib"]
     ok, msg = config.reset_subscriptions()
     if not ok:
         raise RuntimeError(msg or "config reset failed")
     detail["dblib_kept"] = len(dblib_rows)
+    # 被删源集合 = 重置前源 id - 重置后保留 id（内置 + .db）；
+    # 其 store briefs 在下方统一清（第 11 项）。
+    kept_ids = {str(s.get("id") or "") for s in config.all_sources()}
+    deleted_ids = {str(s.get("id") or "") for s in before_sources} \
+        - kept_ids - {""}
+    detail["sources_removed"] = len(deleted_ids)
     # 插件注册表/脚本/订阅记录（idj+guoapp 本体）。优先用模块
     # 自带 reset 接口；没有时按旧实现同口径清其状态文件（注册表
     # 置空+孤儿脚本清理+订阅/健康记录置空、guoapp 目录与未装
@@ -173,6 +230,24 @@ def _reset_subscriptions_sync(config) -> dict:
             TypeError, ValueError):
         _log.debug("reset cms subscriptions failed", exc_info=True)
         detail["cms_subscriptions"] = {"error": "清理失败，见日志"}
+    # 被删源的 store briefs 一并清（第 11 项）：不清则旧源影片
+    # 仍经标题池出搜索/详情/播放，聚合 brief 里的被删源线路
+    # 同样剥掉。直播订阅已清，provider=zhibo 的频道 brief 同清
+    # （内置直播源行保留，频道数据已随 zhibo 重置失效）。
+    # 历史/收藏记录不动，重新订阅后同 guid 自然接回进度。
+    try:
+        from store import store as _store
+        purge_ids = set(deleted_ids) | {"zhibo"}
+        fn = getattr(_store, "forget_providers", None)
+        if callable(fn):
+            detail["store_briefs_removed"] = fn(purge_ids)
+        else:
+            detail["store_briefs_removed"] = sum(
+                _store.forget_provider(pid) for pid in purge_ids)
+    except (ImportError, OSError, RuntimeError, AttributeError,
+            TypeError, ValueError):
+        _log.debug("reset store briefs failed", exc_info=True)
+        detail["store_briefs_removed"] = {"error": "清理失败，见日志"}
     return detail
 
 
@@ -181,8 +256,7 @@ async def ext_reset_subscriptions(request: Request):
     """一键重置订阅数据：只清订阅/插件/独立库/直播订阅，保留管理
     令牌、账号授权、TMDB Key、去广告订阅与用户上传的 .db 独立库。
     须带 confirm=true（管理台二次确认后发送），防误触。"""
-    from app import (_agg_cache_clear, _schedule_routes_refresh,
-                     config)  # noqa: E402
+    from app import _schedule_routes_refresh, config  # noqa: E402
     try:
         body = await request.json()
     except (ValueError, RuntimeError):
@@ -194,11 +268,9 @@ async def ext_reset_subscriptions(request: Request):
     try:
         detail = await asyncio.to_thread(
             _reset_subscriptions_sync, config)
-        try:
-            _agg_cache_clear()
-            catalog.reset()
-        except (AttributeError, RuntimeError, TypeError, ValueError):
-            _log.debug("reset catalog cache failed", exc_info=True)
+        # agg/catalog/item/mediadb 统一清（第 11 项）；直播缓存
+        # 已在 sync 内由 zhibo.reset_subscriptions 自清。
+        detail["caches"] = _clear_runtime_caches()
         _schedule_routes_refresh()
     except Exception as exc:  # noqa: BLE001
         _log.debug("reset subscriptions failed", exc_info=True)
@@ -211,6 +283,7 @@ async def ext_reset_subscriptions(request: Request):
 _CONFIG_ECHO_KEYS = (
     "cache_budget_profile", "agg_cache_mb", "playlist_cache_mb",
     "hls_reg_cache_mb", "poster_cache_mb", "poster_disk_cache_mb",
+    "allow_private_sources", "private_source_hosts",
 )
 
 
@@ -247,6 +320,7 @@ async def ext_set_config(request: Request):
         "browse_probe",  # 浏览时探活开关（默认开，关掉恢复旧行为）
         "poster_speed_badge",  # 海报速度角标开关（默认开）
         "seg_direct_enabled", "seg_direct_hosts",  # 分片 CDN 直连绕行
+        "allow_private_sources", "private_source_hosts",  # 局域网自建源白名单
         "skip_intro_enabled", "skip_intro_seconds",  # 跳过片头（默认关/0）
         "skip_outro_enabled", "skip_outro_seconds",  # 跳过片尾（默认关/0）
         "main_ready_budget",  # 慢线起播预算（秒），实时读取，改后即时生效
@@ -426,6 +500,23 @@ async def ext_set_config(request: Request):
             if _h and "/" not in _h and _h not in _hosts:
                 _hosts.append(_h[:120])
         patch["seg_direct_hosts"] = _hosts[:64]
+    if "allow_private_sources" in patch:
+        patch["allow_private_sources"] = bool(
+            patch["allow_private_sources"])
+    if "private_source_hosts" in patch:
+        # 私网白名单条目：主机名/IP/CIDR（CIDR 含 /，与 seg_direct
+        # 不同不能滤掉）；带协议/路径/空白的条目丢弃，封顶 64。
+        _raw = patch["private_source_hosts"]
+        if isinstance(_raw, str):
+            _raw = _raw.replace("\n", ",").split(",")
+        _hosts = []
+        for _it in (_raw or []):
+            _h = str(_it or "").strip().lower()
+            _h = _h.removeprefix("*.").lstrip(".")
+            if (_h and "://" not in _h and " " not in _h
+                    and _h.count("/") <= 1 and _h not in _hosts):
+                _hosts.append(_h[:120])
+        patch["private_source_hosts"] = _hosts[:64]
     if "cache_budget_profile" in patch:
         # 只允许三档；非法值回落 standard（保持旧版容量，不会突然缩水）
         _profile = str(patch["cache_budget_profile"] or "").strip().lower()
@@ -583,6 +674,25 @@ async def ext_set_config(request: Request):
     return {"code": 0, "msg": "saved", "ignored_keys": _ignored}
 
 
+def _probe_subscription_proxy(px: str) -> tuple[bool, str]:
+    """同步探测订阅代理连通性（调用方经 asyncio.to_thread 移出 loop）。
+
+    同步 httpx.Client 最长阻塞 12s：原先直接在 async 路由里跑，探测
+    期间整个事件循环停摆（播放/搜索全卡）。探测目标是固定官方域名，
+    严格校验 TLS：代理重签证书时明确报 TLS 失败而不是误报连通。
+    """
+    try:
+        with httpx.Client(trust_env=False, verify=True, timeout=12,
+                          proxy=px) as cli:
+            rr = cli.get("https://www.gstatic.com/generate_204")
+            return rr.status_code in (200, 204), f"HTTP {rr.status_code}"
+    except Exception as exc:  # noqa: BLE001
+        _log.debug("ext_set_subscription_proxy failed", exc_info=True)
+        if "certificate" in str(exc).lower() or "ssl" in str(exc).lower():
+            return False, "TLS 校验失败：代理可能重签了证书，未按连通处理"
+        return False, f"{type(exc).__name__}: {str(exc)[:100]}"
+
+
 @router.post("/v/api/ext/subscription-proxy")
 async def ext_set_subscription_proxy(request: Request):
     """设置/清空「仅拉取订阅资源」的代理（订阅配置/spider jar/DRPY脚本）。
@@ -600,21 +710,9 @@ async def ext_set_subscription_proxy(request: Request):
     test_ok, test_msg = False, ""
     import subfetch
     if px:
-        try:
-            import httpx as _httpx
-            # 探测目标是固定官方域名，严格校验 TLS：代理重签证书时
-            # 明确报 TLS 失败而不是误报连通。失败也保存、仅提示。
-            with _httpx.Client(trust_env=False, verify=True, timeout=12,
-                               proxy=px) as cli:
-                rr = cli.get("https://www.gstatic.com/generate_204")
-                test_ok = rr.status_code in (200, 204)
-                test_msg = f"HTTP {rr.status_code}"
-        except Exception as exc:  # noqa: BLE001
-            _log.debug("ext_set_subscription_proxy failed", exc_info=True)
-            if "certificate" in str(exc).lower() or "ssl" in str(exc).lower():
-                test_msg = "TLS 校验失败：代理可能重签了证书，未按连通处理"
-            else:
-                test_msg = f"{type(exc).__name__}: {str(exc)[:100]}"
+        # 同步探测移出事件循环（最长 12s）；失败也保存、仅提示。
+        test_ok, test_msg = await asyncio.to_thread(
+            _probe_subscription_proxy, px)
     return {"code": 0, "msg": "",
             "data": {"proxy": subfetch.subscription_proxy(),
                      "test_ok": (True if not px else test_ok),

@@ -62,7 +62,7 @@ def test_refresh_does_not_block_on_slow_routes(monkeypatch):
     import catalog
     import admin_api
 
-    async def _slow(self, _sources):
+    async def _slow(self, _sources, **_kw):
         import asyncio
         await asyncio.sleep(30)
         return {"categories": 999}

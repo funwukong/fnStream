@@ -114,6 +114,18 @@ def _real_ips(host: str) -> list[str]:
     return ips
 
 
+async def _real_ips_async(host: str) -> list[str]:
+    """_real_ips 的 async 入口：缓存命中直回，未命中同步 urlopen 移线程。
+
+    调用方是播放建连的 async connect_tcp：同步 DoH（最长 6s）原先
+    直接卡事件循环，期间全部请求停摆。
+    """
+    hit = _doh_cache.get(host)
+    if hit and time.time() - hit[0] < _DOH_TTL:
+        return hit[1]
+    return await asyncio.to_thread(_real_ips, host)
+
+
 def _patched_media_client() -> httpx.AsyncClient:
     """构造对 115 CDN 域名强制走真实 IP 建连的 httpx 客户端（仅 TCP 目标改写，
     URL/TLS SNI/Host 完全保留）。httpcore 支持注入自定义 network backend。"""
@@ -128,7 +140,7 @@ def _patched_media_client() -> httpx.AsyncClient:
             if _needs_realip(host):
                 ip = _ip_cache.get(host)
                 if ip is None:
-                    ips = _real_ips(host)
+                    ips = await _real_ips_async(host)
                     ip = ips[0] if ips else ""
                     _bounded_put(_ip_cache, host, ip)
                 if ip:
@@ -162,10 +174,17 @@ def cat_by_id(cat_id: str) -> Optional[dict]:
     return None
 
 
+_STATE_DIR_CACHE = None
+
+
 def _state_dir() -> str:
-    d = os.path.join(os.path.dirname(os.path.abspath(__file__)), "state", "xlib")
-    os.makedirs(d, exist_ok=True)
-    return d
+    global _STATE_DIR_CACHE
+    if _STATE_DIR_CACHE is None:
+        d = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                         "state", "xlib")
+        os.makedirs(d, exist_ok=True)
+        _STATE_DIR_CACHE = d
+    return _STATE_DIR_CACHE
 
 
 def _is_video(name: str) -> bool:

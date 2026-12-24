@@ -479,6 +479,14 @@ async def _hls_seg_inner(mg: str, request: Request):
     except Exception:
         _log.debug("hls_seg failed", exc_info=True)
         return Response("bad u", status_code=400)
+    # SSRF：任意构造 seg?u= 也须过私网判定（字面+DNS），在查缓存/
+    # 直连/流式/预取前拦截；白名单/fake-ip 口径见 netutil。
+    import netutil as _netutil
+    try:
+        await _netutil.validate_public_http_url_async(src_url)
+    except _netutil.BlockedUrlError:
+        _log.debug("hls_seg blocked url", exc_info=True)
+        return Response("blocked url", status_code=403)
     await _await_pending_chart(mg)
     picked = _pick_episode(mg, request)
     # P0-3：已知在线标题但打不开任一归属库时直接 -6（403）；未解析出

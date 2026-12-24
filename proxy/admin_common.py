@@ -67,8 +67,11 @@ async def _require_admin(request: Request):
     """校验失败必须抛出异常才能中止 FastAPI 的依赖解析。"""
     from app import config
     candidate = _admin_token_from_request(request)
+    # Sec-Fetch-Site 只拒显式 cross-site（issue #28/#21）：部分浏览器/
+    # 代理不带此头，硬性要求 same-origin 会让有效会话 cookie 用不上；
+    # cookie 本身 SameSite=strict，CSRF 防护不受影响。
     if not candidate and request.headers.get('x-fnmedia-ui') == '1' and \
-            request.headers.get('sec-fetch-site') == 'same-origin' and \
+            request.headers.get('sec-fetch-site') != 'cross-site' and \
             config.valid_admin_session(request.cookies.get(_SESSION_COOKIE, '')):
         return None
     ip = _admin_client_key(request)

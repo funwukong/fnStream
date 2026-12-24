@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -135,6 +136,10 @@ class _FakeUpstream:
 
 class HttpCorePathsTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        # 假上游在 127.0.0.1：走局域网自建源白名单开关（SSRF 拦截默认开）
+        _env = patch.dict(os.environ, {"FNM_ALLOW_PRIVATE_SOURCES": "1"})
+        _env.start()
+        self.addCleanup(_env.stop)
         self.fake = _FakeUpstream()
         self.addCleanup(self.fake.stop)
         self.upstream_down = False

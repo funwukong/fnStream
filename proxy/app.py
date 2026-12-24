@@ -309,8 +309,15 @@ from item_routes import (_ensure_resume_duration, _IDJ_DETAIL_FUT,
     _diag_record_canon_key,
     _vod_play_info_from_snapshot,
     _vod_play_info,
+    _ensure_title_detail,
+    _ensure_playable_detail,
+    _log_play_miss,
+    _normalize_line_index,
+    _pending_chart_put,
     _normalize_history_guid,
     _record_item_guid,
+    _resolve_play_guid,
+    _play_payload_guid,
     item_list_impl,
     search_list_impl,
     _load_t4_detail,
@@ -464,7 +471,13 @@ def b64d(s: str) -> str:
     return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4)).decode()
 
 
-app = FastAPI(lifespan=lifespan)
+try:
+    from fastjson import ORJSONResponse as _ORJSONResponse
+except ImportError:  # pragma: no cover
+    _ORJSONResponse = None
+app = FastAPI(lifespan=lifespan,
+              **({"default_response_class": _ORJSONResponse}
+                 if _ORJSONResponse is not None else {}))
 
 import logging
 from fnlog import get_logger, setup_logging

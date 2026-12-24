@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import threading
+from contextlib import contextmanager
 import time as _time
 from pathlib import Path
 
@@ -372,6 +373,14 @@ DEFAULTS = {
     "seg_direct_enabled": False,
     # 允许直连的 host 后缀白名单（如 "cdn.example.com"、"example.com" 命中子域）。
     "seg_direct_hosts": [],
+    # 海报/分片回源 SSRF 私网拦截的局域网自建源白名单（第 10 项）：
+    # 默认关，私网/回环/内网后缀地址一律不回源；自建源在局域网时
+    # 优先把其主机/IP/CIDR 列入 private_source_hosts 只放行列内目标，
+    # allow_private_sources=true 则全放行私网（口径宽，慎开）。
+    # 环境变量 FNM_ALLOW_PRIVATE_SOURCES=1 / FNM_PRIVATE_SOURCE_HOSTS
+    # 同效（见 netutil）。不涉及管理令牌。
+    "allow_private_sources": False,
+    "private_source_hosts": [],
     # 播放清单缓存 TTL（秒）：点播清单带 #EXT-X-ENDLIST、内容不可变，缓存可
     # 放长；直播清单必须短。分片 URL 多带时效签名，TTL 必须明显短于签名
     # 有效期——默认 600/120 与拆分前常量一致，实测后再按源调整。
@@ -719,6 +728,16 @@ class Config:
         # 配置代际：每次 load()/_persist() 成功后 +1。热路径上的派生值
         # （如 hls_race 的直连白名单 tuple）按它缓存，改配置立即失效。
         self._rev = 0
+        # 批量落盘（冻结根因⑤）：idj 订阅导入逐插件
+        # _register_in_config 各 persist 一次（fsync+备份轮换），
+        # 且全程持 _LOCK 跨 fsync 堵住所有配置读。batch_persist
+        # 内 _persist 只更新内存态，退出时合并落盘一次且不持
+        # _LOCK 跨 fsync（序号防旧快照后写覆盖新配置）。
+        self._batch_depth = 0
+        self._batch_dirty = False
+        self._persist_seq = 0
+        self._persist_written_seq = 0
+        self._persist_lock = threading.RLock()
         self.load()
 
 
@@ -1085,24 +1104,34 @@ class Config:
         - fsync 文件与父目录：断电后最新写入不丢。
         失败时抛错，调用方决定是否回滚；主配置与写前备份都还完好。
         """
-        _STATE.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            import fcntl
-        except ImportError:
-            # Windows：无 fcntl，退回仅进程内锁（_LOCK 已由调用方持有）。
-            self._persist_locked(cfg, backup=backup)
+        if getattr(self, "_batch_depth", 0) > 0:
+            # 批量模式：只更新内存态记脏，退出 batch 时合并落盘。
+            self._cfg = cfg
+            self._rev += 1
+            self._persist_seq += 1
+            self._batch_dirty = True
             return
-        lock_path = _STATE.with_suffix(".lock")
-        lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX)
-            self._persist_locked(cfg, backup=backup)
-        finally:
+        # 落盘串行门：staged flush（不持 _LOCK）与普通 persist
+        # （持 _LOCK）共用，避免两份快照交错写文件。
+        with self._persist_lock:
+            _STATE.parent.mkdir(parents=True, exist_ok=True)
             try:
-                fcntl.flock(lock_fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-            os.close(lock_fd)
+                import fcntl
+            except ImportError:
+                # Windows：无 fcntl，退回仅进程内锁。
+                self._persist_locked(cfg, backup=backup)
+                return
+            lock_path = _STATE.with_suffix(".lock")
+            lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                self._persist_locked(cfg, backup=backup)
+            finally:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                os.close(lock_fd)
 
     def _persist_locked(self, cfg: dict, backup: bool = True):
         # P0-6 写前备份：先把旧配置原样存一份，再写新文件。
@@ -1170,9 +1199,69 @@ class Config:
                 _log.debug("_persist dir fsync failed", exc_info=True)
         if backup and old_bytes is not None:
             _backup_bytes(old_bytes)
+        if getattr(self, "_staged_flush", False):
+            # staged 落盘：内存态/代际已在 _stage_cfg 时更新，
+            # 这里只补 mtime 与已写序号，不重复 bump。
+            self._mtime = _STATE.stat().st_mtime
+            self._persist_written_seq = max(
+                self._persist_written_seq,
+                getattr(self, "_staged_seq", 0))
+        else:
+            self._cfg = cfg
+            self._mtime = _STATE.stat().st_mtime
+            self._rev += 1
+            self._persist_seq += 1
+            self._persist_written_seq = self._persist_seq
+
+    def _stage_cfg(self, cfg: dict) -> int:
+        """内存态先行更新并取落盘序号（调用时须持 _LOCK）。
+
+        之后 _flush_staged 在 _LOCK 外 fsync：配置读不再被
+        fsync 堵住；并发更新序号更大，旧快照落盘时自动跳过，
+        不覆盖新配置。批量模式下只记脏不落盘。"""
         self._cfg = cfg
-        self._mtime = _STATE.stat().st_mtime
         self._rev += 1
+        self._persist_seq += 1
+        if getattr(self, "_batch_depth", 0) > 0:
+            self._batch_dirty = True
+        return self._persist_seq
+
+    def _flush_staged(self, seq: int, cfg: dict) -> None:
+        """_LOCK 外落盘 staged 快照（批量模式内为 no-op）。"""
+        if getattr(self, "_batch_depth", 0) > 0:
+            return
+        with self._persist_lock:
+            if seq <= self._persist_written_seq:
+                return  # 已有更新的快照落盘，旧快照不覆盖
+            self._staged_flush = True
+            self._staged_seq = seq
+            try:
+                # _persist 本体不取 _LOCK（文件锁+fsync），
+                # 批量检查已在上面排除。
+                self._persist(cfg)
+            finally:
+                self._staged_flush = False
+
+    @contextmanager
+    def batch_persist(self):
+        """批量导入合并落盘：区间内所有 _persist 只更新内存，
+        退出时合并 fsync 一次（不持 _LOCK 跨 fsync）。
+
+        嵌套可重入；区间内异常也落盘已更新的内存态（与逐个
+        persist 的已成功部分等价，不丢已导入插件注册）。"""
+        with _LOCK:
+            self._batch_depth = getattr(self, "_batch_depth", 0) + 1
+        try:
+            yield self
+        finally:
+            flush = None
+            with _LOCK:
+                self._batch_depth -= 1
+                if self._batch_depth == 0 and self._batch_dirty:
+                    self._batch_dirty = False
+                    flush = (self._persist_seq, self._cfg)
+            if flush is not None:
+                self._flush_staged(*flush)
 
     @property
     def revision(self) -> int:
@@ -1245,10 +1334,14 @@ class Config:
                 cfg["sources"].append(row)
                 existing.add(sid)
                 added.append(row.get("name") or sid)
-            if added or updated:
-                self._persist(cfg)
-            return {"candidates": len(sources), "added": len(added),
-                    "added_names": added, "updated": updated}
+            seq = self._stage_cfg(cfg) if (added or updated) else None
+            result = {"candidates": len(sources), "added": len(added),
+                      "added_names": added, "updated": updated}
+        # fsync 在 _LOCK 外（根因⑤）：导入大批 idj 源时配置读
+        # （鉴权/源列表热路径）不被落盘堵住；批量模式内合并。
+        if seq is not None:
+            self._flush_staged(seq, cfg)
+        return result
 
 
     # 移植上游 v0.2.69（CMS 源导入/导出：/v/api/ext/source/update 的后端）。

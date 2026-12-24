@@ -154,40 +154,184 @@ PROBE_CONCURRENCY = 3  # 建库探测并发下调（载入慢优化）：前台�
 # 内存工人 3：单源独立库交错 merged 缓存 TTL。页缓存本身 10 分钟，
 # merged 只取 60s：同一浏览会话内翻页直接切片，深翻不再每次从 0
 # 重建 O(offset) 合并；路由刷新/_updated 变化时立即失效，不靠 TTL。
-# 死源冷却（载入慢优化）：整轮探测零成功且失败>=阈值的源，下一轮
-# 直接跳过探测（保留旧路由，partial 口径），冷却指数退避 30min 起
-# 封顶 6h；任一成功清零。不删源、不停用，用户源原样保留。
+# 死源冷却（载入慢优化，fix7 修正判定口径）：
+# 整轮探测零成功、且 >=_DEAD_FAIL_MIN 个**不同 cat** 网络失败/
+# 请求超时，下一轮直接跳过探测（保留旧路由，partial 口径），
+# 冷却指数退避 30min 起封顶 6h；任一成功清零。不删源、不停用。
+# 旧口径按叶子失败次数累计：单 cat 首选+rescue 三叶全失败就
+# 凑满 4 次误冷整源；空结果（源有响应只是该类无内容）与网络
+# 失败混算；预算取消排队中未发出的探测也可能被误记。现在：
+# - 网络失败 / 请求超时 / 空结果 / 预算取消分开计数；
+# - 判定只看不同 cat 的网络失败∪超时（空/取消不触发冷却，
+#   取消多半是本轮预算/信号量排队，与源死活无关）；
+# - 冷却键带 api 指纹：改 api 后旧冷却自动失效（改源清冷却）；
+# - 手动刷新走 refresh_routes(manual=True) 或
+#   clear_dead_source_cooldown() 显式清（定时 force 不清，
+#   否则 6h 定时重建会把指数退避每轮清零）。
 _DEAD_SOURCE: dict[str, dict] = {}
+_DEAD_SOURCE_MAX = 2048
 _DEAD_FAIL_MIN = 4
 _DEAD_COOLDOWN_S = 1800.0
 _DEAD_COOLDOWN_CAP_S = 6 * 3600.0
+# probe 顺序轮转游标：每轮建库前移，尾部源不再永远排在
+# 150s 总时限之外被取消（防饿死，见 _rotate_probe_order）。
+_PROBE_ROTATION = 0
 
 
-def _dead_source_cooling(sid: str, now: float | None = None) -> bool:
-    ent = _DEAD_SOURCE.get(str(sid))
-    if not ent:
-        return False
+def _api_fingerprint(api) -> str:
+    """api 归一指纹：改地址即换指纹，旧冷却不跟随新地址。"""
+    norm = str(api or "").strip().rstrip("/").lower()
+    if not norm:
+        return ""
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:12]
+
+
+def _dead_source_key(sid: str, api=None) -> str:
+    return f"{sid}\x00{_api_fingerprint(api)}"
+
+
+def _dead_source_cooling(sid: str, now: float | None = None,
+                         api=None) -> bool:
+    """api 给定时只认该 api 指纹的冷却；不给则任一指纹命中
+    （旧调用/旧测试口径）。"""
     now = time.monotonic() if now is None else now
-    return now < ent.get("until", 0.0)
+    if api is not None:
+        ent = _DEAD_SOURCE.get(_dead_source_key(str(sid), api))
+        return bool(ent) and now < ent.get("until", 0.0)
+    prefix = f"{sid}\x00"
+    return any(k.startswith(prefix) and now < ent.get("until", 0.0)
+               for k, ent in _DEAD_SOURCE.items())
+
+
+def clear_dead_source_cooldown(sid: str | None = None,
+                               api=None) -> int:
+    """手动刷新/改源清冷却。sid=None 清全部；给 sid 清该源
+    全部指纹；再给 api 只清该指纹。返回清除条数。
+
+    集成点（本次文件范围外，见报告）：管理端手动刷新传
+    refresh_routes(..., manual=True)；改源保存后可直接调本函数。
+    """
+    if sid is None:
+        n = len(_DEAD_SOURCE)
+        _DEAD_SOURCE.clear()
+        return n
+    if api is not None:
+        return 1 if _DEAD_SOURCE.pop(
+            _dead_source_key(str(sid), api), None) else 0
+    prefix = f"{sid}\x00"
+    keys = [k for k in _DEAD_SOURCE if k.startswith(prefix)]
+    for k in keys:
+        _DEAD_SOURCE.pop(k, None)
+    return len(keys)
+
+
+def _dead_source_prune_stale(cms_sources: list[dict]) -> int:
+    """改源/删源/停用自动清：当前 CMS 源里不存在的 sid、或
+    api 指纹已变的条目直接丢弃（新 api 不背旧冷却）。"""
+    live = {str(s.get("id") or ""): _api_fingerprint(s.get("api"))
+            for s in cms_sources if isinstance(s, dict)}
+    stale = []
+    for key in _DEAD_SOURCE:
+        sid, _, fp = key.partition("\x00")
+        if live.get(sid) != fp:
+            stale.append(key)
+    for key in stale:
+        _DEAD_SOURCE.pop(key, None)
+    return len(stale)
+
+
+def _dead_round_record(api=None) -> dict:
+    """一轮探测的单源记账（probe_one 逐次填，整轮判定）。"""
+    return {"ok": 0, "net_cats": set(), "timeout_cats": set(),
+            "empty_cats": set(), "cancelled": 0, "api": api}
 
 
 def _dead_source_note_round(results: dict) -> None:
-    """results: sid -> [ok_count, fail_count]，整轮结束记账。"""
-    now = time.monotonic()
-    for sid, (ok, fail) in results.items():
-        sid = str(sid)
-        if ok > 0:
-            _DEAD_SOURCE.pop(sid, None)
-        elif fail >= _DEAD_FAIL_MIN:
-            ent = _DEAD_SOURCE.get(sid) or {"rounds": 0}
-            ent["rounds"] = int(ent.get("rounds") or 0) + 1
-            cooldown = min(_DEAD_COOLDOWN_CAP_S,
-                           _DEAD_COOLDOWN_S * (2 ** (ent["rounds"] - 1)))
-            ent["until"] = now + cooldown
-            _DEAD_SOURCE[sid] = ent
-            _log.info("catalog dead source cooldown %.0fs sid=%s rounds=%d",
-                      cooldown, sid, ent["rounds"])
+    """整轮结束记账。results: sid -> 记账 dict（新口径）或
+    [ok, fail]（旧口径，fail 按网络失败次数兼容判定）。
 
+    零成功条件保留：ok>0 直接清该源该指纹冷却。触发冷却须
+    不同 cat 的（网络失败∪超时）>= _DEAD_FAIL_MIN；空结果与
+    取消单独记入条目供诊断，不触发。
+    """
+    now = time.monotonic()
+    for sid, rec in results.items():
+        sid = str(sid)
+        if isinstance(rec, dict):
+            ok = int(rec.get("ok") or 0)
+            net = set(rec.get("net_cats") or ())
+            tmo = set(rec.get("timeout_cats") or ())
+            empty = set(rec.get("empty_cats") or ())
+            cancelled = int(rec.get("cancelled") or 0)
+            api = rec.get("api")
+            fail_cats = net | tmo
+            fail_n = len(fail_cats)
+        else:
+            ok, fail_n = int(rec[0]), int(rec[1])
+            net, tmo, empty, cancelled, api = set(), set(), set(), 0, None
+            fail_cats = set()
+        key = _dead_source_key(sid, api)
+        if ok > 0:
+            _DEAD_SOURCE.pop(key, None)
+            continue
+        if fail_n < _DEAD_FAIL_MIN:
+            continue
+        ent = _DEAD_SOURCE.get(key) or {"rounds": 0}
+        ent["rounds"] = int(ent.get("rounds") or 0) + 1
+        cooldown = min(_DEAD_COOLDOWN_CAP_S,
+                       _DEAD_COOLDOWN_S * (2 ** (ent["rounds"] - 1)))
+        ent.update({"until": now + cooldown, "sid": sid,
+                    "api_fp": _api_fingerprint(api),
+                    "net_cats": sorted(net), "timeout_cats": sorted(tmo),
+                    "empty_cats": sorted(empty),
+                    "cancelled": cancelled})
+        _DEAD_SOURCE.pop(key, None)
+        _DEAD_SOURCE[key] = ent
+        while len(_DEAD_SOURCE) > _DEAD_SOURCE_MAX:
+            _DEAD_SOURCE.pop(next(iter(_DEAD_SOURCE)), None)
+        _log.info("catalog dead source cooldown %.0fs sid=%s rounds=%d "
+                  "net_cats=%d timeout_cats=%d empty_cats=%d cancelled=%d",
+                  cooldown, sid, ent["rounds"], len(net), len(tmo),
+                  len(empty), cancelled)
+
+
+def _rotate_probe_order(order: list[tuple[str, str]],
+                        welfare_cats) -> list[tuple[str, str]]:
+    """probe 顺序：福利类优先组内/组外分别按源轮转交错。
+
+    旧顺序按源分组：排在前面的源占满信号量与 150s 总时限，
+    尾部源每轮都被预算取消、永远探不到（且取消曾被误记失败）。
+    现在每轮游标前移一位源序，组内按源 round-robin 交错
+    （每源先探一个 cat 再轮下一源），任一源的第一个 cat 都
+    能在总时限内轮到；福利优先口径不变。
+    """
+    global _PROBE_ROTATION
+    if len(order) <= 1:
+        return list(order)
+    welfare = set(welfare_cats or ())
+    out: list[tuple[str, str]] = []
+    for want_welfare in (True, False):
+        by_sid: dict[str, list[tuple[str, str]]] = {}
+        for key in order:
+            if (key[1] in welfare) == want_welfare:
+                by_sid.setdefault(key[0], []).append(key)
+        sids = list(by_sid)
+        if len(sids) > 1:
+            shift = _PROBE_ROTATION % len(sids)
+            sids = sids[shift:] + sids[:shift]
+        idx = 0
+        while True:
+            progressed = False
+            for sid in sids:
+                cats = by_sid[sid]
+                if idx < len(cats):
+                    out.append(cats[idx])
+                    progressed = True
+            if not progressed:
+                break
+            idx += 1
+    _PROBE_ROTATION += 1
+    return out
 
 STANDALONE_MERGED_TTL = 60.0
 # Retain only a bounded prefix per standalone scope. A deep request still
@@ -230,6 +374,210 @@ def _log_background_task(task: asyncio.Task) -> None:
     except Exception:
         _log.warning("catalog background task failed", exc_info=True)
 
+
+
+def _build_routes_tail(*, probed, derived_routes, synthetic_routes,
+                       fallbacks, classes_snap, old_routes, sources,
+                       standalone_sids, probe_partial, welfare_on,
+                       scope_key, route_signature, cms_route_signature):
+    """建库尾部纯计算（routes_for_scope + 旧路由保留 + 种子自愈）。
+
+    原实现全在事件循环同步跑：聚合每类扫一遍 probed 全表、每
+    独立源每类扫一遍该源分类表、旧路由保留判定每条扫一遍叶子
+    ——源数百时单轮尾部数十万次 dict 访问，周期性 lag ~450ms。
+    现预分组索引（probed 按类、叶子按 (源,类)、源叶子类集/
+    候选集、种子按类）把总复杂度降到 O(叶子+路由)，且整段由
+    调用方 asyncio.to_thread 执行，不占事件循环。判定口径与
+    原 routes_for_scope/_route_alive/保留/种子逻辑逐条一致，
+    含排序稳定性（分组保持原插入序）与日志。
+    返回 (new_routes, agg, leaf_counts, near_names,
+    route_signature, cms_signature)。
+    """
+    cats = list(dict.fromkeys(
+        CATS + (list(WELFARE_CATS) if welfare_on else [])))
+    src_ids = {str(s.get("id") or "") for s in sources}
+    sources_by_id: dict[str, dict] = {}
+    for s in sources:
+        sources_by_id.setdefault(str(s.get("id") or ""), s)
+    probed_by_cat: dict[str, list[dict]] = {}
+    for (cat, _sid), route in probed.items():
+        probed_by_cat.setdefault(cat, []).append(route)
+    derived_by_sid: dict[str, list[dict]] = {}
+    for r in derived_routes:
+        derived_by_sid.setdefault(str(r.get("source_id")), []).append(r)
+    classes_by_sid_cat: dict[tuple[str, str], list[dict]] = {}
+    cats_by_sid: dict[str, set] = {}
+    candidate_tids_by_sid: dict[str, set] = {}
+    leaf_counts: dict[str, int] = {}
+    # 候选叶子集只在旧路由里真有派生路由时才需要（route_alive
+    # 派生分支）；逐叶 _norm_cat 归一是尾部热点，无派生旧路由
+    # 时整段跳过。需要时按叶子名记忆化（同名叶子跨源大量重复）。
+    need_candidate = any(
+        r.get("derived") for routes in old_routes.values() for r in routes)
+    candidate_by_name: dict[str, bool] = {}
+    for sid, leaves in classes_snap.items():
+        sid_cats = cats_by_sid.setdefault(sid, set())
+        cand_tids = candidate_tids_by_sid.setdefault(sid, set())
+        for cl in leaves:
+            cat = cl.get("cat")
+            if cat:
+                classes_by_sid_cat.setdefault((sid, cat), []).append(cl)
+                sid_cats.add(cat)
+                leaf_counts[str(cat)] = leaf_counts.get(str(cat), 0) + 1
+            if need_candidate:
+                name = str(cl.get("type_name") or "")
+                is_cand = candidate_by_name.get(name)
+                if is_cand is None:
+                    is_cand = candidate_by_name[name] = \
+                        _ai_adult_candidate_priority(name) is not None
+                if is_cand:
+                    cand_tids.add(str(cl.get("type_id")))
+    # 种子路由按类预分组，顺序与原实现一致：_src_ids 集合序 ×
+    # 该源叶子序；只存 (sid, 叶子) 引用，需要时才物化前 20 条。
+    seed_by_cat: dict[str, list[tuple[str, dict]]] = {}
+    for sid in src_ids:
+        for cl in classes_snap.get(sid, []):
+            if cl.get("cat"):
+                seed_by_cat.setdefault(cl["cat"], []).append((sid, cl))
+
+    def routes_for_scope(scope: str) -> dict[str, list[dict]]:
+        out: dict[str, list[dict]] = {}
+        # 福利分类由 welfare_library_enabled 独立开关控制：
+        # 开关开 → 聚合与单源独立库都纳入 ADULT 池；开关关 → 一律不建。
+        for cat in cats:
+            if scope == AGG_SCOPE:
+                rs = list(probed_by_cat.get(cat) or [])
+                rs.sort(key=lambda r: -(r.get("pagecount") or 0))
+                if cat == AI_ADULT_CAT:
+                    # 显式 CMS → 合成 idj/guoapp → 派生 CMS，
+                    # 同 (源,叶子) 去重；福利关时 synthetic 为空、
+                    # 且 ai_adult 不在 cats 里，整库不建。
+                    rs = _merge_ai_adult_routes(
+                        rs + derived_routes, synthetic_routes)
+                # 聚合：首选最深的源，并附带其余可深翻源做回退
+                out[cat] = rs
+            else:
+                # 单源独立库：不依赖建库探测是否成功——直接纳入该类下
+                # 全部叶子（探测到页数的排前面，未探测到的用 MAX_PAGES
+                # 兜底），取页时并发抓取合并、天然容错慢/超时叶子。
+                by_id = {}
+                seed = []
+                hit = probed.get((cat, scope))
+                if hit:
+                    seed.append(hit)
+                seed.extend(fallbacks.get((scope, cat), []))
+                for r in seed:
+                    by_id[r["type_id"]] = r
+                for cl in classes_by_sid_cat.get((scope, cat), []):
+                    if cl["type_id"] not in by_id:
+                        by_id[cl["type_id"]] = {
+                            "source_id": scope,
+                            "type_id": cl["type_id"],
+                            "type_name": cl["type_name"],
+                            "pagecount": MAX_PAGES}
+                rs = list(by_id.values())
+                rs.sort(key=lambda r: -(r.get("pagecount") or 0))
+                if cat == AI_ADULT_CAT and derived_routes:
+                    # 单源独立库同样带该源的派生路由（排在显式
+                    # 叶子之后），否则聚合库有内容、独立库为空。
+                    rs = rs + [r for r in derived_by_sid.get(scope, [])
+                               if r["type_id"] not in by_id]
+                out[cat] = rs
+        return out
+
+    def route_alive(route: dict, cat: str) -> bool:
+        """旧路由的叶子是否还在分类表里（保留判定）。
+
+        派生路由的叶子归原库（adult/shortdrama/ai_comic），
+        分类表里没有 ai_adult 叶子——按候选叶子 type_id 还在
+        判定，否则派生路由一遇探测失败就被丢弃且无法自愈。
+        """
+        if cat == AI_ADULT_CAT and route.get("kind") == "idj":
+            # 合成路由无 CMS 分类表：源仍启用且仍是成人短剧
+            # 插件即保留（probe partial 不丢批）；停用/删除/
+            # 改成非成人则不保留，正常下架。健康冷却由动态
+            # 入选判定，落盘底稿保留不等于当前入选。
+            src = sources_by_id.get(str(route.get("source_id") or ""))
+            return bool(src and src.get("enabled", True)
+                        and _is_adult_shortdrama_source(src))
+        sid = str(route.get("source_id") or "")
+        if cat in cats_by_sid.get(sid, ()):
+            return True
+        if cat == AI_ADULT_CAT and route.get("derived"):
+            return str(route.get("type_id")) in \
+                candidate_tids_by_sid.get(sid, ())
+        return False
+
+    new_routes: dict[str, list[dict]] = {}
+    agg = routes_for_scope(AGG_SCOPE)
+    # 瞬时探测失败保留旧路由：红果引擎启动等高负载时刻触发的
+    # 重建里，某源分类页超时/空页会让整类（如 ai_adult）路由
+    # 被替换为空并落盘，前端显示「暂无可用分类」。旧路由的源
+    # 仍在启用列表且分类表里仍有该类叶子时保留旧路由；
+    # 源被停用/分类真消失时不保留，正常下架。
+    for cat, rs in agg.items():
+        if rs and probe_partial:
+            # probe 超时 partial：已探到的不丢，未探到的旧路由
+            # （源仍启用且分类叶子仍在）合并保留，不让一次超时
+            # 把 ai_adult 等库的路由整批缩水；下轮探通自然换新。
+            have_rs = {(str(r.get("source_id") or ""),
+                        str(r.get("type_id"))) for r in rs}
+            kept = [r for r in old_routes.get(scope_key(AGG_SCOPE, cat), [])
+                    if str(r.get("source_id") or "") in src_ids
+                    and (str(r.get("source_id") or ""),
+                         str(r.get("type_id"))) not in have_rs
+                    and route_alive(r, cat)]
+            if kept:
+                _log.info("catalog routes retained on probe "
+                          "partial: cat=%s kept=%d", cat, len(kept))
+                rs = (_merge_ai_adult_routes(
+                    rs + kept, synthetic_routes)
+                    if cat == AI_ADULT_CAT else rs + kept)
+        if not rs:
+            old = [r for r in old_routes.get(scope_key(AGG_SCOPE, cat), [])
+                   if str(r.get("source_id") or "") in src_ids
+                   and route_alive(r, cat)]
+            if old:
+                _log.info("catalog route retained on probe failure: "
+                          "cat=%s routes=%d", cat, len(old))
+                rs = old
+            else:
+                # 自愈：旧路由此前已被清空落盘时 retained 无从保留；
+                # 分类表里仍有该类叶子就用叶子种子路由（同单源独立
+                # 库策略），取页时容错慢叶子，库先恢复可用，
+                # 下轮探测成功后换真实页数路由。
+                seed = seed_by_cat.get(cat) or []
+                if seed:
+                    _log.info("catalog route seeded from classes: "
+                              "cat=%s routes=%d", cat, len(seed))
+                    rs = [{"source_id": sid, "type_id": cl["type_id"],
+                           "type_name": cl["type_name"],
+                           "pagecount": MAX_PAGES}
+                          for sid, cl in seed[:20]]
+        new_routes[scope_key(AGG_SCOPE, cat)] = rs
+    for sid in standalone_sids:
+        for cat, rs in routes_for_scope(sid).items():
+            if not rs and cat == AI_ADULT_CAT:
+                # 派生探测本轮失败时保留旧派生路由（候选叶子
+                # 还在），与聚合保留同口径，不整库闪空。
+                rs = [r for r in old_routes.get(scope_key(sid, cat), [])
+                      if r.get("derived") and route_alive(r, cat)]
+            if rs:
+                new_routes[scope_key(sid, cat)] = rs
+    near_names: list[str] | None = None
+    if welfare_on and not leaf_counts.get(AI_ADULT_CAT) \
+            and not new_routes.get(scope_key(AGG_SCOPE, AI_ADULT_CAT)):
+        # 先按叶子名去重再筛关键词：同名叶子跨源大量重复，
+        # 结果与逐叶扫描后取集合完全一致，扫描量降到唯一名数。
+        near_names = sorted(
+            name for name in {
+                str(cl.get("type_name") or "")
+                for leaves in classes_snap.values() for cl in leaves}
+            if any(k in name.lower()
+                   for k in ("ai", "成人", "擦边", "擦邊",
+                             "伦理", "情色")))
+    return (new_routes, agg, leaf_counts, near_names,
+            route_signature(sources), cms_route_signature(sources))
 
 
 class RouteRefreshMixin:
@@ -331,7 +679,10 @@ class RouteRefreshMixin:
         # 重探一轮，且短剧叶子因父类信息未落盘会永远判不一致）。
         _t0 = time.perf_counter()
         try:
-            fixed, dropped = revalidate_route_classes(classes, self._source_by_id)
+            # 逐叶子复算移出事件循环（_source_by_id 已走索引，
+            # 线程安全）；classes 是本轮独占的盘态 dict。
+            fixed, dropped = await asyncio.to_thread(
+                revalidate_route_classes, classes, self._source_by_id)
         except Exception:  # noqa: BLE001
             _log.debug("route state revalidate failed", exc_info=True)
             fixed = dropped = 0
@@ -366,25 +717,34 @@ class RouteRefreshMixin:
 
     async def _persist_route_state(self, sources: list[dict],
                                    generation: int | None = None) -> None:
-        # Snapshot under the lock, then write off the event loop. Route refreshes
-        # can contain hundreds of entries and should not block request handling.
+        # 锁内只取列表引用快照 + 序号，签名计算与逐叶子/路由
+        # dict 拷贝（数万条）连同写盘全在线程里，不占事件循环
+        # （原快照构建在 loop 内同步跑，是建库尾部 lag 一部分）。
         with self._lock:
             if generation is not None and generation != self._cache_generation:
                 return
-            signature = self._route_signature(sources)
             self._route_state_sequence += 1
             sequence = self._route_state_sequence
-            data = {"schema": CATALOG_SCHEMA_VERSION,
-                    "sequence": sequence,
-                    "signature": signature,
-                    "cms_signature": self._cms_route_signature(sources),
-                    "updated": self._updated,
-                    "classes": {k: [dict(item) for item in items]
-                                for k, items in self._classes.items()},
-                    "routes": {k: [dict(item) for item in items]
-                               for k, items in self._routes.items()}}
-        await asyncio.to_thread(self._write_route_state_if_current,
-                                data, generation, sequence)
+            classes_refs = {k: list(v) for k, v in self._classes.items()}
+            routes_refs = {k: list(v) for k, v in self._routes.items()}
+            updated = self._updated
+        await asyncio.to_thread(
+            self._build_and_write_route_state, sources, generation,
+            sequence, classes_refs, routes_refs, updated)
+
+    def _build_and_write_route_state(self, sources, generation, sequence,
+                                     classes_refs, routes_refs,
+                                     updated) -> None:
+        data = {"schema": CATALOG_SCHEMA_VERSION,
+                "sequence": sequence,
+                "signature": self._route_signature(sources),
+                "cms_signature": self._cms_route_signature(sources),
+                "updated": updated,
+                "classes": {k: [dict(item) for item in items]
+                            for k, items in classes_refs.items()},
+                "routes": {k: [dict(item) for item in items]
+                           for k, items in routes_refs.items()}}
+        self._write_route_state_if_current(data, generation, sequence)
 
     def _write_route_state_if_current(self, data: dict,
                                       generation: int | None,
@@ -398,7 +758,8 @@ class RouteRefreshMixin:
             self._write_route_state(data)
 
     async def refresh_routes(self, sources: list[dict],
-                             force: bool = False) -> dict[str, Any]:
+                             force: bool = False,
+                             manual: bool = False) -> dict[str, Any]:
         """建库入口：owner 在独立任务里跑，调用方只 shield 等状态。
 
         建库各阶段串行最坏 REFRESH_TOTAL_BUDGET（360s），远超调用方
@@ -407,7 +768,16 @@ class RouteRefreshMixin:
         follower）。现在首个调用方只负责点火 owner 任务，所有调用方
         （含首个）都 shield 等它：等待超时/调用方取消只放弃等待，
         owner 在后台跑完并落盘；并发调用搭同一轮（单飞不变）。
+
+        manual=True（管理端手动刷新）：先清本次源的死源冷却，
+        让被冷却的源立刻重探；搭上在跑的轮次也清（该轮后续
+        probe_one 检查时即生效）。定时 force 重建不要传 manual，
+        否则指数退避每轮被清零、死源每轮烧满探测预算。
         """
+        if manual:
+            for _s in sources or []:
+                if isinstance(_s, dict) and _s.get("id"):
+                    clear_dead_source_cooldown(str(_s["id"]))
         task = self._refresh_task
         if task is None or task.done():
             self._refreshing = True
@@ -441,6 +811,9 @@ class RouteRefreshMixin:
             self._forgotten_sources.difference_update(
                 str(s.get("id") or "") for s in sources)
         cms_sources = [s for s in sources if not _is_non_cms_source(s)]
+        # 改源清冷却：api 指纹变了/源已删停用的冷却条目丢弃，
+        # 新地址不背旧冷却；同 api 未变条目保留退避。
+        _dead_source_prune_stale(cms_sources)
         synthetic_routes = ai_adult_synthetic_routes(sources)
         _class_timed_out = False
         try:
@@ -526,10 +899,10 @@ class RouteRefreshMixin:
                     key = (sid, cat)
                     all_by_cat[key] = cls
                     order.append(key)
-            # 福利类优先探测：慢源排队时 ai_adult 等先探，避免总时限
-            # 到点时福利类还没轮到、整类无路由。
-            _welfare_set = set(WELFARE_CATS)
-            order.sort(key=lambda k: 0 if k[1] in _welfare_set else 1)
+            # 福利类优先 + 按源轮转交错：福利类先探（慢源排队时
+            # ai_adult 不被总时限截掉），组内每源轮流探一个 cat
+            # 且源序每轮前移，尾部源不再永远被预算取消（防饿死）。
+            order = _rotate_probe_order(order, WELFARE_CATS)
             probed: dict[tuple[str, str], dict] = {}
             # 轮内首屏缓存：derived 候选叶子常刚被 round1/rescue 探过，
             # 复用同一页判定，零陈旧、省一次回源。
@@ -537,8 +910,10 @@ class RouteRefreshMixin:
             # ai_adult 派生路由（候选叶子逐条过滤后建，见下方探测段）
             derived_routes: list[dict] = []
 
+            _api_by_sid = {str(s.get("id") or ""): s.get("api")
+                           for s in cms_sources}
             probe_sem = asyncio.Semaphore(PROBE_CONCURRENCY)
-            _probe_round: dict[str, list[int]] = {}
+            _probe_round: dict[str, dict] = {}
             _probe_skipped_dead = [0]
 
             async with netutil.async_client(
@@ -546,31 +921,54 @@ class RouteRefreshMixin:
                 async def probe_one(sid, cat, cl):
                     # 探测有界并发：首轮 + rescue 共用同一信号量，约 100 路
                     # (源,类) 探测突发变为最多 PROBE_CONCURRENCY 路在途。
-                    # 死源冷却中：不回源直接失败口径，旧路由靠 partial
-                    # 保留（见下方 _probe_partial 标记），不缩水。
-                    if _dead_source_cooling(sid):
+                    # 死源冷却中（按当前 api 指纹判）：不回源直接失败
+                    # 口径，旧路由靠 partial 保留，不缩水；跳过不记账，
+                    # 不会把冷却自我续期。
+                    if _dead_source_cooling(sid, api=_api_by_sid.get(str(sid))):
                         _probe_skipped_dead[0] += 1
                         return {"_probe_failed": True, "_dead_cooldown": True}
-                    async with probe_sem:
-                        source = self._source_by_id(sid)
-                        if not source:
-                            return None
-                        _rec = _probe_round.setdefault(str(sid), [0, 0])
-                        try:
-                            _lst, pc = await _fetch_category_page(
-                                client, source, cl["type_id"], 1)
-                        except Exception:
-                            _rec[1] += 1
-                            _log.debug("probe_one failed: sid=%s", sid, exc_info=True)
-                            return {"_probe_failed": True}
-                        _first_page[(sid, str(cl["type_id"]))] = (_lst, pc)
-                        if not _lst:
-                            _rec[1] += 1
-                            return {"_probe_failed": True}
-                        _rec[0] += 1
-                        return {"source_id": sid, "type_id": cl["type_id"],
-                                "type_name": cl["type_name"],
-                                "pagecount": int(pc or 0)}
+                    _rec = _probe_round.setdefault(
+                        str(sid),
+                        _dead_round_record(_api_by_sid.get(str(sid))))
+                    try:
+                        async with probe_sem:
+                            source = self._source_by_id(sid)
+                            if not source:
+                                return None
+                            # 源在探测期间被改 api：记账指纹跟随实际
+                            # 请求的 api，不把新地址失败记到旧指纹。
+                            _rec["api"] = source.get("api")
+                            try:
+                                _lst, pc = await _fetch_category_page(
+                                    client, source, cl["type_id"], 1)
+                            except (httpx.TimeoutException, TimeoutError):
+                                # 请求超时单独计数（不同 cat 判定，
+                                # 与网络失败合并触发、日志分开）。
+                                _rec["timeout_cats"].add(cat)
+                                _log.debug("probe_one timeout: sid=%s cat=%s",
+                                           sid, cat, exc_info=True)
+                                return {"_probe_failed": True}
+                            except Exception:
+                                _rec["net_cats"].add(cat)
+                                _log.debug("probe_one failed: sid=%s",
+                                           sid, exc_info=True)
+                                return {"_probe_failed": True}
+                            _first_page[(sid, str(cl["type_id"]))] = (_lst, pc)
+                            if not _lst:
+                                # 空结果：源有响应、该类无内容，与网络
+                                # 失败分开，不触发死源冷却。
+                                _rec["empty_cats"].add(cat)
+                                return {"_probe_failed": True}
+                            _rec["ok"] += 1
+                            return {"source_id": sid,
+                                    "type_id": cl["type_id"],
+                                    "type_name": cl["type_name"],
+                                    "pagecount": int(pc or 0)}
+                    except asyncio.CancelledError:
+                        # 预算总时限取消（多半还在信号量排队、请求
+                        # 未发出）：单独计数不触发冷却，必须上抛。
+                        _rec["cancelled"] += 1
+                        raise
 
                 # 第一轮：每个 (源,类) 只探首选（总时限 150s，超时用已探结果建库，
                 # 不让管理页长期停在“建库中”）
@@ -728,156 +1126,36 @@ class RouteRefreshMixin:
                           r["derived_hits"], r["derived_sample"])
                          for r in derived_routes])
 
-            def routes_for_scope(scope: str) -> dict[str, list[dict]]:
-                out: dict[str, list[dict]] = {}
-                # 福利分类由 welfare_library_enabled 独立开关控制：
-                # 开关开 → 聚合与单源独立库都纳入 ADULT 池；开关关 → 一律不建。
-                cats = list(dict.fromkeys(CATS + (list(WELFARE_CATS) if _welfare_on() else [])))
-                for cat in cats:
-                    if scope == AGG_SCOPE:
-                        rs = [probed[(cat, sid)] for (c2, sid) in probed if c2 == cat]
-                        rs.sort(key=lambda r: -(r.get("pagecount") or 0))
-                        if cat == AI_ADULT_CAT:
-                            # 显式 CMS → 合成 idj/guoapp → 派生 CMS，
-                            # 同 (源,叶子) 去重；福利关时 synthetic 为空、
-                            # 且 ai_adult 不在 cats 里，整库不建。
-                            rs = _merge_ai_adult_routes(
-                                rs + derived_routes, synthetic_routes)
-                        # 聚合：首选最深的源，并附带其余可深翻源做回退
-                        out[cat] = rs
-                    else:
-                        # 单源独立库：不依赖建库探测是否成功——直接纳入该类下
-                        # 全部叶子（探测到页数的排前面，未探测到的用 MAX_PAGES
-                        # 兜底），取页时并发抓取合并、天然容错慢/超时叶子。
-                        by_id = {}
-                        seed = []
-                        hit = probed.get((cat, scope))
-                        if hit:
-                            seed.append(hit)
-                        seed.extend(self._fallbacks.get((scope, cat), []))
-                        for r in seed:
-                            by_id[r["type_id"]] = r
-                        for cl in self._classes.get(scope, []):
-                            if cl.get("cat") == cat and cl["type_id"] not in by_id:
-                                by_id[cl["type_id"]] = {
-                                    "source_id": scope,
-                                    "type_id": cl["type_id"],
-                                    "type_name": cl["type_name"],
-                                    "pagecount": MAX_PAGES}
-                        rs = list(by_id.values())
-                        rs.sort(key=lambda r: -(r.get("pagecount") or 0))
-                        if cat == AI_ADULT_CAT and derived_routes:
-                            # 单源独立库同样带该源的派生路由（排在显式
-                            # 叶子之后），否则聚合库有内容、独立库为空。
-                            rs = rs + [r for r in derived_routes
-                                       if r.get("source_id") == scope
-                                       and r["type_id"] not in by_id]
-                        out[cat] = rs
-                return out
-
-            new_routes: dict[str, list[dict]] = {}
-            agg = routes_for_scope(AGG_SCOPE)
-            # 瞬时探测失败保留旧路由：红果引擎启动等高负载时刻触发的
-            # 重建里，某源分类页超时/空页会让整类（如 ai_adult）路由
-            # 被替换为空并落盘，前端显示「暂无可用分类」。旧路由的源
-            # 仍在启用列表且分类表里仍有该类叶子时保留旧路由；
-            # 源被停用/分类真消失时不保留，正常下架。
-            _src_ids = {str(s.get("id") or "") for s in sources}
+            # 尾部纯计算移出事件循环 + 预分组索引（见
+            # _build_routes_tail）：原 routes_for_scope/旧路由
+            # 保留/种子自愈全同步扫是周期性 lag ~450ms 主因。
+            # 锁内只取引用快照，计算在线程里跑；standalone
+            # 作用域只算一次，尾部与预热共用（原算两遍）。
+            _standalone_sids = self.standalone_scopes()
             with self._lock:
                 _old_routes = {k: list(v) for k, v in self._routes.items()}
                 _classes_snap = {k: list(v) for k, v in self._classes.items()}
-
-            def _route_alive(route: dict, cat: str) -> bool:
-                """旧路由的叶子是否还在分类表里（保留判定）。
-
-                派生路由的叶子归原库（adult/shortdrama/ai_comic），
-                分类表里没有 ai_adult 叶子——按候选叶子 type_id 还在
-                判定，否则派生路由一遇探测失败就被丢弃且无法自愈。
-                """
-                if cat == AI_ADULT_CAT and route.get("kind") == "idj":
-                    # 合成路由无 CMS 分类表：源仍启用且仍是成人短剧
-                    # 插件即保留（probe partial 不丢批）；停用/删除/
-                    # 改成非成人则不保留，正常下架。健康冷却由动态
-                    # 入选判定，落盘底稿保留不等于当前入选。
-                    src = next((s for s in sources
-                                if str(s.get("id") or "")
-                                == str(route.get("source_id") or "")), None)
-                    return bool(src and src.get("enabled", True)
-                                and _is_adult_shortdrama_source(src))
-                leaves = _classes_snap.get(
-                    str(route.get("source_id") or ""), [])
-                if any(cl.get("cat") == cat for cl in leaves):
-                    return True
-                if cat == AI_ADULT_CAT and route.get("derived"):
-                    return any(
-                        str(cl.get("type_id")) == str(route.get("type_id"))
-                        and _ai_adult_candidate_priority(
-                            str(cl.get("type_name") or "")) is not None
-                        for cl in leaves)
-                return False
-
-            for cat, rs in agg.items():
-                if rs and _probe_partial:
-                    # probe 超时 partial：已探到的不丢，未探到的旧路由
-                    # （源仍启用且分类叶子仍在）合并保留，不让一次超时
-                    # 把 ai_adult 等库的路由整批缩水；下轮探通自然换新。
-                    _have_rs = {(str(r.get("source_id") or ""),
-                                 str(r.get("type_id"))) for r in rs}
-                    _kept = [r for r in _old_routes.get(
-                        self._scope_key(AGG_SCOPE, cat), [])
-                        if str(r.get("source_id") or "") in _src_ids
-                        and (str(r.get("source_id") or ""),
-                             str(r.get("type_id"))) not in _have_rs
-                        and _route_alive(r, cat)]
-                    if _kept:
-                        _log.info("catalog routes retained on probe "
-                                  "partial: cat=%s kept=%d", cat, len(_kept))
-                        rs = (_merge_ai_adult_routes(
-                            rs + _kept, synthetic_routes)
-                            if cat == AI_ADULT_CAT else rs + _kept)
-                if not rs:
-                    old = [r for r in _old_routes.get(
-                        self._scope_key(AGG_SCOPE, cat), [])
-                        if str(r.get("source_id") or "") in _src_ids
-                        and _route_alive(r, cat)]
-                    if old:
-                        _log.info("catalog route retained on probe failure: "
-                                  "cat=%s routes=%d", cat, len(old))
-                        rs = old
-                    else:
-                        # 自愈：旧路由此前已被清空落盘时 retained 无从保留；
-                        # 分类表里仍有该类叶子就用叶子种子路由（同单源独立
-                        # 库策略），取页时容错慢叶子，库先恢复可用，
-                        # 下轮探测成功后换真实页数路由。
-                        seed = [{"source_id": sid, "type_id": cl["type_id"],
-                                 "type_name": cl["type_name"],
-                                 "pagecount": MAX_PAGES}
-                                for sid in _src_ids
-                                for cl in _classes_snap.get(sid, [])
-                                if cl.get("cat") == cat]
-                        if seed:
-                            _log.info("catalog route seeded from classes: "
-                                      "cat=%s routes=%d", cat, len(seed))
-                            rs = seed[:20]
-                new_routes[self._scope_key(AGG_SCOPE, cat)] = rs
-            for sid in self.standalone_scopes():
-                for cat, rs in routes_for_scope(sid).items():
-                    if not rs and cat == AI_ADULT_CAT:
-                        # 派生探测本轮失败时保留旧派生路由（候选叶子
-                        # 还在），与聚合保留同口径，不整库闪空。
-                        rs = [r for r in _old_routes.get(
-                            self._scope_key(sid, cat), [])
-                            if r.get("derived") and _route_alive(r, cat)]
-                    if rs:
-                        new_routes[self._scope_key(sid, cat)] = rs
+                _fallbacks_snap = dict(self._fallbacks)
+            (new_routes, agg, _leaf_counts, _near,
+             _route_sig, _cms_sig) = await asyncio.to_thread(
+                _build_routes_tail,
+                probed=probed, derived_routes=derived_routes,
+                synthetic_routes=synthetic_routes,
+                fallbacks=_fallbacks_snap, classes_snap=_classes_snap,
+                old_routes=_old_routes, sources=sources,
+                standalone_sids=_standalone_sids,
+                probe_partial=_probe_partial, welfare_on=_welfare_on(),
+                scope_key=self._scope_key,
+                route_signature=self._route_signature,
+                cms_route_signature=self._cms_route_signature)
             with self._lock:
                 if generation != self._cache_generation:
                     return self.status()
                 # 清理已不再需要的作用域缓冲
                 valid_keys = set(new_routes.keys())
                 self._routes = new_routes
-                self._route_state_signature = self._route_signature(sources)
-                self._cms_signature = self._cms_route_signature(sources)
+                self._route_state_signature = _route_sig
+                self._cms_signature = _cms_sig
                 # 路由换代：子类页数是按旧路由探出来的，一并作废，下次翻页重填。
                 self._subcat_pc.clear()
                 for d in (self._seen_guids, self._dense, self._scanned_page):
@@ -888,12 +1166,6 @@ class RouteRefreshMixin:
             await self._persist_route_state(sources, generation)
             # 重建完成日志：每类叶子/路由数一眼定位空库（此前成功路径
             # 无日志，刷新后无法确认重建结果）。
-            _leaf_counts: dict[str, int] = {}
-            for _cls in _classes_snap.values():
-                for _cl in _cls:
-                    _c = str(_cl.get("cat") or "")
-                    if _c:
-                        _leaf_counts[_c] = _leaf_counts.get(_c, 0) + 1
             _log.info("catalog refresh stages: total_ms=%d "
                       "cms_sources=%d probed=%d missing=%d",
                       int((time.monotonic() - _t_refresh0) * 1000),
@@ -909,25 +1181,30 @@ class RouteRefreshMixin:
                           len(synthetic_routes),
                           [(r["source_id"], r.get("engine"))
                            for r in synthetic_routes])
-            if (_welfare_on() and not _leaf_counts.get(AI_ADULT_CAT)
-                    and not new_routes.get(
-                        self._scope_key(AGG_SCOPE, AI_ADULT_CAT))):
+            if _near is not None:
                 # ai_adult 0 叶子且派生也没建出路由的诊断：列出各源
                 # 分类表里带 ai/成人/擦边/伦理/情色 的近似类目名，
                 # 一眼看出是词表没覆盖、候选命中不足还是源根本没有
                 # 相关分类（不猜、不放宽判定）。派生已建库时不报警。
-                _near = sorted({
-                    str(_cl.get("type_name") or "")
-                    for _cls in _classes_snap.values() for _cl in _cls
-                    if any(k in str(_cl.get("type_name") or "").lower()
-                           for k in ("ai", "成人", "擦边", "擦邊",
-                                     "伦理", "情色"))})
                 _log.warning(
                     "ai_adult leaves=0; near-miss category names: %s",
                     _near[:30])
-            warm_scopes = [sid for sid in self.standalone_scopes()
-                           if any(self.available(c, sid) for c in
-                                  (list(dict.fromkeys(CATS + (list(WELFARE_CATS) if _welfare_on() else [])))))]
+            # 预热判定等价于 available(c, sid) 逐类查（单源作用域
+            # 路由即 new_routes、uhd 借 movie/dense、ai_adult 借
+            # dense），直接查表不再逐源逐类走 _routes_for 拷贝。
+            _warm_cats = list(dict.fromkeys(
+                CATS + (list(WELFARE_CATS) if _welfare_on() else [])))
+            with self._lock:
+                _dense_keys = {k for k, v in self._dense.items() if v}
+            warm_scopes = [
+                sid for sid in _standalone_sids
+                if any(new_routes.get(self._scope_key(sid, c))
+                       or (c == "uhd" and (
+                           new_routes.get(self._scope_key(sid, "movie"))
+                           or self._scope_key(sid, "uhd") in _dense_keys))
+                       or (c == AI_ADULT_CAT
+                           and self._scope_key(sid, c) in _dense_keys)
+                       for c in _warm_cats)]
             for sid in warm_scopes:
                 old = self._standalone_warm_tasks.get(sid)
                 if old is not None and not old.done():

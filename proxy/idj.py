@@ -805,6 +805,19 @@ def _set_config_standalone(sid: str, on: bool) -> None:
         _log.debug("_set_config_standalone failed: %s", sid, exc_info=True)
 
 
+def _config_batch():
+    """config 批量落盘上下文（根因⑤）：整批导入只 fsync 一次。
+
+    config 不可用时退回空上下文，导入主流程不受影响。"""
+    try:
+        from config import config as _cfg
+        return _cfg.batch_persist()
+    except (ImportError, AttributeError, RuntimeError):
+        _log.debug("config batch unavailable", exc_info=True)
+        from contextlib import nullcontext
+        return nullcontext()
+
+
 def _register_in_config(site: dict, key: str, disp: str, enabled: bool) -> None:
     """把插件写进 config.sources（存在则更新；id = idj-<key>）。"""
     try:
@@ -836,9 +849,10 @@ def import_bundle(bundle_text: str, name: str = "",
     """导入单个 .idjplugin 整包。"""
     manifest, source = parse_bundle(bundle_text)
     reg = _read_registry()
-    out = [_install(name, manifest, source, reg,
-                    origin=origin or {"kind": "bundle",
-                                      "name": "本地整包导入"})]
+    with _config_batch():
+        out = [_install(name, manifest, source, reg,
+                        origin=origin or {"kind": "bundle",
+                                          "name": "本地整包导入"})]
     _write_registry(reg)
     _prune_orphan_scripts(reg)
     if not _quiet:
@@ -989,32 +1003,33 @@ def _import_subscription_inner(url: str, *, text: str | None = None) -> dict:
         finally:
             # 不等未完成的下载：取消排队任务，在途线程随后台完成（结果丢弃）。
             ex.shutdown(wait=False, cancel_futures=True)
-    for res in results:
-        kind = res[0]
-        if kind == "filtered":
-            errors.append({"name": res[1], "error": _FILTER_MSG})
-            continue
-        if kind == "error":
-            pname, exc = res[1], res[2]
-            _log.warning("idj 订阅项失败 name=%s err=%s", pname, exc)
-            errors.append({"name": pname, "error": str(exc)[:120]})
-            continue
-        _, pname, manifest, source, sub_type, sub_adult, manifest_url = res
-        try:
-            out.append(_install(
-                pname, manifest, source, reg, action="add",
-                fallback_type=sub_type, fallback_adult=sub_adult,
-                origin={"kind": "subscription" if url and text is None
-                        else "text",
-                        "name": str(obj.get("name") or ""),
-                        "url": url if text is None else "",
-                        "manifest_url": manifest_url}))
-        except (ValueError, OSError, RuntimeError, KeyError, TypeError,
-                AttributeError) as exc:
-            # 单个插件 manifest 形态异常只记该条错误，不拖垮整批导入
-            # （integrity 裸字符串曾以 AttributeError 让整批 502）。
-            _log.warning("idj 订阅项安装失败 name=%s err=%s", pname, exc)
-            errors.append({"name": pname, "error": str(exc)[:120]})
+    with _config_batch():
+        for res in results:
+            kind = res[0]
+            if kind == "filtered":
+                errors.append({"name": res[1], "error": _FILTER_MSG})
+                continue
+            if kind == "error":
+                pname, exc = res[1], res[2]
+                _log.warning("idj 订阅项失败 name=%s err=%s", pname, exc)
+                errors.append({"name": pname, "error": str(exc)[:120]})
+                continue
+            _, pname, manifest, source, sub_type, sub_adult, manifest_url = res
+            try:
+                out.append(_install(
+                    pname, manifest, source, reg, action="add",
+                    fallback_type=sub_type, fallback_adult=sub_adult,
+                    origin={"kind": "subscription" if url and text is None
+                            else "text",
+                            "name": str(obj.get("name") or ""),
+                            "url": url if text is None else "",
+                            "manifest_url": manifest_url}))
+            except (ValueError, OSError, RuntimeError, KeyError, TypeError,
+                    AttributeError) as exc:
+                # 单个插件 manifest 形态异常只记该条错误，不拖垮整批导入
+                # （integrity 裸字符串曾以 AttributeError 让整批 502）。
+                _log.warning("idj 订阅项安装失败 name=%s err=%s", pname, exc)
+                errors.append({"name": pname, "error": str(exc)[:120]})
     _write_registry(reg)
     _prune_orphan_scripts(reg)
     return {"name": str(obj.get("name") or ""),

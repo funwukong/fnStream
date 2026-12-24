@@ -8,7 +8,6 @@ from __future__ import annotations
 import asyncio
 import copy
 import hashlib
-import json
 import re
 import time
 
@@ -187,6 +186,55 @@ def _can_open_lib_or_cat(request, guid) -> bool:
     return _viewer_can_open_lib(request, guid)
 
 
+# 第 9 项指纹缓存：sources 指纹按 (config 对象, revision) 复用，
+# revision 不变热路径不再 O(源数) 拼键（all_sources 每行浅拷贝
+# + repr 全源）；blocked 指纹短 TTL 复用（失效插件集合变化不经
+# config revision，库卡计数/海报受其影响，15s 内反映）。
+_MEDIADB_SOURCES_FP_CACHE: tuple | None = None
+_MEDIADB_BLOCKED_FP_CACHE: tuple | None = None
+_MEDIADB_BLOCKED_FP_TTL_S = 15.0
+
+
+def _mediadb_sources_fingerprint(cfg_obj) -> str:
+    """源列表语义指纹：revision 不变复用；无 revision 的替身
+    对象不缓存、每次重算保正确。"""
+    global _MEDIADB_SOURCES_FP_CACHE
+    rev = getattr(cfg_obj, "revision", None)
+    cached = _MEDIADB_SOURCES_FP_CACHE
+    if rev is not None and cached is not None \
+            and cached[0] is cfg_obj and cached[1] == rev:
+        return cached[2]
+    rows = tuple(
+        (s.get("id"), s.get("name"), s.get("kind"), s.get("engine"),
+         bool(s.get("enabled")), bool(s.get("standalone")),
+         bool(s.get("adult")), s.get("api"))
+        for s in (config.all_sources() or []) if isinstance(s, dict))
+    fp = hashlib.sha256(repr(rows).encode("utf-8")).hexdigest()[:16]
+    if rev is not None:
+        _MEDIADB_SOURCES_FP_CACHE = (cfg_obj, rev, fp)
+    return fp
+
+
+def _mediadb_blocked_fingerprint() -> str:
+    """停用/失效源集合指纹（15s TTL 复用，口径同 item_routes）。"""
+    global _MEDIADB_BLOCKED_FP_CACHE
+    now = time.monotonic()
+    cached = _MEDIADB_BLOCKED_FP_CACHE
+    if cached is not None and now - cached[0] < _MEDIADB_BLOCKED_FP_TTL_S:
+        return cached[1]
+    try:
+        blocked = catalogmod.blocked_source_ids() or set()
+        fp = hashlib.sha256(
+            "\n".join(sorted(str(b) for b in blocked))
+            .encode("utf-8")).hexdigest()[:16]
+    except (AttributeError, TypeError, ValueError, RuntimeError,
+            OSError, ImportError):
+        _log.debug("mediadb blocked fingerprint failed", exc_info=True)
+        fp = ""
+    _MEDIADB_BLOCKED_FP_CACHE = (now, fp)
+    return fp
+
+
 def _mediadb_list_cache_key(viewer: dict) -> tuple:
     """短缓存键：账号 scope + 配置代际 + 相关配置指纹。
 
@@ -194,6 +242,8 @@ def _mediadb_list_cache_key(viewer: dict) -> tuple:
     统一一档（account_can_see 对未知身份只看默认开关，与具体是谁
     无关，同档共享不串号）。ACL 只取本账号那一条进指纹，别人改
     授权不误伤本账号缓存。
+    relevant 配置每请求新鲜读+规范化哈希（兜住不经 save 的内存
+    改动）；sources/blocked 指纹按 revision/TTL 复用（第 9 项）。
     """
     viewer = viewer or {}
     guid = str(viewer.get("guid") or "")
@@ -205,31 +255,101 @@ def _mediadb_list_cache_key(viewer: dict) -> tuple:
         config.maybe_reload()
     except (AttributeError, TypeError, ValueError, OSError):
         _log.debug("mediadb cache key maybe_reload failed", exc_info=True)
-    # 同步 CPU 移出热路径：不再 config.get() 整份深拷贝，只读相关键
-    # + all_sources 浅拷贝行（指纹语义不变）。
+    # 同步 CPU 移出热路径：不再 config.get() 整份深拷贝，只读相关键；
+    # all_sources 只在 sources 指纹重算时（revision 变化）才走。
     try:
         _keys = tuple(_MEDIADB_CFG_KEYS) + (
             "standalone_cat_libs_enabled", "standalone_cat_libs_max",
             "lib_acl")
         _vals = config.read_many(*_keys)
         cfg = dict(zip(_keys, _vals))
-        _sources = config.all_sources() or []
     except (AttributeError, TypeError, ValueError):
         _log.debug("mediadb cache key config read failed", exc_info=True)
         cfg = {}
-        _sources = []
     relevant = {k: cfg.get(k) for k in _MEDIADB_CFG_KEYS}
     for _k in ("standalone_cat_libs_enabled", "standalone_cat_libs_max"):
         relevant[_k] = cfg.get(_k)
     acl = cfg.get("lib_acl") if isinstance(cfg.get("lib_acl"), dict) else {}
     relevant["lib_acl_viewer"] = acl.get(guid) if scope[0] == "known" else None
-    sources = tuple(
-        (s.get("id"), s.get("name"), s.get("kind"), bool(s.get("enabled")),
-         bool(s.get("standalone")), bool(s.get("adult")), s.get("api"))
-        for s in _sources if isinstance(s, dict))
-    fingerprint = hashlib.sha256(
-        repr((relevant, sources)).encode("utf-8")).hexdigest()[:16]
-    return (scope, getattr(config, "revision", None), fingerprint)
+    try:
+        import app as _app
+        cfg_obj = _app.config
+    except (ImportError, AttributeError):
+        _log.debug("mediadb cache key config obj failed", exc_info=True)
+        cfg_obj = config
+    try:
+        sources_fp = _mediadb_sources_fingerprint(cfg_obj)
+    except (AttributeError, TypeError, ValueError):
+        _log.debug("mediadb cache key sources fp failed", exc_info=True)
+        sources_fp = ""
+    # 指纹哈希走固定键序元组 repr：省 json.dumps(sort_keys) 的
+    # 排序/转义开销（每请求热路径）；值序变化只多一次重建，不串键。
+    _ordered = tuple(_MEDIADB_CFG_KEYS) + (
+        "standalone_cat_libs_enabled", "standalone_cat_libs_max",
+        "lib_acl_viewer")
+    fingerprint = hashlib.sha256(repr((
+        tuple(relevant.get(k) for k in _ordered),
+        sources_fp, _mediadb_blocked_fingerprint(),
+    )).encode("utf-8")).hexdigest()[:16]
+    return (scope, getattr(cfg_obj, "revision", None), fingerprint)
+
+
+# 虚拟库卡已知扁平键集（_card/t4 library 卡 + sort_num）。
+_MEDIADB_CARD_FLAT_KEYS = frozenset({
+    "guid", "title", "poster", "posters", "category", "view_type",
+    "poster_type", "refresh_disabled", "sort_num"})
+
+
+def _copy_mediadb_built(value):
+    """虚拟库卡片结构隔离拷贝（替代整份 JSON roundtrip 深拷贝）。
+
+    built 形态固定：顶层 dict + pinned/rest 卡片列表，卡片为扁平
+    dict（posters 列表为唯一容器值，t4 卡同形）。逐卡浅拷贝 +
+    posters 拷贝即可隔离合并/调用方改动，不做全文 JSON 往返。
+    形态意外（非 dict/卡片非 dict）回退整份深拷贝保正确。
+    """
+    if not isinstance(value, dict):
+        return fastjson.deepcopy(value)
+    out = dict(value)
+    for field in ("pinned", "rest"):
+        cards = value.get(field)
+        if not isinstance(cards, list):
+            continue
+        copied = []
+        for card in cards:
+            if not isinstance(card, dict):
+                return fastjson.deepcopy(value)
+            new_card = dict(card)
+            if set(card) <= _MEDIADB_CARD_FLAT_KEYS:
+                # 已知扁平卡快速路径：唯一容器值 posters 拷一份。
+                # （逐键 isinstance 扫描实测比 orjson roundtrip 还慢，
+                # 必须走这条才有收益；未知键卡走下方通用路径。）
+                posters = card.get("posters")
+                if isinstance(posters, list):
+                    new_card["posters"] = list(posters)
+            else:
+                for k, v in card.items():
+                    if isinstance(v, list):
+                        new_card[k] = [dict(x) if isinstance(x, dict)
+                                       else x for x in v]
+                    elif isinstance(v, dict):
+                        new_card[k] = dict(v)
+            copied.append(new_card)
+        out[field] = copied
+    return out
+
+
+# mediadb/sum 计数短缓存 + 单飞：缓存的是 ACL 过滤前的虚拟库
+# 计数（guid→n、total_added、cat_plan、guid→稳定库键），与
+# 查看者无关可跨账号共享；hidden 过滤每请求在缓存外按当前
+# 账号快照执行，绝不串号。TTL 内 catalog 路由/dense、榜单、
+# 脚本已缓存数变化最多延迟 TTL 反映（计数本就是估算口径）；
+# 配置/源/开关变化靠键内 revision+指纹+开关快照立即失效。
+_MEDIADB_SUM_CACHE_TTL_S = 10.0
+_MEDIADB_SUM_CACHE_MAX = 16
+_MEDIADB_SUM_CACHE: dict[tuple, tuple] = {}
+_MEDIADB_SUM_INFLIGHT: dict[tuple, asyncio.Task] = {}
+_MEDIADB_SUM_GENERATION = 0  # 主动失效代际：失效前起飞的计算不回填
 
 
 def _mediadb_list_cache_get(key: tuple) -> dict | None:
@@ -244,12 +364,12 @@ def _mediadb_list_cache_get(key: tuple) -> dict | None:
                    + _MEDIADB_LIST_CACHE_STALE_S):
             _MEDIADB_LIST_CACHE.pop(key, None)
         return None
-    # 深拷贝出缓存：合并步骤与调用方不得改到缓存里的卡片。
-    return fastjson.deepcopy(value)
+    # 隔离拷贝出缓存：合并步骤与调用方不得改到缓存里的卡片。
+    return _copy_mediadb_built(value)
 
 
 def _mediadb_list_cache_get_stale(key: tuple) -> dict | None:
-    """SWR 读：过期但仍在 stale 窗口内返回旧值（深拷贝），否则 None。
+    """SWR 读：过期但仍在 stale 窗口内返回旧值（隔离拷贝），否则 None。
 
     新鲜命中仍走 _mediadb_list_cache_get；本函数只供过期先回旧。"""
     hit = _MEDIADB_LIST_CACHE.get(key)
@@ -260,7 +380,7 @@ def _mediadb_list_cache_get_stale(key: tuple) -> dict | None:
                                  + _MEDIADB_LIST_CACHE_STALE_S):
         _MEDIADB_LIST_CACHE.pop(key, None)
         return None
-    return fastjson.deepcopy(value)
+    return _copy_mediadb_built(value)
 
 
 def _mediadb_list_cache_put(key: tuple, value: dict) -> None:
@@ -270,14 +390,24 @@ def _mediadb_list_cache_put(key: tuple, value: dict) -> None:
                                + _MEDIADB_LIST_CACHE_STALE_S)]
     for k in expired:
         _MEDIADB_LIST_CACHE.pop(k, None)
-    _MEDIADB_LIST_CACHE[key] = (now, fastjson.deepcopy(value))
+    _MEDIADB_LIST_CACHE[key] = (now, _copy_mediadb_built(value))
     while len(_MEDIADB_LIST_CACHE) > _MEDIADB_LIST_CACHE_MAX:
         _MEDIADB_LIST_CACHE.pop(next(iter(_MEDIADB_LIST_CACHE)), None)
 
 
+def _invalidate_mediadb_sum_cache() -> None:
+    """主动失效 sum 计数缓存（在飞计算完成后不再回填）。"""
+    global _MEDIADB_SUM_GENERATION
+    _MEDIADB_SUM_GENERATION += 1
+    _MEDIADB_SUM_CACHE.clear()
+
+
 def _invalidate_mediadb_list_cache() -> None:
-    """主动失效短缓存（配置写操作已靠 revision 入键失效，此为兜底入口）。"""
+    """主动失效短缓存（配置写操作已靠 revision 入键失效，此为兜底入口）。
+
+    sum 计数缓存一并失效：配置写后计数口径可能已变，不等 TTL。"""
     _MEDIADB_LIST_CACHE.clear()
+    _invalidate_mediadb_sum_cache()
 
 
 def _schedule_mediadb_refresh(request, viewer: dict, key: tuple) -> bool:
@@ -300,6 +430,9 @@ def _schedule_mediadb_refresh(request, viewer: dict, key: tuple) -> bool:
             _MEDIADB_REFRESH_FAIL.pop(key, None)
         except (RuntimeError, ValueError, KeyError, TypeError, OSError):
             _MEDIADB_REFRESH_FAIL[key] = time.monotonic()
+            while len(_MEDIADB_REFRESH_FAIL) > 512:
+                _MEDIADB_REFRESH_FAIL.pop(
+                    next(iter(_MEDIADB_REFRESH_FAIL)), None)
             _log.debug("mediadb swr refresh failed", exc_info=True)
         finally:
             _MEDIADB_REFRESHING.discard(key)
@@ -419,6 +552,72 @@ async def _run_card_poster_jobs(jobs: list, deadline: float) -> list:
     return tasks
 
 
+def _sync_card_posters_batch(jobs: list) -> list:
+    """同步海报批量取数（一次 to_thread 算完，禁止逐卡往返）。
+
+    jobs 为 (卡片, 源行, 分类或 None)；分类非空走
+    standalone_cat_posters，None 且 dblib 走 dblib.posters，
+    zhibo 走 _zhibo_briefs（整批只取一次）。返回与 jobs 同序的
+    原始海报引用列表（inj._poster 由调用方在 loop 内统一过）。
+    单卡失败只空它自己（此前一卡抛错整页构造失败回退上游）。
+    """
+    out: list[list] = []
+    zhibo_ps = None
+    for _card, src, cat in jobs:
+        try:
+            if cat is not None:
+                out.append(list(
+                    _standalone_libs.standalone_cat_posters(src, cat, 8)))
+            elif str(src.get("kind") or "") == "dblib":
+                import dblib as _dblib
+                out.append(list(_dblib.posters(src, 8)))
+            else:  # zhibo 混合卡
+                if zhibo_ps is None:
+                    zhibo_ps = [b["poster"] for b in _zhibo_briefs()
+                                if b.get("poster")][:8]
+                out.append(list(zhibo_ps))
+        except (AttributeError, TypeError, ValueError, KeyError,
+                OSError, RuntimeError, ImportError):
+            _log.debug("mediadb sync card poster batch failed: %s/%s",
+                       src.get("id"), cat, exc_info=True)
+            out.append([])
+    return out
+
+
+async def _run_sync_card_poster_jobs(jobs: list, deadline: float) -> None:
+    """批量同步海报移入一个工作线程，统一 deadline 封顶。
+
+    此前脚本/dblib 分类卡逐卡 await to_thread：80 独立库拆卡
+    时上百次串行线程往返且无预算封顶，list 构造被拖长。现整批
+    一次 to_thread；预算内未完转后台丢弃结果、本次空海报出卡
+    （同 _run_card_poster_jobs 口径，下次刷新命中缓存）。"""
+    if not jobs:
+        return
+    task = asyncio.ensure_future(
+        asyncio.to_thread(_sync_card_posters_batch, jobs))
+    timeout = max(deadline - time.monotonic(), 0.1)
+    try:
+        done, pending = await asyncio.wait({task}, timeout=timeout)
+    except asyncio.CancelledError:
+        if not task.done():
+            _register_background_task(task, name="mediadb-sync-posters")
+        raise
+    if task in pending:
+        _register_background_task(task, name="mediadb-sync-posters")
+        _log.debug("mediadb sync card posters over budget, empty cards")
+        return
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        _log.debug("mediadb sync card poster batch failed", exc_info=exc)
+        return
+    for (card, _src, _cat), raw in zip(jobs, task.result() or []):
+        ps = [inj._poster(p) for p in raw if p]
+        card["poster"] = ps[0] if ps else ""
+        card["posters"] = ps
+
+
 async def _build_mediadb_virtual_cards(request: Request, viewer: dict) -> dict:
     """构造虚拟库卡片（不含官方本地库）：并行海报 + ACL 过滤 +
     自定义排序 + 置顶分组。返回可直接进短缓存的结构。
@@ -445,6 +644,9 @@ async def _build_mediadb_virtual_cards_inner(request: Request, viewer: dict,
     # 按分类建库计划（默认关恒空）：{sid: [cat]}，超上限源回退混合卡。
     cat_plan, _cat_dropped = _standalone_libs.standalone_cat_plan(standalone)
     inserts: list[dict] = []
+    # 脚本/dblib 分类卡与 dblib/zhibo 混合卡的同步海报：先收集
+    # 占位卡，整批一次 to_thread 填充（见 _run_sync_card_poster_jobs）。
+    sync_poster_jobs: list = []
 
     def _card(guid, title, category):
         card = {"guid": guid, "title": title, "poster": "", "posters": [],
@@ -526,34 +728,16 @@ async def _build_mediadb_virtual_cards_inner(request: Request, viewer: dict,
                     _standalone_libs.standalone_cat_lib_name(s, cat),
                     _standalone_libs.standalone_cat_mdb(s, cat))
                 if _is_script_lib(s) or str(s.get("kind") or "") == "dblib":
-                    ps = [inj._poster(p) for p in
-                          await asyncio.to_thread(
-                              _standalone_libs.standalone_cat_posters,
-                              s, cat, 8) if p]
-                    card["poster"] = ps[0] if ps else ""
-                    card["posters"] = ps
+                    sync_poster_jobs.append((card, s, cat))
                 else:
                     poster_jobs.append((card, _catalog_card_posters(
                         cat, scope=scope, limit=8, deadline=deadline),
                         f"mediadb-card-poster:standalone-cat:{scope}:{cat}"))
             continue
-        if str(s.get("kind") or "") == "dblib":
-            import dblib as _dblib
-            ps = [inj._poster(x) for x in await asyncio.to_thread(
-                _dblib.posters, s, 8) if x]
+        if str(s.get("kind") or "") in ("dblib", "zhibo"):
             card = _card(standalone_lib_guid(scope), standalone_lib_name(s),
                          "Mix")
-            card["poster"] = ps[0] if ps else ""
-            card["posters"] = ps
-            continue
-        if str(s.get("kind") or "") == "zhibo":
-            briefs = await asyncio.to_thread(_zhibo_briefs)
-            ps = [inj._poster(b["poster"]) for b in briefs
-                  if b.get("poster")][:8]
-            card = _card(standalone_lib_guid(scope), standalone_lib_name(s),
-                         "Mix")
-            card["poster"] = ps[0] if ps else ""
-            card["posters"] = ps
+            sync_poster_jobs.append((card, s, None))
             continue
         if _is_script_lib(s):
             # idj/drpy 独立库首屏不阻塞库列表：立即出卡，后台预暖
@@ -582,6 +766,9 @@ async def _build_mediadb_virtual_cards_inner(request: Request, viewer: dict,
                      "Mix")
         poster_jobs.append((card, _standalone_card_posters(s, deadline),
                             f"mediadb-card-poster:standalone:{scope}"))
+
+    # 同步海报整批填充（一次线程往返 + deadline 封顶）。
+    await _run_sync_card_poster_jobs(sync_poster_jobs, deadline)
 
     # 4) 小雅分类媒体库（电影/剧集/综艺/动漫/纪录片/短剧 各一张卡片）
     # >>> PRIVATE:CATVOD
@@ -647,11 +834,15 @@ async def _build_mediadb_virtual_cards_inner(request: Request, viewer: dict,
         pass
     # <<< PRIVATE:CATVOD
 
-    # 1) 过滤“管理员隐藏”与“当前账号无权限”的库
+    # 1) 过滤“管理员隐藏”与“当前账号无权限”的库。快照一次
+    # 判定全部卡：account_can_see 每调一次整份 config 深拷贝，
+    # 200 卡即 200 次深拷贝冻 loop；ViewerContext.can_see 与其
+    # 语义一致（account_can_see 本身即建快照后调 can_see）。
+    _snap = vlibsmod.ViewerContext.for_user(viewer)
     visible = []
     for d in inserts:
         key = guid2key.get(d["guid"], "")
-        if key and not vlibsmod.account_can_see(viewer, key):
+        if key and not _snap.can_see(key):
             continue
         visible.append(d)
 
@@ -1015,48 +1206,177 @@ async def mdb_detail_impl(guid: str, request: Request):
     return await forward_upstream(request)
 
 
-async def mediadb_sum_impl(request: Request):
-    upstream = await forward_upstream(request)
-    if not any_virtual_lib_enabled():
-        return upstream
-    payload = await _json_from_upstream(upstream)
-    if not payload or not isinstance(payload.get("data"), dict):
-        return upstream
+def _sum_counts_sync(standalone, charts_on, catalog_on, welfare_on,
+                     t4_count):
+    """虚拟库计数批量同步计算（整体移入一个工作线程执行）。
+
+    返回 (counts, total_added, cat_plan, guid_keys, warms)：
+    counts 为 ACL 过滤前 guid→n（n>0 才入，与原逐项写 payload
+    口径一致），guid_keys 为 guid→稳定库键（缓存外 ACL 过滤
+    用，分类卡与父库同键），warms 为需在 loop 内点火预暖的
+    脚本源行。计数口径与原实现逐项一致，只改执行方式：此前
+    逐源逐分类串行 await to_thread + 大量 catalog.total 在
+    loop 内同步扫（dense_count 还逐次扫 dense/blocked），
+    200 源/80 独立库压测 sum p50 12.8s 冻 loop。
+    """
+    counts: dict[str, int] = {}
+    guid_keys: dict[str, str] = {}
     total_added = 0
-    if t4_browser.sources():
-        count = len(t4_browser.sources())
-        payload["data"][T4_LIB_GUID] = count
-        total_added += count
-    if charts_enabled():
+    warms: list[dict] = []
+
+    def _add(guid, n, key):
+        nonlocal total_added
+        n = int(n or 0)
+        if n:
+            counts[guid] = n
+            guid_keys[guid] = key
+            total_added += n
+
+    if t4_count:
+        _add(T4_LIB_GUID, t4_count, vlibsmod.K_T4)
+    if charts_on:
         for cat, _t, _c in chartmod.CHART_CATEGORIES:
-            n = len(chart_cache.items(cat))
-            if n:
-                payload["data"][CHART_LIB_GUIDS[cat]] = n
-                total_added += n
-    if catalog_enabled():
+            _add(CHART_LIB_GUIDS[cat], len(chart_cache.items(cat)),
+                 vlibsmod.make_key(vlibsmod.K_CHART, cat))
+    if catalog_on:
         for cat, _t, _c in catalogmod.CATALOG_CATEGORIES:
             if catalog.available(cat):
-                n = catalog.total(cat)
-                if n:
-                    payload["data"][CATALOG_LIB_GUIDS[cat]] = n
-                    total_added += n
+                _add(CATALOG_LIB_GUIDS[cat], catalog.total(cat),
+                     vlibsmod.make_key(vlibsmod.K_CATALOG, cat))
     # 扩展库独立开关自己的计数（独立于海量主开关）
-    for _wcat in catalogmod.WELFARE_CATS:
-        if catalogmod._welfare_on() and catalog.available(_wcat):
-            n = catalog.total(_wcat)
-            if n:
-                payload["data"][CATALOG_LIB_GUIDS[_wcat]] = n
-                total_added += n
-    _standalone_active = standalone_sources_active()
+    if welfare_on:
+        for _wcat in catalogmod.WELFARE_CATS:
+            if catalog.available(_wcat):
+                _add(CATALOG_LIB_GUIDS[_wcat], catalog.total(_wcat),
+                     vlibsmod.make_key(vlibsmod.K_CATALOG, _wcat))
     cat_plan, _cat_dropped = _standalone_libs.standalone_cat_plan(
-        _standalone_active)
-    for s in _standalone_active:
+        standalone)
+    for s in standalone:
         scope = s["id"]
+        key = vlibsmod.make_key(vlibsmod.K_STANDALONE, scope)
         if scope in cat_plan:
             # 按分类建库计数与卡片同一计划：CMS 报单源作用域
             # 总数，脚本源报该分类已物化数并后台预暖（同混合库
             # sum 口径，冷缓存下次 sum 命中）。
             if _is_script_lib(s):
+                warms.append(s)
+            cats = cat_plan[scope]
+            for cat, n in zip(cats, _standalone_libs.
+                              standalone_cat_counts_batch(
+                                  [(s, c) for c in cats])):
+                _add(_standalone_libs.standalone_cat_lib_guid(scope, cat),
+                     n, key)
+            continue
+        if str(s.get("kind") or "") == "dblib":
+            import dblib as _dblib
+            _add(standalone_lib_guid(scope), _dblib.count(s), key)
+            continue
+        if str(s.get("kind") or "") == "zhibo":
+            import zhibo as _zb
+            _add(standalone_lib_guid(scope), _zb.total(), key)
+            continue
+        if _is_script_lib(s):
+            # idj/drpy 独立库计数走 home 缓存：此前只认 catalog
+            # 路由，独立库 sum 恒缺失，库卡显 0/无计数像没数据。
+            # 缓存冷时后台预暖，下次 sum 命中。
+            warms.append(s)
+            if _is_drpy_lib(s):
+                n = providers.drpy_cached_count(s)
+            else:
+                n = providers.idj_home_cached_count(s)
+            _add(standalone_lib_guid(scope), n, key)
+            continue
+        if scope == "hongguo":
+            # 红果计数只报实际数（引擎片单/已物化），不报
+            # catalog 占位 10000；为 0 时不写计数，点入照常深翻。
+            _add(standalone_lib_guid(scope),
+                 _hongguo_standalone_count(), key)
+            continue
+        if catalog.standalone_available(scope):
+            pool = list(catalogmod.CATALOG_CATEGORIES)
+            if welfare_on and s.get("adult"):
+                pool = pool + [(c, "", "") for c in catalogmod.WELFARE_CATS]
+            _add(standalone_lib_guid(scope),
+                 sum(catalog.total(c, scope) for c, _, _ in pool), key)
+    # >>> PRIVATE:CATVOD
+    try:
+        import xlib
+        for cat in _xlib_active_cats():
+            _, n = xlib.library.page(cat["id"], 0, 1)
+            _add(xlib.lib_guid(cat["id"]), n,
+                 vlibsmod.make_key(vlibsmod.K_XLIB, cat["id"]))
+    except Exception:
+        _log.debug("mediadb_sum failed", exc_info=True)
+        pass
+    # <<< PRIVATE:CATVOD
+    return counts, total_added, cat_plan, guid_keys, warms
+
+
+def _mediadb_sum_cache_key(standalone, charts_on, catalog_on,
+                           welfare_on, t4_count) -> tuple:
+    """sum 计数缓存键：配置代际/源指纹/失效集 + 开关快照 +
+    独立库集合指纹。与查看者无关（ACL 在缓存外过滤）。"""
+    try:
+        import app as _app
+        cfg_obj = _app.config
+    except (ImportError, AttributeError):
+        _log.debug("mediadb sum cache key config obj failed",
+                   exc_info=True)
+        cfg_obj = config
+    try:
+        sources_fp = _mediadb_sources_fingerprint(cfg_obj)
+    except (AttributeError, TypeError, ValueError):
+        _log.debug("mediadb sum cache key sources fp failed",
+                   exc_info=True)
+        sources_fp = ""
+
+    def _src_fp(s):
+        db_cats = tuple(
+            (str(row[0]), row[1] if len(row) > 1 else None)
+            for row in (s.get("db_categories") or [])
+            if isinstance(row, (list, tuple)) and row)
+        return (str(s.get("id") or ""), str(s.get("kind") or ""),
+                bool(s.get("adult")), bool(s.get("drpy")), db_cats)
+
+    return (
+        getattr(cfg_obj, "revision", None), sources_fp,
+        _mediadb_blocked_fingerprint(),
+        bool(charts_on), bool(catalog_on), bool(welfare_on),
+        _standalone_libs.standalone_cat_libs_enabled(),
+        _standalone_libs.standalone_cat_libs_max(),
+        int(t4_count or 0),
+        tuple(_src_fp(s) for s in standalone),
+    )
+
+
+async def _mediadb_sum_counts(key, standalone, charts_on, catalog_on,
+                              welfare_on, t4_count):
+    """取 sum 计数（短 TTL 缓存 + 同键单飞）。
+
+    返回 (counts, total_added, cat_plan, guid_keys)，均为缓存
+    共享对象，调用方只读（合并进 payload 时逐项写入，不改
+    缓存本体）。计算失败不入缓存、异常透传全部等待者，下次
+    请求重试。脚本预暖只在真正计算那次点火（缓存命中不重复
+    点火，warm 本身有缓存+单飞，TTL 后重算再点火补数）。"""
+    hit = _MEDIADB_SUM_CACHE.get(key)
+    if hit is not None and time.monotonic() - hit[0] \
+            < _MEDIADB_SUM_CACHE_TTL_S:
+        return hit[1]
+    task = _MEDIADB_SUM_INFLIGHT.get(key)
+    if task is not None and task.done():
+        # 已结束但回调未清（或失败）：不复用旧结果/旧异常。
+        _MEDIADB_SUM_INFLIGHT.pop(key, None)
+        task = None
+    if task is None:
+        generation = _MEDIADB_SUM_GENERATION
+
+        async def _compute():
+            counts, total_added, cat_plan, guid_keys, warms = \
+                await asyncio.to_thread(
+                    _sum_counts_sync, standalone, charts_on,
+                    catalog_on, welfare_on, t4_count)
+            for s in warms:
+                scope = s["id"]
                 if _is_drpy_lib(s):
                     _managed_task(providers.drpy_home_warm(
                         s, deep_target=providers.DRPY_PREWARM_TARGET),
@@ -1065,85 +1385,110 @@ async def mediadb_sum_impl(request: Request):
                     _managed_task(providers.idj_home_warm(
                         s, deep_target=providers.IDJ_PREWARM_DEEP_TARGET),
                         name=f"idj-warm:{scope}")
-            for cat in cat_plan[scope]:
-                n = await asyncio.to_thread(
-                    _standalone_libs.standalone_cat_count, s, cat)
-                if n:
-                    payload["data"][_standalone_libs.standalone_cat_lib_guid(
-                        scope, cat)] = n
-                    total_added += n
+            result = (counts, total_added, cat_plan, guid_keys)
+            if generation == _MEDIADB_SUM_GENERATION:
+                now = time.monotonic()
+                expired = [k for k, (ts, _v)
+                           in _MEDIADB_SUM_CACHE.items()
+                           if now - ts >= _MEDIADB_SUM_CACHE_TTL_S]
+                for k in expired:
+                    _MEDIADB_SUM_CACHE.pop(k, None)
+                _MEDIADB_SUM_CACHE[key] = (now, result)
+                while len(_MEDIADB_SUM_CACHE) > _MEDIADB_SUM_CACHE_MAX:
+                    _MEDIADB_SUM_CACHE.pop(
+                        next(iter(_MEDIADB_SUM_CACHE)), None)
+            return result
+
+        task = asyncio.ensure_future(_compute())
+        _MEDIADB_SUM_INFLIGHT[key] = task
+
+        def _done(done, _key=key, _task=task):
+            if _MEDIADB_SUM_INFLIGHT.get(_key) is _task:
+                _MEDIADB_SUM_INFLIGHT.pop(_key, None)
+            if not done.cancelled() and done.exception() is not None:
+                _log.debug("mediadb sum compute failed: %s",
+                           done.exception())
+
+        task.add_done_callback(_done)
+    return await asyncio.shield(task)
+
+
+def _sum_hidden_guids(request, data: dict, guid_keys: dict) -> set:
+    """payload 内当前账号无权看的虚拟库 guid 集（缓存外 ACL）。
+
+    只判 payload 里实际出现的 guid（此前判全部虚拟库 guid：
+    200 源时数千 guid 逐个 _viewer_can_open_lib，每次
+    account_can_see 整份 config 深拷贝，是 sum 冻 loop 另一
+    主因）。真实请求走 ViewerContext 快照一次判定：guid→键
+    优先用计数时登记的 guid_keys（分类卡与父库同键，一源一
+    判），上游残留 guid 经每请求 _ViewerCtx 查表反查键；
+    语义与 _viewer_can_open_lib 一致（非虚拟库恒可见）。
+    request 为 None（无查看者上下文/单测桩）保持原判定入口
+    逐 guid 判（含分类卡按父库双保险由 guid_keys 同键覆盖，
+    这里对计数 guid 直接判自身、上游 guid 同样判自身）。"""
+    if request is None:
+        # 分类计数按父库 guid 判定（原双保险口径），同父只判一次；
+        # 上游残留分类 guid 经反查同样按父库判。
+        decisions: dict[str, bool] = {}
+        hidden = set()
+        for guid in data:
+            if guid == "total":
+                continue
+            check = guid
+            key = guid_keys.get(guid) or ""
+            kind, _, ident = key.partition(":")
+            if kind == vlibsmod.K_STANDALONE and ident:
+                check = standalone_lib_guid(ident)
+            elif guid not in guid_keys:
+                cat = _standalone_libs.standalone_cat_of(guid)
+                if cat:
+                    check = standalone_lib_guid(cat[0])
+            if check not in decisions:
+                decisions[check] = _viewer_can_open_lib(request, check)
+            if not decisions[check]:
+                hidden.add(guid)
+        return hidden
+    ctx = _viewer_ctx(request)
+    snap = vlibsmod.ViewerContext.for_user(ctx.user)
+    hidden = set()
+    for guid in data:
+        if guid == "total":
             continue
-        if str(s.get("kind") or "") == "dblib":
-            import dblib as _dblib
-            n = await asyncio.to_thread(_dblib.count, s)
-            if n:
-                payload["data"][standalone_lib_guid(scope)] = n
-                total_added += n
-            continue
-        if str(s.get("kind") or "") == "zhibo":
-            import zhibo as _zb
-            n = _zb.total()
-            if n:
-                payload["data"][standalone_lib_guid(scope)] = n
-                total_added += n
-            continue
-        if _is_script_lib(s):
-            # idj/drpy 独立库计数走 home 缓存：此前只认 catalog
-            # 路由，独立库 sum 恒缺失，库卡显 0/无计数像没数据。
-            # 缓存冷时后台预暖，下次 sum 命中。
-            if _is_drpy_lib(s):
-                n = providers.drpy_cached_count(s)
-                _managed_task(providers.drpy_home_warm(
-                    s, deep_target=providers.DRPY_PREWARM_TARGET),
-                    name=f"script-warm:{scope}")
-            else:
-                n = providers.idj_home_cached_count(s)
-                _managed_task(providers.idj_home_warm(s, deep_target=providers.IDJ_PREWARM_DEEP_TARGET),
-                              name=f"idj-warm:{scope}")
-            if n:
-                payload["data"][standalone_lib_guid(scope)] = n
-                total_added += n
-            continue
-        if scope == "hongguo":
-            # 红果计数只报实际数（引擎片单/已物化），不报
-            # catalog 占位 10000；为 0 时不写计数，点入照常深翻。
-            n = _hongguo_standalone_count()
-            if n:
-                payload["data"][standalone_lib_guid(scope)] = n
-                total_added += n
-            continue
-        if catalog.standalone_available(scope):
-            pool = list(catalogmod.CATALOG_CATEGORIES)
-            if catalogmod._welfare_on() and s.get("adult"):
-                pool = pool + [(c, "", "") for c in catalogmod.WELFARE_CATS]
-            n = sum(catalog.total(c, scope) for c, _, _ in pool)
-            if n:
-                payload["data"][standalone_lib_guid(scope)] = n
-                total_added += n
-    # >>> PRIVATE:CATVOD
-    try:
-        import xlib
-        for cat in _xlib_active_cats():
-            _, n = xlib.library.page(cat["id"], 0, 1)
-            if n:
-                payload["data"][xlib.lib_guid(cat["id"])] = n
-                total_added += n
-    except Exception:
-        _log.debug("mediadb_sum failed", exc_info=True)
-        pass
-    # <<< PRIVATE:CATVOD
+        key = guid_keys.get(guid)
+        if key is None:
+            key = ctx.vkey_for_guid(guid)
+        if key and not snap.can_see(key):
+            hidden.add(guid)
+    return hidden
+
+
+async def mediadb_sum_impl(request: Request):
+    upstream = await forward_upstream(request)
+    if not any_virtual_lib_enabled():
+        return upstream
+    payload = await _json_from_upstream(upstream)
+    if not payload or not isinstance(payload.get("data"), dict):
+        return upstream
+    # 开关/独立库集合在 loop 内快照一次（进缓存键，防开关或
+    # 源集合变化后 TTL 内串旧计数）；重计数整体移工作线程。
+    standalone = standalone_sources_active()
+    charts_on = charts_enabled()
+    catalog_on = catalog_enabled()
+    welfare_on = catalogmod._welfare_on()
+    t4_count = len(t4_browser.sources() or [])
+    key = _mediadb_sum_cache_key(standalone, charts_on, catalog_on,
+                                 welfare_on, t4_count)
+    counts, total_added, _cat_plan, guid_keys = \
+        await _mediadb_sum_counts(key, standalone, charts_on,
+                                  catalog_on, welfare_on, t4_count)
+    for guid, n in counts.items():
+        payload["data"][guid] = n
     # 红果短剧计数（缺省关闭；未载入则为 0）
     if total_added:
         payload["data"]["total"] = int(payload["data"].get("total", 0)) + total_added
     # —— 媒体库可见权限 ——：无权看到的库不露计数（上游数据里若有也一并去掉）。
-    hidden = {g for g in _all_virtual_lib_guids()
-              if not _viewer_can_open_lib(request, g)}
-    # 分类库 guid 已在 _all_virtual_lib_guids 内；再按父库判定
-    # 补一遍计划内分类（双保险），无权账号不露分类计数。
-    for _sid, _cats in cat_plan.items():
-        if not _viewer_can_open_lib(request, standalone_lib_guid(_sid)):
-            hidden.update(_standalone_libs.standalone_cat_lib_guid(_sid, c)
-                          for c in _cats)
+    # ACL 在计数缓存外每请求判定，缓存跨账号共享不串号。
+    hidden = _sum_hidden_guids(request, payload["data"], guid_keys)
     if hidden:
         removed = 0
         for g in hidden:
@@ -1156,7 +1501,6 @@ async def mediadb_sum_impl(request: Request):
             except (TypeError, ValueError):
                 pass
     return JSONResponse(payload)
-
 
 # P2 拆分：本段亦已移入 proxy/lib_inject.py（重导出见上）。
 

@@ -153,7 +153,8 @@ class DbLibE2ETests(unittest.IsolatedAsyncioTestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.tmp = Path(temp.name)
-        env = patch.dict(os.environ, {"FNM_STATE_DIR": str(self.tmp)})
+        env = patch.dict(os.environ, {"FNM_STATE_DIR": str(self.tmp),
+                                      "FNM_ALLOW_PRIVATE_SOURCES": "1"})
         env.start()
         self.addCleanup(env.stop)
         for module, filename in [(configmod, "config"), (storemod, "titles"),

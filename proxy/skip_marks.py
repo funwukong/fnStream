@@ -31,19 +31,45 @@ def _default() -> dict:
             "autoplay_next": True, "custom_hls_skip": False, "updated_at": 0}
 
 
-def _load() -> dict:
+# 解析结果缓存：get/play_config_for 在播放注入热路径上每集都要调，
+# 原先每次都读盘 + json 解析整份文件。按 (路径, mtime_ns, size) 校验
+# 缓存——只 stat 不读盘，外部改文件下一次 stat 即失效，不吃陈旧数据；
+# 本进程写入走 _save 写穿更新缓存。缓存对象只读使用：写路径先
+# dict() 拷贝顶层再改，绝不原地污染缓存（见 set_mark/delete）。
+_CACHE: dict = {"key": None, "users": {}}
+
+
+def _stat_key():
     try:
-        if _STATE.exists():
+        st = _STATE.stat()
+        return (str(_STATE), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (str(_STATE), None, None)
+
+
+def _load() -> dict:
+    """返回 users 映射（缓存引用，调用方只读；写前须拷贝顶层）。"""
+    key = _stat_key()
+    if _CACHE["key"] == key:
+        return _CACHE["users"]
+    users: dict = {}
+    try:
+        if key[1] is not None:
             data = json.loads(_STATE.read_text(encoding="utf-8"))
             if isinstance(data, dict):
-                return data.get("users") or {}
+                users = data.get("users") or {}
     except (OSError, ValueError):  # fork: 上游此处为 bare except，收窄
-        pass  # （读盘/解析失败一律按空标记处理；宽捕获基线不许再涨）
-    return {}
+        users = {}  # （读盘/解析失败一律按空标记处理；宽捕获基线不许再涨）
+    _CACHE["key"] = key
+    _CACHE["users"] = users
+    return users
 
 
 def _save(users: dict) -> None:
     statejson.atomic_write_json(_STATE, {"users": users}, indent=1)
+    # 写穿：落盘成功才更新缓存（失败抛错、缓存保持旧值与磁盘一致）。
+    _CACHE["users"] = users
+    _CACHE["key"] = _stat_key()
 
 
 def _num(value, default=0) -> int:
@@ -123,7 +149,7 @@ def set_mark(guid: str, payload: dict) -> dict:
         mark["custom_hls_skip"] = bool(p["custom_hls_skip"])
     mark["updated_at"] = int(time.time() * 1000)
     with _LOCK:
-        users = _load()
+        users = dict(_load())  # 拷贝顶层，不原地改缓存引用
         mine = dict(users.get(_history.current_user()) or {})
         mine[key] = mark
         users[_history.current_user()] = mine
@@ -134,7 +160,7 @@ def set_mark(guid: str, payload: dict) -> dict:
 def delete(guid: str) -> None:
     key = str(guid or "")
     with _LOCK:
-        users = _load()
+        users = dict(_load())  # 拷贝顶层，不原地改缓存引用
         mine = dict(users.get(_history.current_user()) or {})
         mine.pop(key, None)
         users[_history.current_user()] = mine
@@ -219,17 +245,17 @@ def play_config_for(guid: str, *, is_tv: bool) -> dict:
         return {"guid": str(guid or ""), "skip_opening": 0, "skip_ending": 0}
     try:
         from app import config as _cfg
-        d = _cfg.get() or {}
-        trim_intro = bool(d.get("skip_intro_enabled"))
-        trim_outro = bool(d.get("skip_outro_enabled"))
+        # 热路径单键读（config.get 整份深拷贝每集付一次太贵，见 config.read）。
+        trim_intro = bool(_cfg.read("skip_intro_enabled"))
+        trim_outro = bool(_cfg.read("skip_outro_enabled"))
     except (ImportError, AttributeError, TypeError, ValueError):
         trim_intro = trim_outro = False
     mark = get(guid)
     if not mark.get("updated_at"):
         return {"guid": str(guid or ""), "skip_opening": 0, "skip_ending": 0}
-    out = play_config(guid)
-    if trim_intro:
-        out["skip_opening"] = 0
-    if trim_outro:
-        out["skip_ending"] = 0
-    return out
+    # 直接用已取的 mark 算（play_config(guid) 会再 get 一次）。
+    if not mark["enabled"] or not mark["auto_skip_segments"]:
+        return {"guid": str(guid or ""), "skip_opening": 0, "skip_ending": 0}
+    return {"guid": str(guid or ""),
+            "skip_opening": 0 if trim_intro else mark["skip_opening"],
+            "skip_ending": 0 if trim_outro else mark["skip_ending"]}

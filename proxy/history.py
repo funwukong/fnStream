@@ -36,6 +36,8 @@ GET /play/list 时与官方本地历史合并，让在线条目出现在「继�
 """
 from __future__ import annotations
 
+import asyncio
+import atexit
 import contextvars
 import json
 import re
@@ -368,6 +370,12 @@ class History:
         self._adopted: set[str] = set()
         self._last_flush = 0.0
         self._dirty = False
+        # 后台落盘（防抖 writer）：timer/writing/cond 均在 _LOCK 下读写。
+        self._flush_timer: threading.Timer | None = None
+        self._flush_fire_at = 0.0
+        self._flush_writing = False
+        self._flush_cond = threading.Condition(_LOCK)
+        self._flush_path = None
         self._load()
 
     def _load(self):
@@ -389,64 +397,164 @@ class History:
         u = current_user() if user is None else str(user or "")
         return self._users.setdefault(u, _Bucket())
 
-    def _flush_locked(self, force: bool = False):
-        now = time.time()
-        if not self._dirty:
-            return
-        if not force and now - self._last_flush < _FLUSH_INTERVAL:
-            return
-        try:
-            _STATE.parent.mkdir(parents=True, exist_ok=True)
-            users: dict[str, dict] = {}
-            for u, recs in self._users.items():
-                if not recs:
-                    continue
-                if len(recs) > _MAX:
-                    # 按 bucket 键裁剪（键可能是规范键，不再从 item_guid
-                    # 反推键——同一 item_guid 可能对应多个规范键）。
-                    keep = sorted(recs.items(),
-                                  key=lambda kv: kv[1].get("updated_at", 0),
-                                  reverse=True)[:_MAX]
-                    recs = _Bucket(keep)
-                    self._users[u] = recs
-                users[u] = recs
-            # P2-22：总字节上限——序列化后超 4MB 即按 updated_at 删最旧，
-            # 直至总量回到上限内（至少保留每用户最新 1 条）。
-            payload_users = users
-            while True:
-                blob = json.dumps(
-                    {"users": payload_users, "adopted": sorted(self._adopted)},
-                    ensure_ascii=False)
-                if len(blob.encode("utf-8")) <= _HISTORY_MAX_BYTES:
-                    break
-                # 找到最旧的一条删掉。
-                oldest = None
-                for u, recs in payload_users.items():
-                    for k, v in recs.items():
-                        ts = v.get("updated_at", 0) if isinstance(v, dict) else 0
-                        if oldest is None or ts < oldest[0]:
-                            oldest = (ts, u, k)
-                if oldest is None:
-                    break
-                _, ou, ok = oldest
-                payload_users[ou].pop(ok, None)
-                if not payload_users[ou]:
-                    payload_users.pop(ou, None)
-                if not payload_users:
-                    break
-            import netutil as _netutil
-            _netutil.write_state_json(_STATE, json.dumps(
+    # ---- 落盘：移出事件循环 + 防抖，数据不丢 ----
+    # 原先 record/set_position/delete/all 在 loop 线程上同步序列化 +
+    # 原子写 + fsync（history 可达 4MB），高频上报时每 3s 卡一次 loop。
+    # 现：loop 上调用只置脏 + 安排后台 writer（Timer 防抖合并），
+    # 序列化在 writer 线程持锁做、写盘在锁外做；写失败保留 _dirty
+    # 并定时重试，写期间的新变更由 writer 收尾再刷一轮。同步上下文
+    # （测试/脚本/atexit）保持立即落盘语义；flush() 是同步屏障：
+    # 等后台 writer 完成并把剩余脏数据当场写完才返回。干净退出由
+    # 模块尾 atexit flush 兜底；崩溃窗口只剩 writer 启动的毫秒级
+    # （record 原本就有 3s 限频窗口，现到期自动刷、不再等下一次上报）。
+
+    def _serialize_locked(self) -> str:
+        """持 _LOCK 序列化当前状态为落盘 blob（含条数/字节裁剪）。"""
+        users: dict[str, dict] = {}
+        for u, recs in self._users.items():
+            if not recs:
+                continue
+            if len(recs) > _MAX:
+                # 按 bucket 键裁剪（键可能是规范键，不再从 item_guid
+                # 反推键——同一 item_guid 可能对应多个规范键）。
+                keep = sorted(recs.items(),
+                              key=lambda kv: kv[1].get("updated_at", 0),
+                              reverse=True)[:_MAX]
+                recs = _Bucket(keep)
+                self._users[u] = recs
+            users[u] = recs
+        # P2-22：总字节上限——序列化后超 4MB 即按 updated_at 删最旧，
+        # 直至总量回到上限内（至少保留每用户最新 1 条）。
+        payload_users = users
+        while True:
+            blob = json.dumps(
                 {"users": payload_users, "adopted": sorted(self._adopted)},
-                ensure_ascii=False))
-            self._dirty = False
-            self._last_flush = now
-        except Exception:
+                ensure_ascii=False)
+            if len(blob.encode("utf-8")) <= _HISTORY_MAX_BYTES:
+                return blob
+            # 找到最旧的一条删掉。
+            oldest = None
+            for u, recs in payload_users.items():
+                for k, v in recs.items():
+                    ts = v.get("updated_at", 0) if isinstance(v, dict) else 0
+                    if oldest is None or ts < oldest[0]:
+                        oldest = (ts, u, k)
+            if oldest is None:
+                return blob
+            _, ou, ok = oldest
+            payload_users[ou].pop(ok, None)
+            if not payload_users[ou]:
+                payload_users.pop(ou, None)
+            if not payload_users:
+                return json.dumps(
+                    {"users": payload_users,
+                     "adopted": sorted(self._adopted)},
+                    ensure_ascii=False)
+
+    @staticmethod
+    def _write_blob(path, blob: str) -> bool:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            import netutil as _netutil
+            _netutil.write_state_json(path, blob)
+            return True
+        except (OSError, TypeError, ValueError):
             # 用户数据落盘失败不能静默：直接 warning（低频事件）
             _log.warning("history flush failed", exc_info=True)
+            return False
+
+    def _schedule_flush_locked(self, delay: float) -> None:
+        """安排后台 writer（调用时须持 _LOCK）；已有更早的计时器则复用。"""
+        self._flush_path = _STATE
+        if self._flush_writing:
+            return  # writer 收尾会看到 _dirty 并再刷一轮
+        fire_at = time.monotonic() + max(0.0, delay)
+        if self._flush_timer is not None \
+                and self._flush_fire_at <= fire_at + 0.001:
+            return
+        if self._flush_timer is not None:
+            self._flush_timer.cancel()
+        timer = threading.Timer(max(0.0, delay), self._flush_worker)
+        timer.daemon = True
+        self._flush_timer = timer
+        self._flush_fire_at = fire_at
+        timer.start()
+
+    def _flush_worker(self) -> None:
+        with _LOCK:
+            self._flush_timer = None
+            self._flush_fire_at = 0.0
+            if not self._dirty or self._flush_writing:
+                self._flush_cond.notify_all()
+                return
+            self._flush_writing = True
+            path = self._flush_path or _STATE
+            try:
+                blob = self._serialize_locked()
+            except Exception:
+                _log.warning("history flush failed", exc_info=True)
+                self._flush_writing = False
+                self._schedule_flush_locked(_FLUSH_INTERVAL)
+                self._flush_cond.notify_all()
+                return
+            self._dirty = False  # 写期间的新变更会重新置脏
+        ok = self._write_blob(path, blob)
+        with _LOCK:
+            self._flush_writing = False
+            if ok:
+                self._last_flush = time.time()
+            else:
+                self._dirty = True  # 失败不丢：保留脏标记重试
+            if self._dirty:
+                self._schedule_flush_locked(
+                    0.0 if ok else _FLUSH_INTERVAL)
+            self._flush_cond.notify_all()
+
+    def _flush_sync_locked(self) -> None:
+        """同步屏障落盘（调用时须持 _LOCK）：等 writer、写完脏数据。"""
+        if self._flush_timer is not None:
+            self._flush_timer.cancel()
+            self._flush_timer = None
+            self._flush_fire_at = 0.0
+        while self._flush_writing:
+            self._flush_cond.wait()
+        if not self._dirty:
+            return
+        try:
+            blob = self._serialize_locked()
+        except (AttributeError, KeyError, TypeError, ValueError):
+            _log.warning("history flush failed", exc_info=True)
+            self._schedule_flush_locked(_FLUSH_INTERVAL)
+            return
+        # 序列化后、写盘前释放锁？同步屏障语义优先：持锁写完，
+        # 避免与 writer/新变更交错出旧覆盖新。仅同步上下文走这里。
+        if self._write_blob(_STATE, blob):
+            self._dirty = False
+            self._last_flush = time.time()
+        else:
+            self._schedule_flush_locked(_FLUSH_INTERVAL)
+
+    def _flush_locked(self, force: bool = False):
+        with _LOCK:
+            if not self._dirty:
+                return
+            now = time.time()
+            if not force and now - self._last_flush < _FLUSH_INTERVAL:
+                # 限频窗口内：到期自动刷，不等下一次上报才落盘。
+                self._schedule_flush_locked(
+                    _FLUSH_INTERVAL - (now - self._last_flush))
+                return
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                self._flush_sync_locked()  # 同步上下文：立即落盘
+            else:
+                self._schedule_flush_locked(0.0)  # loop 上：移出 loop
 
     def flush(self):
+        """同步屏障：后台 writer 与剩余脏数据全部落盘后才返回。"""
         with _LOCK:
-            self._flush_locked(force=True)
+            self._flush_sync_locked()
 
     def _adopt_global_if_needed(self, u: str, bucket: dict):
         """升级迁移：旧版历史是全家共享的全局记录。v0.2.48 起按账号隔离，
@@ -700,9 +808,8 @@ class History:
             return self._lookup_locked(bucket, item_guid)
 
     def all(self, user: str | None = None) -> list[dict]:
-        # P2-21：读路径上只在 _dirty 时落盘，且落盘不在全局锁内做磁盘 IO。
-        # 原先 all() 在持有 _LOCK 时调 _flush_locked(force=True)，磁盘
-        # 写盘期间全部 history 操作被堵住。
+        # P2-21：读路径上只在 _dirty 时落盘。loop 上 _flush_locked 只
+        # 安排后台 writer（不做磁盘 IO、不卡 loop）；同步上下文当场写。
         with _LOCK:
             u = current_user() if user is None else str(user or "")
             if u:
@@ -858,6 +965,16 @@ class History:
                 if ck and ck != g and ck in bucket:
                     del bucket[ck]
                     removed = True
+                # turbo 借鉴 4：失效记录（store 已淘汰/源已删）按
+                # item_guid/snapshot.guid/canon_key 扫描匹配删除，
+                # 否则删不掉又透传官方报无权限。
+                for key in list(bucket):
+                    rec = bucket.get(key) or {}
+                    snap = rec.get("snapshot") or {}
+                    if g in (rec.get("item_guid"), rec.get("canon_key"),
+                             snap.get("guid")):
+                        del bucket[key]
+                        removed = True
                 if removed:
                     n += 1
             if n:
@@ -867,6 +984,8 @@ class History:
 
 
 history = History()
+# 干净退出兜底：把防抖窗口内未刷的进度写完（崩溃窗口见 _flush_locked）。
+atexit.register(history.flush)
 
 
 def viewing_stats(days=30):

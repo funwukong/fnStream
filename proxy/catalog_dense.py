@@ -128,6 +128,16 @@ _PAGE_CACHE_MAX = 500      # 页缓存总页数（每页 ≤20 条 brief，500 �
 # 20:19 探活连败、item/list 分钟级）。所有 get_page 的实际拉取共用
 # 这一道门，排队在后台慢慢填缓存，前台有界等待先回已物化条目。
 _PAGE_LOAD_LIMIT = 8
+# 独立库交错流取数纪律（旧日志冻结根因①）：旧版每类都取满 end 条
+# 且全类并发，16 类 × end=72 过取 16 倍（1152 条 brief 构建+
+# remember），与前台抢 loop/连接池。每类只取配额
+# ceil(end/类数)+余量、类并发封顶 3；去重/空类导致 merged 不足
+# end 时只对未耗尽类扩额补取（页缓存命中，不重复打源站）。
+_STANDALONE_CAT_CONCURRENCY = 3
+# 分片合并（根因③）：_append_unique/_merge_standalone_duplicates
+# 在 loop 上逐片处理、片间 sleep(0) 让出，单片约 200 条 brief 的
+# 内容键/标题归一计算不再整段占满事件循环。
+_MERGE_CHUNK = 200
 _page_load_sem: asyncio.Semaphore | None = None
 _page_load_sem_loop = None
 
@@ -167,6 +177,22 @@ _INVALID_REASONS = frozenset({"空数据", "解析失败", "403 拦截"})
 def _invalid_plugin_keys() -> set[str]:
     try:
         import idj as _idjmod
+        # 零拷贝直扫健康表：health_snapshot()/invalid_keys() 每调都把
+        # 整表逐行 dict 拷贝（插件数百时与 all_sources 拷贝叠加成
+        # 每页固定开销）。_read_health 返回同一 dict 对象、行替换
+        # 写入，这里只读判定，口径与 invalid_keys() 完全一致，
+        # 健康恢复下一调立即反映（不进 TTL 缓存）。
+        read_health = getattr(_idjmod, "_read_health", None)
+        if callable(read_health):
+            out = set()
+            for k, v in (read_health() or {}).items():
+                if not isinstance(v, dict) or v.get("ok") is not False:
+                    continue
+                reason = str(v.get("reason")
+                             or _idjmod.failure_reason(v.get("error") or ""))
+                if reason in _INVALID_REASONS:
+                    out.add(str(k))
+            return out
         fn = getattr(_idjmod, "invalid_keys", None)
         if callable(fn):
             return {str(k) for k in fn()}
@@ -185,22 +211,96 @@ def _invalid_plugin_keys() -> set[str]:
         return set()
 
 
+# 源快照缓存（载入慢优化）：all_sources() 每调把全部源逐行浅拷贝，
+# _source_by_id 探测/翻页每调再线性找、blocked_source_ids 每页全扫
+# ——源数百上千时这是每请求固定税。按 (config 对象, revision,
+# sources 列表对象, 长度) 缓存一份 id 索引 + 停用集合：配置写操作
+# 走 save/_persist 必 bump revision 且换 _cfg/sources 对象，手动改
+# config.json 靠 maybe_reload（1s 节流 stat）发现后同样 bump；
+# 原地替换 _cfg["sources"] 靠列表对象身份失效。无 revision 的替身
+# 对象不缓存、走旧路径保正确。缓存持有 sources 列表引用防 id 复用
+# 串号（只留一份旧列表，量级与配置本身相同）。
+_SRC_SNAP_CACHE: tuple | None = None
+_SRC_SNAP_LOCK = threading.Lock()
+
+
+def _source_snapshot():
+    """(id->源行拷贝, 停用 id frozenset)；不可缓存时返回 None。
+
+    索引行是 all_sources() 的浅拷贝（与旧 _source_by_id 返回同形）；
+    调用方不得原地改索引行（_source_by_id 返回再拷贝一份）。
+    重复 id 首行胜出，与旧 next() 线性找口径一致；停用集合口径
+    与旧 blocked_source_ids 的 config 部分一致（all_sources 已滤
+    pyspider 源，不额外纳入）。
+    """
+    global _SRC_SNAP_CACHE
+    try:
+        from config import config as _cfg
+    except (ImportError, AttributeError, RuntimeError):
+        _log.debug("source snapshot config import failed", exc_info=True)
+        return None
+    try:
+        maybe_reload = getattr(_cfg, "maybe_reload", None)
+        if callable(maybe_reload):
+            maybe_reload()
+        rev = getattr(_cfg, "revision", None)
+        raw = getattr(_cfg, "_cfg", None)
+        raw_sources = raw.get("sources") if isinstance(raw, dict) else None
+        if rev is None or not isinstance(raw_sources, list):
+            return None
+        cached = _SRC_SNAP_CACHE
+        if cached is not None and cached[0] is _cfg \
+                and cached[1] == rev and cached[2] is raw_sources \
+                and cached[3] == len(raw_sources):
+            return cached[4], cached[5]
+        rows = _cfg.all_sources()
+        index: dict = {}
+        disabled: set[str] = set()
+        for s in rows:
+            if not isinstance(s, dict):
+                continue
+            sid = s.get("id")
+            try:
+                if sid not in index:
+                    index[sid] = s
+            except TypeError:
+                _log.debug("source snapshot unhashable id", exc_info=True)
+            if not s.get("enabled", True):
+                disabled.add(str(sid or ""))
+        disabled.discard("")
+        snap = (index, frozenset(disabled))
+        with _SRC_SNAP_LOCK:
+            _SRC_SNAP_CACHE = (_cfg, rev, raw_sources,
+                               len(raw_sources), snap[0], snap[1])
+        return snap
+    except (ImportError, OSError, RuntimeError, AttributeError,
+            TypeError, ValueError):
+        _log.debug("source snapshot failed", exc_info=True)
+        return None
+
+
 def blocked_source_ids() -> set[str]:
     """停用或失效插件的源 id 集合（影片应从库中移除）。
 
     停用立即生效；失效只认非瞬态真失败，超时慢源不移除。
     重新启用或健康恢复后不在集合内，缓存影片自动恢复显示
     （只过滤读侧，缓存不删）。
+    停用部分走 revision 源快照缓存（配置一改即失效），失效部分
+    每调零拷贝直扫健康表（恢复立即反映），不再每页全拷贝源表。
     """
-    blocked: set[str] = set()
-    try:
-        from config import config as _cfg
-        for s in _cfg.all_sources():
-            if not s.get("enabled", True):
-                blocked.add(str(s.get("id") or ""))
-    except (ImportError, OSError, RuntimeError, AttributeError,
-            TypeError, ValueError):
-        _log.debug("blocked_source_ids config failed", exc_info=True)
+    snap = _source_snapshot()
+    if snap is not None:
+        blocked = set(snap[1])
+    else:
+        blocked = set()
+        try:
+            from config import config as _cfg
+            for s in _cfg.all_sources():
+                if not s.get("enabled", True):
+                    blocked.add(str(s.get("id") or ""))
+        except (ImportError, OSError, RuntimeError, AttributeError,
+                TypeError, ValueError):
+            _log.debug("blocked_source_ids config failed", exc_info=True)
     for key in _invalid_plugin_keys():
         blocked.add("idj-" + key)
     blocked.discard("")
@@ -252,6 +352,40 @@ def take_visible_briefs(briefs, limit: int, blocked=None) -> list[dict]:
             if len(out) >= limit:
                 break
     return out
+
+
+def visible_window(briefs, offset: int, limit: int,
+                   blocked=None) -> tuple[list[dict], bool]:
+    """可见窗口单遍切片：返回 (rows, 是否已攒满一窗)。
+
+    无 blocked 直接 list 切片 O(limit)，不再整表拷贝再切；有
+    blocked 单遍扫描、攒满 offset+limit 条可见即停，不先建
+    offset+limit 长的中间列表再切片。攒不满说明已扫到表尾
+    （调用方据此深翻补齐），与旧 count+take 两遍口径一致。
+    """
+    offset = max(0, int(offset))
+    limit = max(0, int(limit))
+    if limit <= 0:
+        return [], True
+    if blocked is None:
+        blocked = blocked_source_ids()
+    if not blocked:
+        rows = list(briefs[offset:offset + limit])
+        return rows, len(rows) >= limit
+    rows = []
+    seen_visible = 0
+    end = offset + limit
+    for b in briefs:
+        if not _brief_visible(b, blocked):
+            continue
+        if seen_visible >= offset:
+            rows.append(b)
+            if len(rows) >= limit:
+                return rows, True
+        seen_visible += 1
+        if seen_visible >= end:
+            break
+    return rows, len(rows) >= limit
 
 
 class DenseWindowMixin:
@@ -365,14 +499,26 @@ class DenseWindowMixin:
 
     @classmethod
     def _append_unique(cls, rows: list[dict], dense: list[dict], seen: set,
-                       content: set | None = None) -> int:
+                       content: set | None = None,
+                       state: dict | None = None) -> int:
         """去重追加。content 为调用方增量维护的内容键集合（P1-C8）：
         传了就直接用，不再每次重建全量去重集合；不传则按旧逻辑重建
         （一次性合并的临时列表用）。内容键重复时把对方线路并入保留
-        卡，不再整卡丢弃丢线（修 bug「独立库双线路重复显示」）。"""
-        if content is None:
-            content = {key for b in dense if (key := cls._content_key(b)) is not None}
-        by_key: dict | None = None
+        卡，不再整卡丢弃丢线（修 bug「独立库双线路重复显示」）。
+        state 为分片调用的跨片状态（content/by_key），异步分片版
+        传同一 dict 逐片调用，语义与整批一次调用完全一致。"""
+        if state is not None:
+            content = state.get("content")
+            if content is None:
+                content = {key for b in dense
+                           if (key := cls._content_key(b)) is not None}
+                state["content"] = content
+            by_key = state.get("by_key")
+        else:
+            if content is None:
+                content = {key for b in dense
+                           if (key := cls._content_key(b)) is not None}
+            by_key = None
         added = 0
         for brief in rows:
             guid = brief.get("guid")
@@ -398,10 +544,30 @@ class DenseWindowMixin:
                     by_key.setdefault(key, brief)
             dense.append(brief)
             added += 1
+        if state is not None:
+            state["by_key"] = by_key
         return added
 
     @classmethod
-    def _merge_standalone_duplicates(cls, rows: list[dict]) -> list[dict]:
+    async def _append_unique_async(cls, rows: list[dict],
+                                   dense: list[dict], seen: set,
+                                   content: set | None = None) -> int:
+        """_append_unique 分片版：大批合并片间让出事件循环。"""
+        if len(rows) <= _MERGE_CHUNK:
+            return cls._append_unique(rows, dense, seen, content)
+        state: dict = {}
+        if content is not None:
+            state["content"] = content
+        added = 0
+        for i in range(0, len(rows), _MERGE_CHUNK):
+            added += cls._append_unique(
+                rows[i:i + _MERGE_CHUNK], dense, seen, state=state)
+            await asyncio.sleep(0)
+        return added
+
+    @classmethod
+    def _merge_standalone_duplicates(cls, rows: list[dict],
+                                     state: dict | None = None) -> list[dict]:
         """独立库单源内重复合并：同名（归一）+ 年份不冲突 + 类型
         不冲突（uhd/未知为通配）视为同一条目多线路，合并为一张卡、
         线路并入保留卡。年份都明确且不同（翻拍）或类型明确不同
@@ -418,8 +584,12 @@ class DenseWindowMixin:
             k = classify(str(b.get("type_name") or "")) or b.get("catalog_cat")
             return None if k in (None, "uhd") else k
 
-        out: list[dict] = []
-        by_title: dict[str, list[dict]] = {}
+        if state is not None:
+            out = state.setdefault("out", [])
+            by_title = state.setdefault("by_title", {})
+        else:
+            out = []
+            by_title = {}
         for brief in rows:
             title = norm_title(brief)
             kept = None
@@ -442,6 +612,20 @@ class DenseWindowMixin:
                 cls._merge_brief_lines(kept, brief)
         return out
 
+    @classmethod
+    async def _merge_standalone_duplicates_async(
+            cls, rows: list[dict]) -> list[dict]:
+        """_merge_standalone_duplicates 分片版：片间让出事件循环。"""
+        if len(rows) <= _MERGE_CHUNK:
+            return cls._merge_standalone_duplicates(rows)
+        state: dict = {}
+        out: list[dict] = []
+        for i in range(0, len(rows), _MERGE_CHUNK):
+            out = cls._merge_standalone_duplicates(
+                rows[i:i + _MERGE_CHUNK], state=state)
+            await asyncio.sleep(0)
+        return out
+
     # -------------------------------------------------- dense 快照
     def _dense_path_obj(self) -> Path:
         env = os.environ.get("FNM_STATE_DIR")
@@ -452,13 +636,19 @@ class DenseWindowMixin:
     def _dense_path(self) -> str:
         return str(self._dense_path_obj())
 
-    def _save_dense(self) -> None:
+    def _save_dense(self, generation=None) -> None:
         """密集缓冲快照（每类前 44 条）：冷重启首窗秒回，不必等跨源翻页。"""
         # P2-24：调度合并标志——连续滚动 20 页原先排 20 个 2 秒后全量
         # 快照写盘；现只保留一个待触发的调度，写完才允许再排。
         self._dense_save_scheduled = False
+        # reset 后旧 Timer 不得把已删快照写回（generation 守卫）。
+        if generation is not None and generation != self._cache_generation:
+            return
         try:
             with self._lock:
+                if generation is not None and \
+                        generation != self._cache_generation:
+                    return
                 snap = {k: v[:44] for k, v in list(self._dense.items())[:80] if v}
                 cur = dict(self._scanned_page)
             path = self._dense_path_obj()
@@ -546,7 +736,7 @@ class DenseWindowMixin:
                 return 0
             stopped = False
             for pg_i, rows in pages:
-                added = self._append_unique(
+                added = await self._append_unique_async(
                     rows, dense, seen,
                     self._dense_content.setdefault(sk, set()))
                 if added:
@@ -582,7 +772,8 @@ class DenseWindowMixin:
                 # 会卡住所有请求（单 worker）。Timer 线程执行，_save_dense
                 # 内部已用锁取快照。
                 import threading as _threading
-                _t = _threading.Timer(2.0, self._save_dense)
+                _t = _threading.Timer(2.0, self._save_dense,
+                                      args=(generation,))
                 _t.daemon = True
                 _t.start()
             except Exception:
@@ -614,26 +805,35 @@ class DenseWindowMixin:
         if scope != AGG_SCOPE and scope in blocked:
             return []
         need = offset + limit
+        # 热路径单遍：已物化够一窗直接切片返回（无 blocked 时
+        # O(limit) 切片，有 blocked 扫到窗尾即停），不再整表
+        # list 拷贝 + count/take 两遍扫描。同步扫描段无 await，
+        # dense 引用在事件循环内不会被并发改写，无需拷贝快照。
+        rows, full = visible_window(
+            self._dense.get(sk) or [], offset, limit, blocked)
         for _round in range(4):
-            dense = self._dense.get(sk) or []
-            if count_visible_briefs(dense, blocked, cap=need) >= need:
+            if full:
                 break
-            before = len(dense)
+            before = len(self._dense.get(sk) or [])
             # 同一 (scope, cat) 单飞：网页端超时后继续刷新、TV/App
             # 同时进库时，不要让两个协程同时写 dense 状态。
             async with self._window_lock(sk):
-                cur = list(self._dense.get(sk) or [])
+                cur = self._dense.get(sk) or []
                 visible = count_visible_briefs(cur, blocked, cap=need)
                 if visible < need:
                     await self._extend_dense(
                         scope, cat, need + (len(cur) - visible))
             if len(self._dense.get(sk) or []) <= before:
                 break  # 深翻无新增（到顶/源空），不再空转
+            rows, full = visible_window(
+                self._dense.get(sk) or [], offset, limit, blocked)
+        if not full:
+            # 深翻无新增/轮次耗尽：按当前 dense 再切一次，收下
+            # 等锁期间其它任务补进来的条目（与旧实现尾部重切同口径）。
+            rows, full = visible_window(
+                self._dense.get(sk) or [], offset, limit, blocked)
         if generation != self._cache_generation:
             return []
-        dense = list(self._dense.get(sk) or [])
-        rows = take_visible_briefs(
-            dense, offset + limit, blocked)[offset:offset + limit]
         # 预取触发面扩宽（issue#25 P0-1）：分类库窗口集数不足的
         # 条目后台补 detail（限量 8、全局门控不阻塞出墙）。
         try:
@@ -706,14 +906,17 @@ class DenseWindowMixin:
             return []
         key = (scope, cat, page)
         generation = self._cache_generation
+        # blocked 单次快照：命中/未命中共用同一份，不在 catalog
+        # lock 内重算、两次快照也不会不一致。
+        blocked = frozenset(blocked_source_ids())
         with self._lock:
             hit = self._page_cache.get(key)
             if hit:
                 ts, data, ttl = hit
                 if _monotonic() - ts < ttl:
-                    if scope != AGG_SCOPE and scope in blocked_source_ids():
+                    if scope != AGG_SCOPE and scope in blocked:
                         return []
-                    return filter_blocked_briefs(list(data))
+                    return filter_blocked_briefs(list(data), blocked)
                 self._page_cache.pop(key, None)
             fut = self._inflight.get(key)
             if fut is not None and fut.get_loop() is not asyncio.get_running_loop():
@@ -770,36 +973,63 @@ class DenseWindowMixin:
 
             asyncio.create_task(work())
         briefs = await asyncio.shield(fut)
-        if scope != AGG_SCOPE and scope in blocked_source_ids():
+        if scope != AGG_SCOPE and scope in blocked:
             return []
-        return filter_blocked_briefs(list(briefs or []))
+        return filter_blocked_briefs(list(briefs or []), blocked)
 
     def cached_page_posters(self, cat: str, n: int = 8,
                             scope: str = AGG_SCOPE) -> list[str]:
         """纯本地、零网络：从已缓存的首页/密集列表取海报，供媒体库卡片秒回。"""
         out: list[str] = []
-        with self._lock:
-            # 优先已翻好的去重密集列表（最新），其次首页缓存
-            dense = self._dense.get(self._scope_key(scope, cat)) or []
-            pool = list(dense)
-            hit = self._page_cache.get((scope, cat, 1))
-            if hit and _monotonic() - hit[0] < hit[2]:
-                for b in hit[1]:
-                    if b not in pool:
-                        pool.append(b)
-            pool = filter_blocked_briefs(pool)
-            seen = set()
-            for b in pool:
+        blocked = frozenset(blocked_source_ids())
+        seen: set = set()
+
+        def _take(briefs) -> bool:
+            for b in briefs:
+                if blocked and not _brief_visible(b, blocked):
+                    continue
                 p = b.get("poster") or ""
                 if p and p not in seen:
                     seen.add(p)
                     out.append(p)
                     if len(out) >= n:
-                        break
+                        return True
+            return False
+
+        with self._lock:
+            # 优先已翻好的去重密集列表（最新），其次首页缓存。
+            # 不整表拷贝/过滤：dense 攒满 n 张即停（热路径只扫
+            # 头部），不够才建 guid 集补首页缓存的新条目。
+            dense = self._dense.get(self._scope_key(scope, cat)) or []
+            if _take(dense):
+                return out
+            hit = self._page_cache.get((scope, cat, 1))
+            if hit and _monotonic() - hit[0] < hit[2]:
+                seen_g = {b.get("guid") for b in dense}
+                _take([b for b in hit[1]
+                       if b.get("guid") not in seen_g])
         return out
 
-    def _briefs_from_vods(self, vods: list, source: dict, route: dict,
-                          scope: str, cat: str) -> list[dict]:
+    @staticmethod
+    def _slim_ep_dicts(sources: dict) -> dict:
+        """目录 brief 逐集瘦身（根因②）：集 dict 只留非空字段。
+
+        Episode.__dict__ 每集十余字段、多数为空/False；目录页数百
+        brief × 数十集 × 多线路时，空字段占内存与序列化大头。
+        消费者一律 .get 读可选集字段（已核查），缺失与空等价；
+        title/url/direct 恒保留。"""
+        return {name: [{k: v for k, v in e.__dict__.items()
+                        if v or k in ("title", "url", "direct")}
+                       for e in eps]
+                for name, eps in sources.items()}
+
+    def _briefs_from_vods_pure(self, vods: list, source: dict, route: dict,
+                               scope: str, cat: str) -> list[dict]:
+        """vod → brief 纯构建（无共享状态副作用，可进线程）。
+
+        旧版在事件循环上整页构建：400 vod × 40 集 × 3 线实测
+        loop lag 257ms（冻结帮凶③）。uhd 派生抄写是共享 dense
+        副作用，拆到 _apply_uhd_derived 在 loop 上分片做。"""
         from config import config as _cfg
         from inject import slim_brief
         briefs = []
@@ -843,8 +1073,7 @@ class DenseWindowMixin:
                 "poster": t.poster, "overview": t.overview,
                 "remarks": t.remarks, "score": t.score,
                 "actor": t.actor, "director": t.director, "area": t.area,
-                "lines": {name: [e.__dict__ for e in eps]
-                          for name, eps in t.sources.items()},
+                "lines": self._slim_ep_dicts(t.sources),
                 "catalog_cat": cat, "catalog_scope": scope,
                 "catalog_source": route["source_id"],
                 # P0-6：来源分类路由（与 catalog_* 同源，供 libfilter
@@ -852,22 +1081,70 @@ class DenseWindowMixin:
                 "catalog_route": {"source": source["id"],
                                   "type_id": route["type_id"], "cat": cat},
             }))
+        return briefs
+
+    def _uhd_derived_rows(self, briefs: list, scope: str,
+                          cat: str) -> list[dict]:
+        if cat == "uhd" or not briefs:
+            return []
+        return [{**b, "catalog_cat": "uhd",
+                 "catalog_route": {**b["catalog_route"], "cat": "uhd"}}
+                for b in briefs
+                if is_uhd_title(b["title"], b.get("remarks", ""))]
+
+    def _apply_uhd_derived(self, briefs: list, scope: str,
+                           cat: str) -> None:
         # 派生 4K：浏览电影/剧集等分类时，带 4K 画质信号的片顺手抄一份进
         # 同作用域的 uhd 密集列表——源分类名里没有“4K”时 4K 库也能有内容。
-        if cat != "uhd" and briefs:
-            uhd_sk = self._scope_key(scope, "uhd")
-            uhd_seen = self._seen_guids.setdefault(uhd_sk, set())
-            uhd_dense = self._dense.setdefault(uhd_sk, [])
-            self._append_unique([
-                {**b, "catalog_cat": "uhd",
-                 "catalog_route": {**b["catalog_route"], "cat": "uhd"}}
-                for b in briefs if is_uhd_title(b["title"], b.get("remarks", ""))
-            ], uhd_dense, uhd_seen,
-                self._dense_content.setdefault(uhd_sk, set()))
-            # uhd 追加也走淘汰（P1-C8）：原先只 _extend_dense 调淘汰，
-            # uhd 派生追加可绕过上限独自膨胀。
-            self._enforce_dense_limits_locked(keep_sk=uhd_sk)
-            self._dense_count[uhd_sk] = len(uhd_dense)
+        rows = self._uhd_derived_rows(briefs, scope, cat)
+        if not rows:
+            return
+        uhd_sk = self._scope_key(scope, "uhd")
+        uhd_seen = self._seen_guids.setdefault(uhd_sk, set())
+        uhd_dense = self._dense.setdefault(uhd_sk, [])
+        self._append_unique(
+            rows, uhd_dense, uhd_seen,
+            self._dense_content.setdefault(uhd_sk, set()))
+        # uhd 追加也走淘汰（P1-C8）：原先只 _extend_dense 调淘汰，
+        # uhd 派生追加可绕过上限独自膨胀。
+        self._enforce_dense_limits_locked(keep_sk=uhd_sk)
+        self._dense_count[uhd_sk] = len(uhd_dense)
+
+    async def _apply_uhd_derived_async(self, briefs: list, scope: str,
+                                       cat: str) -> None:
+        rows = self._uhd_derived_rows(briefs, scope, cat)
+        if not rows:
+            return
+        uhd_sk = self._scope_key(scope, "uhd")
+        uhd_seen = self._seen_guids.setdefault(uhd_sk, set())
+        uhd_dense = self._dense.setdefault(uhd_sk, [])
+        await self._append_unique_async(
+            rows, uhd_dense, uhd_seen,
+            self._dense_content.setdefault(uhd_sk, set()))
+        self._enforce_dense_limits_locked(keep_sk=uhd_sk)
+        self._dense_count[uhd_sk] = len(uhd_dense)
+
+    def _briefs_from_vods(self, vods: list, source: dict, route: dict,
+                          scope: str, cat: str) -> list[dict]:
+        briefs = self._briefs_from_vods_pure(vods, source, route, scope, cat)
+        self._apply_uhd_derived(briefs, scope, cat)
+        return briefs
+
+    async def _briefs_from_vods_async(self, vods: list, source: dict,
+                                      route: dict, scope: str,
+                                      cat: str) -> list[dict]:
+        """loop 安全版：纯构建移线程，uhd 副作用回 loop 分片。"""
+        if len(vods) <= 40:
+            return self._briefs_from_vods(vods, source, route, scope, cat)
+        # 分片进线程：整批一线程仍靠 GIL 与 loop 抢 CPU，片间
+        # sleep(1ms) 给 loop 留出处理前台请求的窗口。
+        briefs: list[dict] = []
+        for i in range(0, len(vods), 100):
+            briefs.extend(await asyncio.to_thread(
+                self._briefs_from_vods_pure,
+                vods[i:i + 100], source, route, scope, cat))
+            await asyncio.sleep(0.001)
+        await self._apply_uhd_derived_async(briefs, scope, cat)
         return briefs
 
     def _briefs_from_idj_rows(self, rows: list, source: dict,
@@ -900,8 +1177,7 @@ class DenseWindowMixin:
                 "remarks": t.remarks, "score": t.score,
                 "actor": t.actor, "director": t.director, "area": t.area,
                 "duration": int(t.duration or 0),
-                "lines": {name: [e.__dict__ for e in eps]
-                          for name, eps in t.sources.items()},
+                "lines": self._slim_ep_dicts(t.sources),
                 "locator": dict(t.locator or {}),
                 "catalog_cat": AI_ADULT_CAT, "catalog_scope": scope,
                 "catalog_source": route["source_id"],
@@ -970,8 +1246,11 @@ class DenseWindowMixin:
                               None, timeout)
         rows = (res.get("items") or []) if isinstance(res, dict) \
             else (res or [])
-        return self._briefs_from_idj_rows(
-            rows if isinstance(rows, list) else [], source, route, scope)
+        rows = rows if isinstance(rows, list) else []
+        if len(rows) > 40:
+            return await asyncio.to_thread(
+                self._briefs_from_idj_rows, rows, source, route, scope)
+        return self._briefs_from_idj_rows(rows, source, route, scope)
 
     async def _load_ai_adult_page(self, scope: str, page: int, need: int,
                                   routes: list[dict],
@@ -1020,7 +1299,7 @@ class DenseWindowMixin:
                         continue
                     if generation != self._cache_generation:
                         return []
-                    if _extend(self._briefs_from_vods(
+                    if _extend(await self._briefs_from_vods_async(
                             vods, source, route, scope, AI_ADULT_CAT)):
                         break
         synthetic = [r for r in routes if r.get("kind") == "idj"]
@@ -1129,7 +1408,8 @@ class DenseWindowMixin:
                     if not isinstance(res, tuple):
                         continue
                     source, route, vods, _pc = res
-                    for b in self._briefs_from_vods(vods, source, route, scope, base_cat):
+                    for b in await self._briefs_from_vods_async(
+                            vods, source, route, scope, base_cat):
                         g = b.get("guid")
                         if g and g not in seen_g:
                             seen_g.add(g)
@@ -1158,7 +1438,8 @@ class DenseWindowMixin:
                     # 回填子类真实页数：total() 立刻从 MAX_PAGES 收紧到源站
                     # 实际页数，前端不会对着空页无限滚动。
                     self._subcat_pc[(scope, base_cat, _genre_key(genre))] = _pc
-                briefs = self._briefs_from_vods(vods, source, route, scope, base_cat)
+                briefs = await self._briefs_from_vods_async(
+                    vods, source, route, scope, base_cat)
                 if briefs:
                     return await asyncio.to_thread(store.remember_merged, briefs)
         return []
@@ -1182,13 +1463,16 @@ class DenseWindowMixin:
             async with self._standalone_warm_sem:
                 src = self._source_by_id(scope)
                 pool = list(dict.fromkeys(CATS + list(WELFARE_CATS))) if (_welfare_on() and src and src.get("adult")) else CATS
-                page_sem = asyncio.Semaphore(4)
+                # 预热纪律（冻结根因④）：每作用域类并发 2（旧 4，
+                # 叠加 2 作用域=8 路取页）；前台忙超时直接跳过
+                # 本类预热（锦上添花，下轮再试），不排队挤前台。
+                page_sem = asyncio.Semaphore(2)
 
                 async def _warm_page(cat):
-                    # 预热前台让路：载入在途等空闲再取页（封顶防饿死）。
                     try:
                         import foreground as _fg
-                        await _fg.wait_idle(timeout=15.0)
+                        if not await _fg.wait_idle(timeout=10.0):
+                            return []
                     except (ImportError, RuntimeError):
                         _log.debug("foreground gate unavailable",
                                    exc_info=True)
@@ -1226,7 +1510,7 @@ class DenseWindowMixin:
                 return []
             stopped = False
             for pg_i, rows in pages:
-                added = self._append_unique(rows, out, seen)
+                added = await self._append_unique_async(rows, out, seen)
                 if added:
                     empty_streak = 0
                 else:
@@ -1237,7 +1521,8 @@ class DenseWindowMixin:
                     break
             if stopped:
                 break
-        return self._merge_standalone_duplicates(out)[offset:offset + limit]
+        merged = await self._merge_standalone_duplicates_async(out)
+        return merged[offset:offset + limit]
 
     # --------------------------------------- 单源独立库：跨四类交错窗口
     def _standalone_detail_hook(self, scope: str, rows: list) -> None:
@@ -1303,6 +1588,7 @@ class DenseWindowMixin:
         if getattr(self, "_standalone_snapshot_pending", False):
             return
         self._standalone_snapshot_pending = True
+        _generation = self._cache_generation
         payload = {
             f"cms:{scope}": {
                 "kind": "cms-merged", "source_id": scope,
@@ -1316,6 +1602,8 @@ class DenseWindowMixin:
         async def _write():
             try:
                 await asyncio.sleep(3.0)
+                if _generation != self._cache_generation:
+                    return
                 import standalone_snapshot as _snap
                 await asyncio.to_thread(_snap.save_streams, payload)
             except asyncio.CancelledError:
@@ -1335,23 +1623,61 @@ class DenseWindowMixin:
 
     async def _build_standalone_merged(self, scope: str, cats: list,
                                        end: int, generation: int):
-        """交错流构建本体（前台构建与快照后台重建共用）。"""
-        results = await asyncio.gather(
-            *[self._source_cat_window(scope, c, 0, end) for c in cats],
-            return_exceptions=True)
-        per: list[list[dict]] = []
-        total = 0
-        for c, r in zip(cats, results):
-            per.append(r if isinstance(r, list) else [])
-            if isinstance(r, list):
-                total += self.total(c, scope)
-        merged: list[dict] = []
-        seen: set[str] = set()
-        maxlen = max((len(x) for x in per), default=0)
-        interleaved = [arr[i] for i in range(maxlen)
-                       for arr in per if i < len(arr)]
-        self._append_unique(interleaved, merged, seen)
-        merged = self._merge_standalone_duplicates(merged)
+        """交错流构建本体（前台构建与快照后台重建共用）。
+
+        取数纪律（冻结根因①）：每类只取配额
+        ceil(end/类数)+余量（余量=max(4, 配额/4)），类并发封顶
+        _STANDALONE_CAT_CONCURRENCY；旧版每类取满 end 且全类
+        并发，16 类过取 16 倍。去重/空类使 merged 不足 end 时，
+        只对返回满配额（未耗尽）的类扩额补取，扩额走页缓存
+        不重复打源站；全部耗尽或配额达 end 即停，merged 语义
+        与旧版一致（交错顺序/去重不变，只是少取用不上的尾部）。
+        """
+        n = max(1, len(cats))
+        quota = -(-end // n)
+        quota += max(4, quota // 4)
+        quota = min(quota, end)
+        sem = asyncio.Semaphore(_STANDALONE_CAT_CONCURRENCY)
+        per: list[list[dict]] = [[] for _ in cats]
+        fetched_ok: list[bool] = [False] * len(cats)
+
+        async def _fetch_cat(idx: int, want: int) -> None:
+            async with sem:
+                try:
+                    rows = await self._source_cat_window(
+                        scope, cats[idx], 0, want)
+                except (httpx.HTTPError, TimeoutError, OSError,
+                        ValueError, TypeError, RuntimeError):
+                    _log.debug("standalone cat window failed: %s %s",
+                               scope, cats[idx], exc_info=True)
+                    return
+            if isinstance(rows, list):
+                per[idx] = rows
+                fetched_ok[idx] = True
+
+        async def _merge_now() -> list[dict]:
+            merged: list[dict] = []
+            seen: set[str] = set()
+            maxlen = max((len(x) for x in per), default=0)
+            interleaved = [arr[i] for i in range(maxlen)
+                           for arr in per if i < len(arr)]
+            await self._append_unique_async(interleaved, merged, seen)
+            return await self._merge_standalone_duplicates_async(merged)
+
+        await asyncio.gather(
+            *[_fetch_cat(i, quota) for i in range(len(cats))])
+        merged = await _merge_now()
+        while len(merged) < end and quota < end:
+            # 未耗尽类 = 返回满配额；扩额翻倍补取，耗尽类不重打。
+            live = [i for i in range(len(cats))
+                    if fetched_ok[i] and len(per[i]) >= quota]
+            if not live:
+                break
+            quota = min(end, max(quota + 1, quota * 2))
+            await asyncio.gather(*[_fetch_cat(i, quota) for i in live])
+            merged = await _merge_now()
+        total = sum(self.total(c, scope)
+                    for c, ok in zip(cats, fetched_ok) if ok)
         with self._lock:
             if generation != self._cache_generation or \
                     scope in self._forgotten_sources:

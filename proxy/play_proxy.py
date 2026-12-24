@@ -22,6 +22,7 @@ from fastapi import APIRouter, Request, Response
 from starlette.requests import ClientDisconnect
 from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
 
+import netutil as _netutil
 from fnlog import get_logger
 
 _log = get_logger("app")  # 与 app._log 同一 logger 对象
@@ -59,16 +60,16 @@ async def stream_list(guid: str, request: Request):
 
 @play_router.post("/v/api/v1/stream/list")
 async def stream_list_post(request: Request):
-    from app import _stream_list_impl, forward_upstream  # noqa: E402 延迟导入：避免与 app.py 循环导入
+    from app import _play_payload_guid, _stream_list_impl, forward_upstream  # noqa: E402 延迟导入：避免与 app.py 循环导入
     body = await _json_body(request)
-    guid = str(body.get("guid") or body.get("item_guid") or "")
+    guid = _play_payload_guid(body)
     if not guid:
         return await forward_upstream(request)
     return await _stream_list_impl(guid, request)
 
 
 async def _stream_list_impl(guid: str, request: Request):
-    from app import _CHART_FAILED_TS, _CHART_FAILED_TTL, _DURATION_PROBE_TIMEOUT, _NOT_HLS, _PENDING_MEDIA_CHART, _cached_playlist_seconds, _chart_key_open, _denied_lib_response, _get_playlist_cached, _instant_stream_payload, _is_pansou_line_name, _load_t4_detail, _monotonic, _online_guid_viewable, _playlist_total_seconds, _qualities, _remember_episode_duration, _seeded_media_target, _skip_adjusted_duration, _viewer_ctx, _warm_playlist, _xlib_on, _xlib_stream_payload, chart_cache, episode_guid, forward_upstream, hgdj_enabled, hgdjmod, history, inj, media_guid, start_resolve_chart, store, t4_media, t4_metadata, t4_service  # noqa: E402 延迟导入：避免与 app.py 循环导入
+    from app import _CHART_FAILED_TS, _CHART_FAILED_TTL, _DURATION_PROBE_TIMEOUT, _NOT_HLS, _PENDING_MEDIA_CHART, _cached_playlist_seconds, _ensure_playable_detail, _log_play_miss, _pending_chart_put, _chart_key_open, _denied_lib_response, _get_playlist_cached, _instant_stream_payload, _is_pansou_line_name, _load_t4_detail, _monotonic, _online_guid_viewable, _playlist_total_seconds, _qualities, _remember_episode_duration, _seeded_media_target, _skip_adjusted_duration, _viewer_ctx, _warm_playlist, _xlib_on, _xlib_stream_payload, chart_cache, episode_guid, forward_upstream, hgdj_enabled, hgdjmod, history, inj, media_guid, start_resolve_chart, store, t4_media, t4_metadata, t4_service  # noqa: E402 延迟导入：避免与 app.py 循环导入
     error = await _load_t4_detail(guid, request)
     if error is not None:
         return error
@@ -108,6 +109,8 @@ async def _stream_list_impl(guid: str, request: Request):
             sl["qualities"] = quals
             sl["cloud_storage_info"] = None
         return JSONResponse({"code": 0, "msg": "", "data": sl})
+    # 播放入口懒加载兜底（issue#27）：直达点播时集未加载先补 detail。
+    await _ensure_playable_detail(guid)
     # 线路卡 guid：按 guid 中携带的影片/线路/集序号返回流容器。
     # 种子身份只决定“播哪条线的第几集”；起播仍走竞速（见 play/play）。
     seeded = _seeded_media_target(guid, request)
@@ -139,10 +142,11 @@ async def _stream_list_impl(guid: str, request: Request):
                 # 打开详情/线路菜单也不能同步等搜源：启动后台匹配并立即返回占位线路，
                 # 真正播放时 play/info/preset 会等待同一单飞任务。
                 start_resolve_chart(guid)
-                _PENDING_MEDIA_CHART[media_guid(guid)] = guid
+                _pending_chart_put(media_guid(guid), guid)
                 return JSONResponse({"code": 0, "msg": "",
                                      "data": _instant_stream_payload(media_guid(guid))})
             if not brief:
+                _log_play_miss("stream/list", guid, "no_brief")
                 return await forward_upstream(request)
             sl = inj.stream_list(brief)
             if inj.is_tv(brief):
@@ -308,52 +312,135 @@ def _apply_marks(row: dict) -> dict:
     return row
 
 
+# 详情关联：万级标题池全池打分百毫秒级，绝不在事件循环内算。
+# 异步路径（_attach_related_async）循环内只做缓存查询（len + 指纹，
+# 不拷贝池子），未命中才把快照+打分放进 to_thread，同 guid 单飞，
+# 等待超 _RELATED_WAIT_S 熔断先返回详情（后台算完进缓存，下次命中）。
+_RELATED_WAIT_S = 1.0
+_RELATED_INFLIGHT: dict = {}
+
+
+def _related_enabled() -> bool:
+    from app import config  # noqa: E402 延迟导入：避免与 app.py 循环导入
+    try:
+        return bool(config.read("related_enabled", True))
+    except Exception as exc:
+        _log.debug("related config check failed: %s", type(exc).__name__)
+        return False
+
+
+def _related_probe(brief: dict):
+    """缓存查询（廉价，事件循环内可跑）：不 list() 拷贝标题池，
+    只取 len 与 dense 指纹作分桶键。返回 (items|None, 键参数)。"""
+    from app import catalog, store  # noqa: E402 延迟导入：避免与 app.py 循环导入
+    from related import related_cache_lookup
+    pool_version = getattr(store, "titles_version", 0)
+    dense_fp = catalog.dense_fingerprint()
+    key_kw = {"pool_version": pool_version, "dense_fingerprint": dense_fp,
+              "pool_len": len(store._titles), "dense_len": sum(dense_fp)}
+    return related_cache_lookup(brief, **key_kw), key_kw
+
+
+def _related_compute(brief: dict, key_kw: dict) -> list:
+    """快照池子 + 打分 + 写缓存。耗时段，只在工作线程（或同步兼容
+    路径）执行：池子快照也在线程内做，事件循环不付全拷贝成本；
+    并发入库改 dict 大小时 list() 会抛 RuntimeError，重试几次。"""
+    from app import catalog, catalogmod, store  # noqa: E402 延迟导入：避免与 app.py 循环导入
+    from related import related_cache_store, related_for_with_dense
+    pool = None
+    for _ in range(3):
+        try:
+            pool = list(store._titles.values())
+            break
+        except RuntimeError:
+            continue
+    if pool is None:
+        pool = list(store._titles.values())
+
+    def _dense():
+        # 入选不足时才拼 dense（related_for_with_dense 懒调用）：
+        # 主池已满 12 条时不白付 15 类 cached_dense 的拷贝/过滤。
+        dense: list[dict] = []
+        for _cat in catalogmod.CATS:
+            dense.extend(catalog.cached_dense(_cat, 40))
+        return dense
+
+    items = related_for_with_dense(brief, pool, _dense)
+    related_cache_store(brief, items, **key_kw)
+    return items
+
+
+def _set_recommendations(data: dict, items) -> None:
+    if items:
+        from app import inj  # noqa: E402 延迟导入：避免与 app.py 循环导入
+        data["recommendations"] = [inj.search_item(b) for b in items]
+
+
 def _attach_related(data: dict, brief: dict) -> None:
-    """详情页下方挂关联作品（recommendations 字段）。
+    """详情页下方挂关联作品（recommendations 字段）——同步兼容版。
 
     只用 store 里已收录的片（用户浏览过的分类/搜索结果），不调外部接口。
     冷启动兜底：已浏览池入选不足 12 条时，再用分类 dense（catalog 已物化、
     纯本地、零网络）补候选、统一打分；打分、门槛、上限、海报要求不变。
     字段名按“官方详情响应常嵌套相关推荐数组”的公开观察推断，未在官方
     文档里核实；客户端是否渲染以真机实测为准。关掉 related_enabled 即停用。
+
+    注意：未命中缓存时本函数在当前线程打分，详情异步路径必须用
+    _attach_related_async（打分进 to_thread），本版仅供同步调用方/测试。
     """
-    from app import catalog, catalogmod, config, inj, store  # noqa: E402 延迟导入：避免与 app.py 循环导入
-    try:
-        if not config.read("related_enabled",True):
-            return
-    except Exception as exc:
-        _log.debug("related config check failed: %s", type(exc).__name__)
+    if not _related_enabled():
         return
     try:
-        from related import (DEFAULT_LIMIT, related_cache_lookup,
-                             related_cache_store, related_for,
-                             related_for_with_dense)
-        pool = list(store._titles.values())
-        # 内存工人 3：按 guid 缓存。失效依据 = 标题池代际 + dense 指纹；
-        # 命中时不再全池扫描，dense 列表也不用现拼。
-        pool_version = getattr(store, "titles_version", 0)
-        dense_fp = catalog.dense_fingerprint()
-        dense_len = sum(dense_fp)
-        items = related_cache_lookup(
-            brief, pool_version=pool_version, dense_fingerprint=dense_fp,
-            pool_len=len(pool), dense_len=dense_len)
+        items, key_kw = _related_probe(brief)
         if items is None:
-            items = related_for(brief, pool)
-            if len(items) < DEFAULT_LIMIT:
-                dense: list[dict] = []
-                for _cat in catalogmod.CATS:
-                    dense.extend(catalog.cached_dense(_cat, 40))
-                if dense:
-                    items = related_for_with_dense(brief, pool, dense)
-            related_cache_store(
-                brief, items, pool_version=pool_version,
-                dense_fingerprint=dense_fp, pool_len=len(pool),
-                dense_len=dense_len)
+            items = _related_compute(brief, key_kw)
     except Exception as exc:
         _log.debug("related failed: %s", type(exc).__name__)
         return
-    if items:
-        data["recommendations"] = [inj.search_item(b) for b in items]
+    _set_recommendations(data, items)
+
+
+async def _attach_related_async(data: dict, brief: dict) -> None:
+    """_attach_related 的异步版：详情热路径用。
+
+    缓存命中直接挂；未命中把快照+打分放进 to_thread（事件循环只等
+    不算），同 guid 并发详情单飞共用一个任务；等待超 _RELATED_WAIT_S
+    熔断——本次详情先不带推荐返回，后台任务继续算并写缓存，下次命中。
+    """
+    if not _related_enabled():
+        return
+    try:
+        items, key_kw = _related_probe(brief)
+        if items is None:
+            guid = brief.get("guid") or ""
+            task = _RELATED_INFLIGHT.get(guid)
+            if task is None:
+                task = asyncio.ensure_future(
+                    asyncio.to_thread(_related_compute, brief, key_kw))
+                _RELATED_INFLIGHT[guid] = task
+
+                def _done(t, _guid=guid):
+                    if _RELATED_INFLIGHT.get(_guid) is t:
+                        _RELATED_INFLIGHT.pop(_guid, None)
+                    # 等待熔断后无人 await 时也要取走异常，避免
+                    # "exception never retrieved" 警告。
+                    if not t.cancelled() and t.exception() is not None:
+                        _log.debug("related compute failed: %s",
+                                   type(t.exception()).__name__)
+
+                task.add_done_callback(_done)
+            try:
+                items = await asyncio.wait_for(
+                    asyncio.shield(task), timeout=_RELATED_WAIT_S)
+            except asyncio.TimeoutError:
+                _log.debug("related compute timeout, detail first")
+                return
+    except (ImportError, AttributeError, TypeError, KeyError, ValueError,
+            RuntimeError, OSError) as exc:
+        # 窄捕获：不吞 CancelledError（详情请求取消须正常传播）。
+        _log.debug("related failed: %s", type(exc).__name__)
+        return
+    _set_recommendations(data, items)
 
 
 def _mark_lib_keys(guid: str) -> list:
@@ -665,18 +752,20 @@ def _online_play_info(guid: str, request: Request) -> dict | None:
 
 @play_router.post("/v/api/v1/play/info")
 async def play_info(request: Request):
-    from app import _CHART_DETAIL_WAIT, _PENDING_MEDIA_CHART, _attach_play_duration, _chart_key_open, _client_of, _denied_lib_response, _diag_play_info, _load_t4_detail, _mirror_item_ts, _online_guid_viewable, _online_play_info, _parse_line_item_guid, _pick_episode, _viewer_ctx, _vod_play_info, _warm_playlist, _xlib_on, _xlib_play_info, chart_cache, clientmod, forward_upstream, hgdj_enabled, hgdjmod, history, inj, media_guid, start_resolve_chart, store, video_guid  # noqa: E402 延迟导入：避免与 app.py 循环导入
+    from app import _CHART_DETAIL_WAIT, _PENDING_MEDIA_CHART, _attach_play_duration, _chart_key_open, _client_of, _denied_lib_response, _diag_play_info, _ensure_playable_detail, _load_t4_detail, _log_play_miss, _mirror_item_ts, _online_guid_viewable, _online_play_info, _parse_line_item_guid, _pending_chart_put, _pick_episode, _play_payload_guid, _viewer_ctx, _vod_play_info, _warm_playlist, _xlib_on, _xlib_play_info, chart_cache, clientmod, forward_upstream, hgdj_enabled, hgdjmod, history, inj, media_guid, start_resolve_chart, store, video_guid  # noqa: E402 延迟导入：避免与 app.py 循环导入
     import json
     body = await _json_body(request)
-    guid = body.get("item_guid", "")
+    guid = _play_payload_guid(body)
     client = _client_of(request)
     # P0-3：已知在线标题但打不开任一归属库时直接 -6，不再往下走取流。
     if _online_guid_viewable(request, guid, _ctx=_viewer_ctx(request)) is False:
         return _denied_lib_response()
     if _parse_line_item_guid(guid):
+        await _ensure_playable_detail(guid)
         line_info = _vod_play_info(guid, client)
         if line_info is not None:
             return line_info
+        _log_play_miss("play/info", guid, "line_item_unresolved")
     error = await _load_t4_detail(guid, request)
     if error is not None:
         return error
@@ -731,6 +820,7 @@ async def play_info(request: Request):
         return JSONResponse({"code": 0, "msg": "",
                              "data": clientmod.normalize_detail(info, client)})
 
+    await _ensure_playable_detail(guid)
     ep = store.get_episode(guid)
     if ep:
         info = inj.episode_play_info(ep)
@@ -764,10 +854,7 @@ async def play_info(request: Request):
             meta = chart_cache.get_guid(guid) or {}
             cat = meta.get("cat", "tv")
             typ = "Movie" if cat == "movie" else "TV"
-            _PENDING_MEDIA_CHART[media_guid(guid)] = guid
-            if len(_PENDING_MEDIA_CHART) > 1000:
-                for _k in list(_PENDING_MEDIA_CHART)[:500]:
-                    _PENDING_MEDIA_CHART.pop(_k, None)
+            _pending_chart_put(media_guid(guid), guid)
             info = {
                 "grand_guid": "", "guid": guid, "parent_guid": "",
                 "play_config": None, "ts": 0, "type": typ,
@@ -796,9 +883,11 @@ async def play_info(request: Request):
             _prewarm_from_info(info)
             return JSONResponse({"code": 0, "msg": "",
                                  "data": clientmod.normalize_detail(info, client)})
+        _log_play_miss("play/info", guid, "no_brief")
         return await forward_upstream(request)
     info = _online_play_info(guid, request)
     if info is None:
+        _log_play_miss("play/info", guid, "online_info_none")
         return await forward_upstream(request)
     _prewarm_from_info(info)
     return JSONResponse({"code": 0, "msg": "",
@@ -1096,6 +1185,21 @@ async def stream_post(request: Request):
     import json
     body = await _json_body(request)
     mg = body.get("media_guid", "")
+    if not mg:
+        # 仅 item_guid 载荷（turbo 借鉴 5）：反查真实集/标题后
+        # 合成 media guid 走同一取流链；解析不到保持空透传。
+        from app import _play_payload_guid, ep_media_guid, media_guid as _mg_of
+        _g = _play_payload_guid(body)
+        if _g and store.get_episode(_g):
+            mg = ep_media_guid(_g)
+        elif _g and store.get_title_by_guid(_g):
+            _brief = store.get_title_by_guid(_g)
+            if inj.is_tv(_brief):
+                _egs = store.tv_episode_guids(_g, regular_only=True)
+                _eg, _ = history.resume_for_title(_g, _egs) if _egs else (None, 0)
+                mg = ep_media_guid(_eg) if _eg else _mg_of(_g)
+            else:
+                mg = _mg_of(_g)
     # 红果 media_guid 不在 store：不接会透传官方报「没有访问权限」。
     from app import hgdj_enabled as _hg_on, hgdjmod as _hgmod  # noqa: E402
     if _hg_on() and _hgmod.is_hgdj_media_guid(mg):
@@ -1345,10 +1449,25 @@ def _guess_wrapper(target: dict) -> tuple[str, bool]:
 
 @play_router.post("/v/api/v1/play/play")
 async def play_play(request: Request):
-    from app import PANSOU_LINE, _chart_key_open, _denied_lib_response, _guess_wrapper, _instant_play_response, _is_pansou_line_name, _line_choices, _line_of_bitrate, _online_target_viewable, _pansou_clear_user_pick, _pansou_manual_arm, _pansou_mark_real_play, _pansou_mark_user_pick, _pansou_switch_allowed, _seeded_media_target, _t4_play_response, _t4_selected_target, _viewer_ctx, _warm_playlist, chart_guid_by_media, _client_of, clientmod, forward_upstream, hgdj_enabled, hgdjmod, start_resolve_chart, store, t4, vg_for  # noqa: E402 延迟导入：避免与 app.py 循环导入
+    from app import PANSOU_LINE, _chart_key_open, _denied_lib_response, _ensure_playable_detail, _guess_wrapper, _instant_play_response, _is_pansou_line_name, _line_choices, _line_of_bitrate, _log_play_miss, _online_target_viewable, _pansou_clear_user_pick, _pansou_manual_arm, _pansou_mark_real_play, _pansou_mark_user_pick, _pansou_switch_allowed, _seeded_media_target, _t4_play_response, _t4_selected_target, _viewer_ctx, _warm_playlist, chart_guid_by_media, _client_of, clientmod, forward_upstream, hgdj_enabled, hgdjmod, history, inj, start_resolve_chart, store, t4, vg_for  # noqa: E402 延迟导入：避免与 app.py 循环导入
     import json
     body = await _json_body(request)
     mg = body.get("media_guid", "")
+    if not mg:
+        # 仅 item_guid 载荷（turbo 借鉴 5）：反查真实集/标题后
+        # 合成 media guid 走同一取流链；解析不到保持空透传。
+        from app import _play_payload_guid, ep_media_guid, media_guid as _mg_of
+        _g = _play_payload_guid(body)
+        if _g and store.get_episode(_g):
+            mg = ep_media_guid(_g)
+        elif _g and store.get_title_by_guid(_g):
+            _brief = store.get_title_by_guid(_g)
+            if inj.is_tv(_brief):
+                _egs = store.tv_episode_guids(_g, regular_only=True)
+                _eg, _ = history.resume_for_title(_g, _egs) if _egs else (None, 0)
+                mg = ep_media_guid(_eg) if _eg else _mg_of(_g)
+            else:
+                mg = _mg_of(_g)
     # 原代码此函数未定义 client，HGDJ 分支引用会 NameError；拆分时补齐。
     client = _client_of(request)
     if hgdj_enabled() and hgdjmod.is_hgdj_media_guid(mg):
@@ -1369,6 +1488,11 @@ async def play_play(request: Request):
                                  "data": clientmod.normalize_detail(info, client)})
         return JSONResponse({"code": 0, "msg": "", "data": {}})
     base_target = _seeded_media_target(mg, request) or store.resolve_media_guid(mg)
+    if not base_target:
+        # 懒加载兜底（issue#27）：集未加载时先补 detail 再重试解析。
+        await _ensure_playable_detail(mg)
+        base_target = _seeded_media_target(mg, request) \
+            or store.resolve_media_guid(mg)
     # P0-3：已知在线标题但打不开任一归属库时直接 -6。
     if base_target is not None \
             and _online_target_viewable(request, base_target, mg, _ctx=_viewer_ctx(request)) is False:
@@ -1383,6 +1507,7 @@ async def play_play(request: Request):
         start_resolve_chart(chart_g)
         return _instant_play_response(mg, body.get("video_guid", ""))
     if not base_target:
+        _log_play_miss("play/play", mg, "media_unresolved")
         return await forward_upstream(request)
     if base_target.get("t4"):
         try:
@@ -1628,6 +1753,12 @@ async def direct_proxy(mg: str, request: Request):
                                     "index": target.get("index", 0)})
         return RedirectResponse(f"{ONLINE_PREFIX}/{mg}/preset.m3u8?{q}",
                                 status_code=302)
+    # SSRF 私网拦截（第 10 项）：绝对上游地址回源前校验；根相对
+    # 自调用地址（网盘原画）是本服务自身，不在此列。命中出占位，
+    # 不记忆坏线（不是线路故障，是地址被策略拒绝）。
+    if src_url.startswith(("http://", "https://")) and \
+            await _upstream_url_blocked(src_url):
+        return _direct_to_placeholder(mg, request)
     # 网盘原画直出 mp4：src 是本服务根相对地址，经回环自调用（注入网盘 Cookie）
     src_url = _self_url(src_url)
     fwd = dict(target.get("headers") or {})
@@ -1672,6 +1803,10 @@ async def direct_proxy(mg: str, request: Request):
                 fwd = dict(target.get("headers") or {})
                 if request.headers.get("range"):
                     fwd["Range"] = request.headers["range"]
+                if str(target.get("url") or "").startswith(
+                        ("http://", "https://")) and \
+                        await _upstream_url_blocked(target["url"]):
+                    return _direct_to_placeholder(mg, request)
                 try:
                     req = ext_client(request).build_request(
                         "GET", target["url"], headers=fwd)
@@ -1691,6 +1826,10 @@ async def direct_proxy(mg: str, request: Request):
         invalidate_idj_resolved(target)
         if restore_idj_unresolved(target):
             await _resolve_if_needed(target, request)
+            if str(target.get("url") or "").startswith(
+                    ("http://", "https://")) and \
+                    await _upstream_url_blocked(target["url"]):
+                return _direct_to_placeholder(mg, request)
             src_url = _self_url(target.get("url") or "")
             fwd = dict(target.get("headers") or {})
             if request.headers.get("range"):
@@ -1907,18 +2046,29 @@ async def play_record_delete(request: Request):
         if body:
             j = json.loads(body)
             if isinstance(j, dict):
-                g = j.get("item_guid") or j.get("guid")
+                g = (j.get("item_guid") or j.get("guid")
+                     or j.get("item_guids") or j.get("guids"))
                 ids = g if isinstance(g, list) else ([g] if g else [])
             elif isinstance(j, list):
                 ids = [x.get("item_guid") if isinstance(x, dict) else x for x in j]
     except ValueError:
         _log.debug("play_record_delete failed", exc_info=True)
         ids = []
-    ids = [_normalize_history_guid(g) for g in ids
-           if g and (store.get_title_by_guid(_normalize_history_guid(g))
-                     or store.get_episode(_normalize_history_guid(g)))]
-    if ids:
-        history.delete(ids)
+    # turbo 借鉴 4：失效在线记录（store 已淘汰/源已删/季卡目录卡）
+    # 本地删并回成功，不透传官方报无权限；纯未知本地 guid 才透传。
+    raw_ids = [g for g in ids if isinstance(g, str) and g]
+    norm_ids = []
+    online_shaped = False
+    for g in raw_ids:
+        n = _normalize_history_guid(g)
+        if n != g or store.get_title_by_guid(n) or store.get_episode(n) \
+                or history.get(n) or history.get(g):
+            online_shaped = True
+        for x in (g, n):
+            if x and x not in norm_ids:
+                norm_ids.append(x)
+    removed = history.delete(norm_ids) if norm_ids else 0
+    if removed or online_shaped:
         return JSONResponse({"code": 0, "msg": "", "data": True})
     return await forward_upstream(request)
 
@@ -2339,8 +2489,29 @@ async def _await_pending_chart(mg: str) -> str:
 
 def _seg_url(mg: str, absolute: str, qs: str = "") -> str:
     from app import b64e  # noqa: E402 延迟导入：避免与 app.py 循环导入
+    # SSRF 私网拦截（第 10 项）字面层：清单里的分片/密钥地址若是
+    # 字面私网/回环/内网后缀/非 http(s)，不生成 /seg 代理地址
+    # （否则服务端会被清单牵着回源内网），改指占位分片保持清单
+    # 结构完整、播放器不硬报错。域名解析到私网的 DNS 层判定在
+    # /seg 回源入口做（seg_serve，见报告集成点）；局域网自建源
+    # 走 netutil 白名单开关放行。
+    if _netutil.url_blocked_literal(absolute):
+        _log.warning("分片地址命中私网拦截 host=%s",
+                     urllib.parse.urlsplit(absolute).hostname)
+        return f"{ONLINE_PREFIX}/{mg}/_placeholder/placeholder.ts"
     suffix = f"&{qs}" if qs else ""
     return f"{ONLINE_PREFIX}/{mg}/seg?u={b64e(absolute)}{suffix}"
+
+
+async def _upstream_url_blocked(url: str) -> bool:
+    """直链上游 SSRF 判定（字面+DNS，fake-ip/白名单放行）。"""
+    try:
+        await _netutil.validate_public_http_url_async(url)
+        return False
+    except _netutil.BlockedUrlError:
+        _log.warning("直链地址命中私网拦截 host=%s",
+                     urllib.parse.urlsplit(url).hostname)
+        return True
 
 
 # >>> PRIVATE:DDUO

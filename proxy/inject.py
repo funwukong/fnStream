@@ -305,10 +305,10 @@ def _ep_count(b: dict) -> int:
     # 集数相加：否则单集电影有 N 条线路会被错算成 N 集、误判成连载剧。取单条
     # 线路的最大集数作为该片真实集数。移植上游（§3#8 同批）。
     lines = b.get("lines", {}) or {}
-    # 存量 pyspider 标记集（模块已移除）不计数：纯 py brief
-    # 集数归零、判 Movie 无选集墙，优雅降级。
-    return max((sum(1 for ep in e
-                    if not (isinstance(ep, dict) and ep.get("pyspider")))
+    # 集数与可播同口径（issue#27）：只数可播集（标记或 URL 形态
+    # 复判，providers.ep_is_playable），存量 pyspider 不计数。
+    # 此前全集计数、集索引只收可播集，显示有集却点播解析不到。
+    return max((sum(1 for ep in e if providers.ep_is_playable(ep))
                 for e in lines.values()), default=0)
 
 
@@ -600,12 +600,9 @@ def episode_list(b: dict, season: int | None = None,
         eps = [_st.store.get_episode(eg) for eg in _st.store.tv_episode_guids(guid)]
         eps = [e for e in eps if season is None or e["season"] == season]
     else:
-        # 与 store._direct_eps 一致：存量 pyspider 标记集不进选集
-        eps = [e for e in b["lines"].get(line, [])
-               if not e.get("pyspider")
-               and (e.get("direct") or e.get("resolve")
-                    or e.get("drpy") or e.get("catvod")
-                    or e.get("dblib"))]
+        # 与 store._direct_eps 一致：可播口径含 URL 形态复判，
+        # 存量 pyspider 标记集不进选集（issue#27）。
+        eps = _st.store._playable_eps(b["lines"].get(line, []))
     out = []
     season_count = _season_count(b)
     metadata = _series_metadata(b)

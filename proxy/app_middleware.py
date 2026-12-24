@@ -151,6 +151,10 @@ def _is_foreground_path(p: str) -> bool:
 async def _access_impl(request: Request, call_next):
     started = time.monotonic()
     _fg_on = _is_foreground_path(request.url.path)
+    _p = request.url.path
+    if (_p.startswith(("/v/api/v1/play/", "/v/api/v1/stream/list"))
+            or _p.endswith(("/preset.m3u8", "/main.m3u8"))):
+        _fg.note_playback_start()
     if _fg_on:
         _fg.note_start()
         _fg.ensure_lag_monitor()
@@ -166,6 +170,10 @@ async def _access_inner(request: Request, call_next, started: float):
     # Keep the management surface available while disabled so the extension can
     # be turned back on; all client-facing requests fall through to fnOS.
     _path = request.url.path
+    if _path == "/_ext/healthz":
+        # 探活只测事件循环：不读 config（锁内落盘 flock/fsync 时
+        # 探活等锁会误判卡死）、不做鉴权/历史上下文。
+        return await call_next(request)
     if (not bool(config.read("extension_enabled", True))
             and _path != "/v/online-admin"
             and not _path.startswith("/v/api/ext/")
@@ -435,7 +443,37 @@ async def ext_get_retry(req: Request, url: str, headers: dict | None = None,
                 break
             per_try = remain if timeout is None else min(timeout, remain)
         try:
-            r = await client.get(url, headers=headers or {}, timeout=per_try)
+            # 手动逐跳重定向：每跳目标过 SSRF 私网判定（字面+DNS），
+            # 公网 302 到私网不再被 follow_redirects 直接带进去。
+            _url = url
+            _hdrs = dict(headers or {})
+            for _hop in range(6):
+                try:
+                    r = await client.get(_url, headers=_hdrs,
+                                         timeout=per_try,
+                                         follow_redirects=False)
+                except TypeError:
+                    # 单测替身 client 不认 follow_redirects：回退旧调用
+                    r = await client.get(_url, headers=_hdrs,
+                                         timeout=per_try)
+                    break
+                if r.status_code not in (301, 302, 303, 307, 308):
+                    break
+                _loc = r.headers.get("location") or ""
+                if not _loc:
+                    break
+                _next = urllib.parse.urljoin(_url, _loc)
+                import netutil as _netutil
+                await _netutil.validate_public_http_url_async(_next)
+                await r.aclose()
+                if (urllib.parse.urlsplit(_next).netloc.lower()
+                        != urllib.parse.urlsplit(_url).netloc.lower()):
+                    _hdrs = {k: v for k, v in _hdrs.items()
+                             if k.lower() not in ("cookie", "authorization")}
+                _url = _next
+            else:
+                raise httpx.TooManyRedirects(
+                    "ext_get_retry too many redirects")
             if r.status_code not in _RETRY_STATUS or attempt == tries - 1:
                 return r
             await r.aclose()

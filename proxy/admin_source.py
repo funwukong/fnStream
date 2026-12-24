@@ -265,7 +265,7 @@ async def ext_source_refresh(request: Request):
     refresh_timeout = max(0.0, min(60.0, refresh_timeout))
     try:
         routes_info = await asyncio.wait_for(
-            catalog.refresh_routes(config.enabled_sources()),
+            catalog.refresh_routes(config.enabled_sources(), manual=True),
             timeout=refresh_timeout) or {}
     except asyncio.TimeoutError:
         # 后台补跑：这里不能直接 await，起个任务就走。
@@ -840,7 +840,10 @@ async def ext_source_export():
     if idj:
         try:
             import idj as _idjmod
-            idj, scripts = _idjmod.export_payload(idj)
+            # export_payload 读 registry + 逐脚本读文件 base64（同步 IO）：
+            # 移出事件循环，插件多时不卡播放/搜索。
+            idj, scripts = await asyncio.to_thread(
+                _idjmod.export_payload, idj)
         except Exception:  # noqa: BLE001
             _log.debug("source export: idj payload failed", exc_info=True)
     # source_meta：置顶/标签/拖拽序/排序模式/优先级随备份走，
