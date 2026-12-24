@@ -322,6 +322,7 @@ class Diag3Tests(unittest.IsolatedAsyncioTestCase):
 
     async def test_diag_does_not_change_history_file(self):
         await self.record(self.ffzy_eps[0], ts=600, duration=3600)
+        self.history.flush()  # 防抖 writer 先落盘，diag 只读断言才不竞态
         state = Path(histmod._STATE)
         before = state.read_bytes() if state.exists() else b""
         await self.diag(self.dytt_eps[0])
