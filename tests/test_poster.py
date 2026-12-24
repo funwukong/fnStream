@@ -44,6 +44,12 @@ def _clear_poster_ok_cache(tmp_path, monkeypatch):
     monkeypatch.setattr(poster_proxy, "_POSTER_DISK_DIR",
                         tmp_path / "poster_disk")
     monkeypatch.setattr(poster_proxy, "_poster_disk_gc_last", 0.0)
+    # SSRF DNS 校验有专门用例；海报并发/缓存用例不依赖真实 DNS，
+    # 否则 CI 干净环境解析 .test 主机串行化会污染信号量峰值断言。
+    import netutil
+    async def _allow(url, *, timeout=1.0):
+        return url
+    monkeypatch.setattr(netutil, "validate_public_http_url_async", _allow)
     yield
     poster_proxy.reset_ok_cache()
     poster_proxy._POSTER_NEG_CACHE.clear()
