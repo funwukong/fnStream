@@ -4,6 +4,8 @@ import asyncio
 import pytest
 
 import catalog as mod
+import catalog_dense as densemod
+import catalog_routes as routesmod
 from catalog import Catalog
 
 
@@ -15,6 +17,7 @@ def brief(guid, title="同一作品", year="2024", kind="电影"):
 @pytest.fixture
 def cat(monkeypatch, tmp_path):
     monkeypatch.setattr(mod, "ROUTE_STATE", tmp_path / "routes.json")
+    monkeypatch.setattr(routesmod, "ROUTE_STATE", tmp_path / "routes.json")
     obj = Catalog()
     obj._routes[obj._scope_key(mod.AGG_SCOPE, "movie")] = [{"pagecount": 2}]
     return obj
@@ -171,6 +174,7 @@ def test_reset_stops_real_loader_before_mapping_and_store(cat, monkeypatch, scop
             return [{"vod_name": "old 4K"}], 1
 
         monkeypatch.setattr(mod, "_fetch_category_page", fetch)
+        monkeypatch.setattr(densemod, "_fetch_category_page", fetch)
         task = asyncio.create_task(cat.get_page("movie", 1, scope))
         await entered.wait()
         cat.reset()

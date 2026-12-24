@@ -24,7 +24,7 @@ def test_defaults_load_without_file(monkeypatch, tmp_path):
     # （存量配置已保存的值不受影响，v2→v3 迁移语义见下方用例）
     assert cfg["acl_default_visible"] is False
     assert cfg["acl_default_online"] is False
-    assert cfg["admin_token"] == "fnstream"  # 首次/未设置默认令牌
+    assert len(cfg["admin_token"]) == 64 and cfg["admin_token"] != "fnstream"  # 安装生成随机令牌
     assert cfg["admin_token_created_at"] > 0
     assert any(s["id"] == "baofeng" for s in cfg["sources"])
 
@@ -82,10 +82,10 @@ def test_deprecated_keys_removed(monkeypatch, tmp_path):
     # 旧配置里残留的该键加载时丢弃、不报错，且不再出现在默认值里。
     assert "t4_sources" not in c.get()
     assert "t4_sources" not in config_mod.DEFAULTS
-    # 遗留键 tmdb_api_key：从未被任何代码读取（全仓库仅 DEFAULTS 与注释引用），
-    # 旧配置里残留的该键加载时丢弃、不报错，且不再出现在默认值里。
-    assert "tmdb_api_key" not in c.get()
-    assert "tmdb_api_key" not in config_mod.DEFAULTS
+    # tmdb_api_key 已是正式配置项（TMDB 海报补全在读）：旧配置里的值
+    # 原样保留，不再当遗留键丢弃。
+    assert c.get()["tmdb_api_key"] == "deadbeef"
+    assert "tmdb_api_key" in config_mod.DEFAULTS
 
 
 def test_save_backups_old_config(monkeypatch, tmp_path):
@@ -102,11 +102,13 @@ def test_save_backups_old_config(monkeypatch, tmp_path):
 def test_corrupt_config_restored_from_backup(monkeypatch, tmp_path):
     state = _patch_state(monkeypatch, tmp_path)
     c = config_mod.Config()
+    c.save({"hot_limit": 111})
     c.save({"hot_limit": 123})
-    # 主配置写坏，备份里有 hot_limit=123。
+    # 主配置写坏：备份是写前备份（P0-6），最新一份是第二次保存前的
+    # hot_limit=111，恢复回滚到上一份好配置，而非刚写入的值。
     state.write_text("{not json", encoding="utf-8")
     c2 = config_mod.Config()
-    assert c2.get()["hot_limit"] == 123
+    assert c2.get()["hot_limit"] == 111
     assert c2._restored_from_backup is True
 
 

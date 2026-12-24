@@ -34,6 +34,7 @@ import httpx
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "proxy"))
 
 import app as appmod
+import mediadb_list as mediadbmod
 import charts as chartmod
 import config as configmod
 import history as histmod
@@ -376,7 +377,7 @@ class ChartPosterColdCacheTests(unittest.IsolatedAsyncioTestCase):
     async def test_cold_cache_refreshes_once_and_poster_filled(self):
         # 冷缓存：请求不等待刷新，先出空海报卡，后台刷新一次；
         # 刷新完成后失效短缓存，下一次请求海报补齐。
-        appmod._chart_kick_last = float("-inf")
+        mediadbmod._chart_kick_last = float("-inf")
         appmod._invalidate_mediadb_list_cache()
         rows = await self._chart_rows()
         for cat, row in rows.items():
@@ -390,7 +391,7 @@ class ChartPosterColdCacheTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(row["poster"].startswith("/online/"), cat)
 
     async def test_refresh_failure_keeps_empty_poster_and_returns(self):
-        appmod._chart_kick_last = float("-inf")
+        mediadbmod._chart_kick_last = float("-inf")
         appmod._invalidate_mediadb_list_cache()
         self.charts.fail = True
         rows = await self._chart_rows()
@@ -400,7 +401,7 @@ class ChartPosterColdCacheTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(row["poster"], "", cat)
 
     async def test_slow_refresh_bounded_to_five_seconds(self):
-        appmod._chart_kick_last = float("-inf")
+        mediadbmod._chart_kick_last = float("-inf")
         appmod._invalidate_mediadb_list_cache()
         self.charts.slow = True
         t0 = time.monotonic()

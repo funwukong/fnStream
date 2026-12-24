@@ -144,12 +144,17 @@ def test_build_playlist_body_short_circuits_on_resolve_error():
 
 
 def test_resolve_error_marks_line_bad_for_failover():
-    src = (Path(__file__).resolve().parents[1] / "proxy" / "hls_race.py").read_text(
-        encoding="utf-8")
-    i = src.index('if picked.get("resolve_error"):')
-    # 首个命中在 _build_playlist_body；找到 _serve_normal 里那处
-    j = src.index('if picked.get("resolve_error"):', i + 10)
-    seg = src[j:j + 500]
+    # main 5989c7e 时实现全在 hls_race.py；拆分后 hls_race 只是薄路由层，
+    # 真实实现分别在 playlist_build._build_playlist_body（短路）与
+    # play_routes._hls_main_inner._serve_normal（标坏线），断言改读这两处。
+    proxy = Path(__file__).resolve().parents[1] / "proxy"
+    build_src = (proxy / "playlist_build.py").read_text(encoding="utf-8")
+    i = build_src.index('if picked.get("resolve_error"):')
+    assert "return None, None" in build_src[i:i + 200]
+    routes_src = (proxy / "play_routes.py").read_text(encoding="utf-8")
+    # 首个命中在 _serve_normal 入口；其后须标坏线再回 502
+    j = routes_src.index('if picked.get("resolve_error"):')
+    seg = routes_src[j:j + 500]
     assert "_mark_line_bad(picked)" in seg
 
 

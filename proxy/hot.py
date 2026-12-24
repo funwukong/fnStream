@@ -17,6 +17,9 @@ import time
 from dataclasses import asdict
 
 import httpx
+
+import netutil
+import statejson
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -120,7 +123,7 @@ async def collect_hot(sources: list[dict], limit_per_source: int,
             return await fetch_source_hot(client, source, limit_per_source,
                                           pages_per_source)
 
-    async with httpx.AsyncClient(follow_redirects=True, trust_env=False) as client:
+    async with netutil.async_client(follow_redirects=True) as client:
         results = await asyncio.gather(*[bounded(s) for s in sources],
                                        return_exceptions=True)
 
@@ -251,7 +254,7 @@ class HotCache:
                 if isinstance(j, dict) and isinstance(j.get("items"), list):
                     self._apply(j)
                     return
-            except Exception:
+            except (OSError, ValueError, TypeError, AttributeError, KeyError):
                 _log.debug("load failed", exc_info=True)
                 pass
             self._meta = {"updated_at": 0, "updated_at_text": "", "provider_ok": 0,
@@ -345,11 +348,8 @@ class HotCache:
         return True
 
     def _persist(self, data: dict[str, Any]):
-        tmp = STATE.with_suffix(".tmp")
-        STATE.parent.mkdir(parents=True, exist_ok=True)
         # 大缓存用紧凑 JSON 落盘，体积可下降 15-25%。
-        tmp.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")))
-        tmp.replace(STATE)
+        statejson.atomic_write_json(STATE, data, separators=(",", ":"))
 
     async def refresh(self, store_obj=None, force: bool = False) -> dict[str, Any]:
         from config import config
@@ -393,6 +393,14 @@ class HotCache:
             with self._lock:
                 self._persist(data)
                 self._apply(data)
+            # 热门条目后台预热 detail：只补缺选集的（已有全选集
+            # 跳过），门控/退避在 detail_prefetch，不阻塞刷新返回。
+            try:
+                providers.schedule_hot_detail_prewarm(
+                    data.get("items") or [], sources)
+            except (AttributeError, TypeError, ValueError, RuntimeError):
+                _log.debug("hot detail prewarm schedule failed",
+                           exc_info=True)
             result = data
         except Exception as exc:
             # 关键容错：任一资源站、整体超时或写盘失败都不清空旧缓存。

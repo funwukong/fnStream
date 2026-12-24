@@ -134,3 +134,20 @@ def test_has_exact_dict_and_object_titles():
     assert sr.has_exact([SimpleNamespace(title="龍門飛甲")], "龙门飞甲") is True
     assert sr.has_exact([{"title": "庆余年第二季"}], "庆余年") is False
     assert sr.has_exact([], "庆余年") is False
+
+
+def test_title_index_matches_rank():
+    # 倒排索引候选生成必须与线性 rank 口径完全一致（含别名/覆盖率档）。
+    import search_rank
+    briefs = [
+        {"guid": "1", "title": "狂飙", "year": "2023", "lines": {}},
+        {"guid": "2", "title": "狂飙之城", "alias": "狂飙外传", "lines": {}},
+        {"guid": "3", "title": "漫长的季节", "alias": "狂飙同款", "lines": {}},
+        {"guid": "4", "title": "狂野飙车", "lines": {}},
+        {"guid": "5", "title": "无关影片", "lines": {}},
+        {"guid": "6", "title": "狂飙2023", "year": "2023", "lines": {}},
+    ]
+    idx = search_rank.TitleIndex(briefs)
+    for kw in ["狂飙", "狂飙之城", "狂飙外传", "不存在", "狂", "狂飙2023"]:
+        assert [b["guid"] for b in idx.search(kw)] == \
+            [b["guid"] for b in search_rank.rank(briefs, kw)], kw

@@ -58,6 +58,8 @@ class LogNoiseTests(unittest.IsolatedAsyncioTestCase):
     # ---------- 采样器本身 ----------
 
     def test_sampled_log_every_100(self):
+        appmod._LOG_SAMPLE.clear()
+        providersmod._LOG_SAMPLE.clear()
         for mod in (appmod, providersmod):
             with self.subTest(mod=mod.__name__):
                 self.assertEqual([mod._sampled_log("k") for _ in range(99)],

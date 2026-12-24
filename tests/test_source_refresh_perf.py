@@ -62,7 +62,7 @@ def test_refresh_does_not_block_on_slow_routes(monkeypatch):
     import catalog
     import admin_api
 
-    async def _slow(self, _sources):
+    async def _slow(self, _sources, **_kw):
         import asyncio
         await asyncio.sleep(30)
         return {"categories": 999}
@@ -85,7 +85,16 @@ def test_refresh_does_not_block_on_slow_routes(monkeypatch):
 def test_refresh_registered_on_admin_router(monkeypatch):
     """端点必须注册在 admin_router 上（鉴权由 app 层统一包装）。"""
     import admin_api
-    paths = {getattr(r, "path", "") for r in admin_api.admin_router.routes}
+    def _paths(rs):
+        out = set()
+        for r in rs:
+            if getattr(r, "path", None):
+                out.add(r.path)
+            sub = getattr(r, "original_router", None)
+            if sub is not None:
+                out |= _paths(sub.routes)
+        return out
+    paths = _paths(admin_api.admin_router.routes)
     assert "/v/api/ext/source/refresh" in paths
     # 必须被 app.py 显式导入并重挂（否则走不到统一鉴权）
     import app as appmod

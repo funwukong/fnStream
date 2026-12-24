@@ -402,9 +402,41 @@ function mapItem(it) {
   };
 }
 function mapItems(res) {
-  const rows = Array.isArray(res) ? res : ((res && res.items) || []);
+  const rows0 = Array.isArray(res) ? res : ((res && res.items) || []);
+  const rows = Array.isArray(rows0) ? rows0 : [];
   return { items: rows.map(mapItem).filter(Boolean),
            hasMore: !!(res && res.hasMore) };
+}
+// 修 bug「黄豆guoapp cats.map宿主兼容」：categories() 返回形态
+// 不统一——数组 / {categories|items|list:[...]} / {id:name} 字典
+// 都有模块在用（黄豆回字典，旧代码 cats.map 直接抛错 home 必挂）。
+// 统一归一成 [{id,name}]，认不出的回空表不抛错。
+function normCats(raw) {
+  let rows = raw;
+  if (rows && !Array.isArray(rows) && typeof rows === "object") {
+    rows = rows.categories || rows.items || rows.list || rows.data || rows;
+  }
+  if (Array.isArray(rows)) {
+    return rows.map((c) => {
+      if (c && typeof c === "object") {
+        return { id: String(c.id != null ? c.id : (c.value != null ? c.value : "")),
+                 name: String(c.name || c.title || c.label || c.id || "") };
+      }
+      return { id: String(c == null ? "" : c), name: String(c == null ? "" : c) };
+    }).filter((c) => c.id !== "");
+  }
+  if (rows && typeof rows === "object") {
+    return Object.entries(rows).map(([id, v]) => ({
+      id: String(id),
+      name: String((v && typeof v === "object")
+        ? (v.name || v.title || id) : (v == null ? id : v)),
+    })).filter((c) => c.id !== "");
+  }
+  return [];
+}
+function modCats(mod) {
+  if (typeof mod.categories !== "function") return [];
+  try { return normCats(mod.categories()); } catch (_) { return []; }
 }
 
 function encodeEpisode(sourceId, chapter) {
@@ -483,31 +515,23 @@ export async function handleGuoappRequest(req) {
     let result;
     if (method === "home") {
       let cat = "";
-      if (typeof mod.categories === "function") {
-        const cats = mod.categories() || [];
-        if (cats.length) cat = String(cats[0].id != null ? cats[0].id : "");
-      }
+      const homeCats = modCats(mod);
+      if (homeCats.length) cat = homeCats[0].id;
       if (typeof mod.catalogPage !== "function") {
         throw new Error("guoapp 模块未实现 catalogPage");
       }
       result = mapItems(mod.catalogPage(1, cat, {}));
       // 带回分类表：独立库深翻要按分类逐页 category，此前丢弃导致
       // 深翻只能用空分类（模块可能返空/错分类）。
-      if (typeof mod.categories === "function") {
-        const cats = mod.categories() || [];
-        result.categories = cats.map((c) => ({
-          id: String(c && c.id != null ? c.id : ""),
-          name: String((c && (c.name || c.title)) || (c && c.id) || ""),
-        })).filter((c) => c.id !== "");
-      }
+      result.categories = homeCats;
     } else if (method === "category") {
       if (typeof mod.catalogPage !== "function") {
         throw new Error("guoapp 模块未实现 catalogPage");
       }
       let catId = String(arg.id || "");
-      if (!catId && typeof mod.categories === "function") {
-        const cats = mod.categories() || [];
-        if (cats.length) catId = String(cats[0].id != null ? cats[0].id : "");
+      if (!catId) {
+        const cats = modCats(mod);
+        if (cats.length) catId = cats[0].id;
       }
       result = mapItems(mod.catalogPage(
         Number(arg.page || 1), catId, arg.filters || {}));

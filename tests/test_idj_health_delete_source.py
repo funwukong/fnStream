@@ -135,7 +135,8 @@ def test_delete_failed_matrix_only_enabled_real_failure(monkeypatch):
     removed, forgotten = [], []
     monkeypatch.setattr(idj, "remove_remote",
                         lambda k: removed.append(k) or True)
-    monkeypatch.setattr(admin_api, "_forget_deleted_idj_sources",
+    import admin_idj
+    monkeypatch.setattr(admin_idj, "_forget_deleted_idj_sources",
                         lambda keys: forgotten.extend(keys))
     out = asyncio.run(admin_api._delete_failed_probe_results(_probe_result()))
     assert removed == ["bad1"] and forgotten == ["bad1"]
@@ -172,7 +173,8 @@ def test_idj_endpoint_defaults_keep_and_explicit_delete(monkeypatch):
         {"key": "off1", "enabled": False}])
     monkeypatch.setattr(idj, "remove_remote",
                         lambda k: removed.append(k) or True)
-    monkeypatch.setattr(admin_api, "_forget_deleted_idj_sources",
+    import admin_idj
+    monkeypatch.setattr(admin_idj, "_forget_deleted_idj_sources",
                         lambda keys: None)
 
     def req(body):
@@ -213,7 +215,8 @@ def test_guoapp_endpoint_defaults_keep_failed(monkeypatch):
         {"key": "k-busy", "enabled": True}])
     monkeypatch.setattr(idj, "remove_remote",
                         lambda k: removed.append(k) or True)
-    monkeypatch.setattr(admin_api, "_forget_deleted_idj_sources",
+    import admin_idj
+    monkeypatch.setattr(admin_idj, "_forget_deleted_idj_sources",
                         lambda keys: None)
     req = SimpleNamespace(json=lambda: asyncio.sleep(
         0, result={"ids": ["bad", "busy"]}))
@@ -293,7 +296,13 @@ def test_home_inflight_writeback_after_forget_no_resurrect(monkeypatch):
         await asyncio.wait_for(started.wait(), 3)
         providers.forget_idj_source("idj-k9")
         release.set()
-        await asyncio.wait_for(fut, 3)
+        # 第一阶段任务受管：forget 直接取消在飞 home 任务
+        # （此前靠占位身份校验防回写、任务本身跑完）。
+        try:
+            await asyncio.wait_for(fut, 3)
+            raise AssertionError("forget 应取消在飞 home 任务")
+        except asyncio.CancelledError:
+            pass
         assert "idj-k9" not in providers._idj_home_cache
 
     asyncio.run(run())

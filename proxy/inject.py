@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import re
+import sys
 
 import base64 as _b64
 
+import poster_placeholder as _placeholder
 import providers
 import skip_marks as _skip_marks
 import t4
@@ -39,10 +41,19 @@ def _poster(url: str, candidates=None) -> str:
     """
     if not url:
         return ""
+    url = str(url).strip()
+    if _placeholder.is_placeholder_ref(url):
+        # 本地占位海报引用同样签成 /online token，服务端现生成图片
+        tok = _b64.urlsafe_b64encode(url.encode()).decode().rstrip("=")
+        return _IMG_PREFIX + tok + ".jpg"
+    if url.startswith("//"):
+        url = "https:" + url  # 协议相对地址补 https 再签 token，否则 App 当相对路径空白
     if url.startswith("http"):
         cands = []
         for c in (candidates or []):
             c = str(c or "").strip()
+            if c.startswith("//"):
+                c = "https:" + c
             if c.startswith("http") and c != url and c not in cands:
                 cands.append(c)
         if cands:
@@ -81,15 +92,22 @@ def _poster_badged(url: str, pan_label: str = "",
     无任何角标时退化为普通 _poster（保持与旧缓存/旧链接兼容）。"""
     if not url:
         return ""
+    url = str(url).strip()
+    if url.startswith("//"):
+        url = "https:" + url
     if not url.startswith("http"):
         return url
     if not pan_label and health_grade is None:
         return _poster(url, candidates)
     import json as _json
     payload = {"u": url}
-    cands = [str(c).strip() for c in (candidates or [])
-             if str(c or "").strip().startswith("http")
-             and str(c).strip() != url]
+    cands = [("https:" + str(c).strip() if str(c).strip().startswith("//")
+              else str(c).strip()) for c in (candidates or [])
+             if (str(c or "").strip().startswith("http")
+                 or str(c or "").strip().startswith("//"))
+             and ("https:" + str(c).strip()
+                  if str(c).strip().startswith("//")
+                  else str(c).strip()) != url]
     if cands:
         payload["c"] = list(dict.fromkeys(cands))[:3]
     if pan_label:
@@ -105,8 +123,8 @@ def _poster_badged(url: str, pan_label: str = "",
 # 单集作为 Movie 点开即播；多集作为 TV，配合 season/list、episode/list
 # 伪造出原生选集 UI。苹果 CMS 的 type_name 用于修正“单集连载剧”等边界情况。
 _TV_TYPE_WORDS = ("电视剧", "连续剧", "日剧", "韩剧", "美剧", "英剧", "泰剧",
-                  "国剧", "日本剧", "韩国剧", "欧美剧", "海外剧", "港台剧", "港台",
-                  "动漫", "番剧", "动画剧", "综艺")
+                  "国剧", "国产剧", "日本剧", "韩国剧", "欧美剧", "海外剧", "港台剧", "港台",
+                  "动漫", "番剧", "动画剧", "综艺", "剧集", "短剧", "漫剧")
 _ANIME_TYPE_WORDS = ("动漫", "番剧", "动画")
 _MOVIE_TYPE_WORDS = ("电影", "影片", "剧情片", "动作片", "喜剧片", "爱情片", "科幻片",
                      "恐怖片", "纪录片")
@@ -121,10 +139,17 @@ def media_type_name(primary: str, fallback: str = "") -> str:
 
 def is_tv(b: dict) -> bool:
     typ = (b.get("type_name") or "").strip()
+    if (b.get("locator") or {}).get("kind") == "dblib" \
+            and _ep_count(b) > 1:
+        return True
     # 明确的电影类型（含动画电影、纪录片等）一律作为单部电影点开即播。
     # 苹果 CMS 一部电影在每条线路里也是 1 个“正片”条目，不能因此误判成 TV。
+    # 例外：脚本源（drpy/idj）分类名兜底成「电影」但
+    # detail 单线多集时必须出选集墙，集数事实压过类型词；CMS
+    # 电影保持原判（多段/上下集不误判 TV，关联推荐口径不变）。
     if any(w in typ for w in _MOVIE_TYPE_WORDS):
-        return False
+        return _ep_count(b) > 1 and (b.get("locator") or {}).get(
+            "kind") in ("drpy", "idj", "dblib")
     # 动漫/综艺：多集才算连载剧集；单集番外/剧场版/动画电影按电影处理，
     # 否则单集动画电影会被当成 TV 的 Episode，播放历史里只能按竖幅展示。
     if "综艺" in typ and _ep_count(b) <= 1:
@@ -132,7 +157,8 @@ def is_tv(b: dict) -> bool:
     if any(w in typ for w in _ANIME_TYPE_WORDS) and _ep_count(b) <= 1:
         return False
     if any(w in typ for w in _TV_TYPE_WORDS):
-        if b.get("locator", {}).get("kind") == "t4" and not b.get("lines"):
+        if (b.get("locator") or {}).get("kind") == "t4" \
+                and not b.get("lines"):
             return True
         return _ep_count(b) > 0
     # 红果等短剧源列表只带第1集占位、type_name=短剧，集数在 remarks（69集）；
@@ -169,9 +195,32 @@ def hot_category(b: dict) -> str:
     return "tv"
 
 
+_INTERN_FIELDS = ("type_name", "year", "area", "score", "catalog_cat",
+                  "catalog_scope", "catalog_source")
+_DROP_IF_EMPTY = ("poster_candidates", "overview", "remarks", "actor",
+                  "director", "locator")
+
+
+def slim_brief(brief: dict) -> dict:
+    """brief 内存瘦身：分类字段 intern 共享、空可选字段不占槽位。
+
+    dense 常驻上限 5 万条，type_name/year/area 等高度重复的字符串
+    每条各存一份是纯浪费；overview/actor 等空字段同理。消费者
+    一律 .get 读可选字段（已核查），缺失与空串等价。
+    """
+    for k in _INTERN_FIELDS:
+        v = brief.get(k)
+        if isinstance(v, str) and v:
+            brief[k] = sys.intern(v)
+    for k in _DROP_IF_EMPTY:
+        if not brief.get(k):
+            brief.pop(k, None)
+    return brief
+
+
 def brief_of(t: providers.OnlineTitle) -> dict:
     """OnlineTitle -> 可持久化的自包含 brief。"""
-    return {
+    return slim_brief({
         "guid": make_guid(t),
         "online_id": t.online_id,
         "title": t.title,
@@ -188,9 +237,13 @@ def brief_of(t: providers.OnlineTitle) -> dict:
         # 标题级时长（秒）：电影=全片，剧集=单集；来自 CMS vod_duration，
         # 缺失时由 app 层的 playlist 探测补进 ep_durations（见下）。
         "duration": int(t.duration or 0),
-        "lines": {name: [e.__dict__ for e in eps] for name, eps in t.sources.items()},
+        # 新写入不再带 pyspider 字段；存量 True 标记保留，
+        # store/inject 据此把该集排除出选集（不可播不崩）。
+        "lines": {name: [{k: v for k, v in e.__dict__.items()
+                           if k != "pyspider" or v} for e in eps]
+                  for name, eps in t.sources.items()},
         "locator": t.locator,
-    }
+    })
 
 
 def _to_int_seconds(value) -> int:
@@ -240,7 +293,7 @@ def _f(b: dict, k, d=""):
 
 
 def _ep_count(b: dict) -> int:
-    if b.get("locator", {}).get("kind") == "t4":
+    if (b.get("locator") or {}).get("kind") == "t4":
         import store as _st
         if _st.store.get_title_by_guid(b["guid"]) is b:
             return _st.store.episode_count(b["guid"])
@@ -252,11 +305,15 @@ def _ep_count(b: dict) -> int:
     # 集数相加：否则单集电影有 N 条线路会被错算成 N 集、误判成连载剧。取单条
     # 线路的最大集数作为该片真实集数。移植上游（§3#8 同批）。
     lines = b.get("lines", {}) or {}
-    return max((len(e) for e in lines.values()), default=0)
+    # 集数与可播同口径（issue#27）：只数可播集（标记或 URL 形态
+    # 复判，providers.ep_is_playable），存量 pyspider 不计数。
+    # 此前全集计数、集索引只收可播集，显示有集却点播解析不到。
+    return max((sum(1 for ep in e if providers.ep_is_playable(ep))
+                for e in lines.values()), default=0)
 
 
 def _season_count(b: dict) -> int:
-    if b.get("locator", {}).get("kind") == "t4":
+    if (b.get("locator") or {}).get("kind") == "t4":
         import store as _st
         return len(_st.store.seasons(b["guid"])) or 1
     return 1
@@ -301,7 +358,26 @@ def _poster_for_brief(b: dict) -> str:
     优先用 brief 上预算好的 _pan/_health；否则实时调用注入的角标提供者。"""
     cover = _f(b, "poster")
     cands = b.get("poster_candidates") or []
+    if cover.startswith("//"):
+        cover = "https:" + cover
     if not cover.startswith("http"):
+        # 主图缺失但候选有真图时用候选；.db 无可用海报（无列/全空/
+        # 相对/非 http）生成本地占位图，墙与详情不空白。成人库
+        # 占位不带真实标题/分类进海报 URL。
+        for cand in cands:
+            cand = str(cand or "").strip()
+            if cand.startswith("//"):
+                cand = "https:" + cand
+            if cand.startswith("http"):
+                return _poster(cand, cands)
+        loc = b.get("locator") or {}
+        if loc.get("kind") == "dblib":
+            if loc.get("adult"):
+                ref = _placeholder.placeholder_ref("本地库", "本地库")
+            else:
+                ref = _placeholder.placeholder_ref(
+                    _f(b, "title"), _f(b, "type_name"), _f(b, "year"))
+            return _poster(ref)
         return _poster(cover, cands)
     pan, hg = _f(b, "_pan"), b.get("_health")
     if (not pan) and hg is None and _badge_provider is not None:
@@ -344,7 +420,9 @@ def search_item(b: dict) -> dict:
         "title": ONLINE_TAG + title + (f" ·{remarks}" if remarks else "") + (
             f" ·{sb}" if sb else ""),
         "type": typ,
-        "genres": [],
+        # 本地 .db 独立库：分类（type_name）进 genres 供客户端筛选展示
+        "genres": [b.get("type_name")] if (b.get("locator") or {}).get(
+            "kind") == "dblib" and b.get("type_name") else [],
         "poster": _poster_for_brief(b),
         "poster_width": 0,
         "poster_height": 0,
@@ -394,12 +472,13 @@ def detail_item(b: dict) -> dict:
         "title": title,
         "logos": "",
         "original_title": "",
-        "backdrops": _poster(_f(b, "poster"), b.get("poster_candidates")),
-        "posters": _poster(_f(b, "poster"), b.get("poster_candidates")),
+        "backdrops": _poster_for_brief(b),
+        "posters": _poster_for_brief(b),
         "poster_width": 0,
         "poster_height": 0,
         "vote_average": _f(b, "score", "0") or "0",
-        "genres": [],
+        "genres": [b.get("type_name")] if (b.get("locator") or {}).get(
+            "kind") == "dblib" and b.get("type_name") else [],
         "content_ratings": "",
         "release_date": year,
         "runtime": int(dur / 60) if dur else 0,
@@ -503,11 +582,17 @@ def season_title(number: int) -> str:
     return f"第 {number} 季" if number else "特别内容"
 
 
-def episode_list(b: dict, season: int | None = None) -> list[dict]:
-    """伪造 GET /episode/list/:seasonGuid -> 每一集。"""
+def episode_list(b: dict, season: int | None = None,
+                 line: str | None = None) -> list[dict]:
+    """伪造 GET /episode/list/:seasonGuid -> 每一集。
+
+    line 指定时按该线路取集（线路季选集墙）：此前固定 best_line
+    只改 guid，集数/集名与所选线路对不上。"""
     import store as _st
     guid = b["guid"]
-    line = _st.store.best_line(guid)
+    _specified = line in (b.get("lines") or {})
+    if not _specified:
+        line = _st.store.best_line(guid)
     # 必须与 store._direct_eps 的过滤完全一致（direct 或可按需解析的 resolve 页），
     # 否则 episode/list 的第 i 张卡与 store 用同一 episode_guid(guid,"",i) 建立的
     # 集索引错位：点第 k 集播另一集，甚至 404。
@@ -515,8 +600,9 @@ def episode_list(b: dict, season: int | None = None) -> list[dict]:
         eps = [_st.store.get_episode(eg) for eg in _st.store.tv_episode_guids(guid)]
         eps = [e for e in eps if season is None or e["season"] == season]
     else:
-        eps = [e for e in b["lines"].get(line, [])
-               if e.get("direct") or e.get("resolve")]
+        # 与 store._direct_eps 一致：可播口径含 URL 形态复判，
+        # 存量 pyspider 标记集不进选集（issue#27）。
+        eps = _st.store._playable_eps(b["lines"].get(line, []))
     out = []
     season_count = _season_count(b)
     metadata = _series_metadata(b)
@@ -532,7 +618,8 @@ def episode_list(b: dict, season: int | None = None) -> list[dict]:
             tv_title=_f(b, "title"), season_number=sn,
             episode_number=e.get("episode_number", i + 1),
             number_of_seasons=season_count, can_play=1, poster=_poster(_f(b, "poster")),
-            media_guid=ep_media_guid(eg), video_guid=ep_video_guid(eg),
+            media_guid=ep_media_guid(eg, line if _specified else ""),
+            video_guid=ep_video_guid(eg, line if _specified else ""),
             audio_guid="", subtitle_guid="", duration=dur,
             runtime=int(dur / 60) if dur else 0))
         out[-1].update(metadata)
@@ -696,6 +783,9 @@ def history_item(brief: dict, rec: dict, ep: dict | None = None) -> dict:
     # 三个图片字段统一指向 16:9 中心裁切横图（?crop=16x9），保证无论客户端
     # 读 poster / posters / backdrops 都拿到横幅；竖幅封面仍保留在详情/海报墙。
     landscape = _backdrop(_f(brief, "poster"))
+    if not landscape:
+        _ph = _poster_for_brief(brief)
+        landscape = _ph + "?crop=16x9" if _ph else ""
     return {
         "guid": item_guid,
         "lan": "zh-CN", "imdb_id": "",

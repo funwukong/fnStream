@@ -25,7 +25,7 @@ class ImportIdjEndpointTests(unittest.IsolatedAsyncioTestCase):
                 patch("idj.remote_sources", return_value=[]), \
                 patch("app._schedule_routes_refresh"):
             res = await admin_api.ext_import_idj(
-                _FakeRequest({"url": "https://example.invalid/sub.json"}))
+                _FakeRequest({"url": "https://example.invalid/sub.json", "ack_plugin_risk": True}))
         self.assertEqual(res["code"], 0)
         self.assertEqual(res["data"]["import"], fake)
         self.assertIn("sources", res["data"])
@@ -35,10 +35,17 @@ class ImportIdjEndpointTests(unittest.IsolatedAsyncioTestCase):
         with patch("idj.import_bundle", return_value=[{"key": "k", "change": "add"}]), \
                 patch("idj.remote_sources", return_value=[]), \
                 patch("app._schedule_routes_refresh"):
-            res = await admin_api.ext_import_idj(_FakeRequest({"text": bundle}))
+            res = await admin_api.ext_import_idj(_FakeRequest({"text": bundle, "ack_plugin_risk": True}))
         self.assertEqual(res["code"], 0)
         self.assertEqual(len(res["data"]["import"]["items"]), 1)
 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PluginAckGateTests(unittest.IsolatedAsyncioTestCase):
+    async def test_import_without_ack_returns_428(self):
+        res = await admin_api.ext_import_idj(
+            _FakeRequest({"url": "https://example.invalid/sub.json"}))
+        self.assertEqual(res.status_code, 428)

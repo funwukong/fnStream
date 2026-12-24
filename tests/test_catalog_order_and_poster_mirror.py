@@ -44,9 +44,9 @@ def test_poster_mirror_rewrites_wsyzy_hosts():
 
 def test_app_poster_fetch_applies_mirror_before_upstream():
     """app._poster_upstream_get 必须在抓取前替换镜像域（而不是 403 后补救）。"""
-    src = (ROOT / "proxy" / "app.py").read_text(encoding="utf-8")
+    src = (ROOT / "proxy" / "poster_serve.py").read_text(encoding="utf-8")
     i_upstream = src.index("async def _poster_upstream_get")
-    body = src[i_upstream:i_upstream + 2500]
+    body = src[i_upstream:i_upstream + 8000]
     assert "mirror_poster_url" in body
     # 镜像替换应在第一次 ext_get_retry 之前
     assert body.index("mirror_poster_url") < body.index("ext_get_retry")

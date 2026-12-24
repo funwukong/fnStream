@@ -2,6 +2,7 @@
 """飞流 fnStream 运行配置（可热加载）。state/config.json。"""
 from __future__ import annotations
 
+import asyncio
 import copy
 import hashlib
 import json
@@ -9,12 +10,14 @@ import os
 import re
 import shutil
 import threading
+from contextlib import contextmanager
 import time as _time
 from pathlib import Path
 
 import features
 from providers import DEFAULT_SOURCES
 import config_stages
+import fastjson
 
 try:
     from fnlog import get_logger
@@ -370,6 +373,14 @@ DEFAULTS = {
     "seg_direct_enabled": False,
     # 允许直连的 host 后缀白名单（如 "cdn.example.com"、"example.com" 命中子域）。
     "seg_direct_hosts": [],
+    # 海报/分片回源 SSRF 私网拦截的局域网自建源白名单（第 10 项）：
+    # 默认关，私网/回环/内网后缀地址一律不回源；自建源在局域网时
+    # 优先把其主机/IP/CIDR 列入 private_source_hosts 只放行列内目标，
+    # allow_private_sources=true 则全放行私网（口径宽，慎开）。
+    # 环境变量 FNM_ALLOW_PRIVATE_SOURCES=1 / FNM_PRIVATE_SOURCE_HOSTS
+    # 同效（见 netutil）。不涉及管理令牌。
+    "allow_private_sources": False,
+    "private_source_hosts": [],
     # 播放清单缓存 TTL（秒）：点播清单带 #EXT-X-ENDLIST、内容不可变，缓存可
     # 放长；直播清单必须短。分片 URL 多带时效签名，TTL 必须明显短于签名
     # 有效期——默认 600/120 与拆分前常量一致，实测后再按源调整。
@@ -435,6 +446,11 @@ DEFAULTS = {
     # （source_user_order 列表里的源按序排，未列出的仍按 auto 排在后面）。
     "source_sort_mode": "auto",
     "source_user_order": [],
+    # 资源站置顶（source_id 列表，顺序即置顶内顺序；搜索排序最优先，
+    # 在拖拽序之前，auto/user 两模式都生效）与每源标签
+    # （{source_id: [标签...]}，管理页筛选/分组用）。
+    "source_pinned": [],
+    "source_tags": {},
 
     # 运行缓存自动定时清理：每 N 小时清一次搜索/榜单/海量库缓存并自动重建路由
     # （与管理页「一键清理」同动作；titles 不清避免重启，health 保留防选源退化）。
@@ -444,6 +460,12 @@ DEFAULTS = {
     "hot_library_enabled": True,
     # 虚拟“海量分类”四库媒体库（苹果 CMS 分类深翻）。与热门榜单相互独立开关。
     "catalog_library_enabled": True,
+    # 独立库按分类建库：开时 CMS 独立源的混合卡拆成一分类一张卡
+    # （显隐/授权沿用父独立库）。默认关，避免独立源多时卡片爆炸；
+    # 全局分类卡上限 standalone_cat_libs_max（夹取 1..200），超限
+    # 的源整源回退混合卡。脚本源（idj/drpy）暂保持混合卡。
+    "standalone_cat_libs_enabled": False,
+    "standalone_cat_libs_max": 60,
     "t4_library_enabled": True,
     # 扩展（成人）资源库独立开关：开启后，已被源标记为「福利分类(adult)」的
     # 源才把 ADULT_CAT 纳入浏览。默认关闭：不建路由、不抓取、不显示。
@@ -555,6 +577,9 @@ DEFAULTS = {
     # 分片编码参数(SPS)指纹去广告：识别"重新编码拼接、无任何结构特征"的广告。
     # 只读分片头 4~32KB，按块时长加权投票 + 多重守卫，判定不确定时绝不删。
     "ad_filter_sps": True,
+    # 用户自定义去广告规则：一行一条 "类型:值"，类型 domain/url_contains/
+    # regex/duration_lt（见 adfilter.parse_user_rules 与管理页帮助）。默认空。
+    "ad_rules": [],
     # 红果模块已移除（修 bug「红果模块很卡」）：hgdj_* 默认键删除，
     # 旧配置残留键经 _DEPRECATED 兼容忽略（读入清除、不再写回）。
     # ---- P2 开关 ----
@@ -703,6 +728,16 @@ class Config:
         # 配置代际：每次 load()/_persist() 成功后 +1。热路径上的派生值
         # （如 hls_race 的直连白名单 tuple）按它缓存，改配置立即失效。
         self._rev = 0
+        # 批量落盘（冻结根因⑤）：idj 订阅导入逐插件
+        # _register_in_config 各 persist 一次（fsync+备份轮换），
+        # 且全程持 _LOCK 跨 fsync 堵住所有配置读。batch_persist
+        # 内 _persist 只更新内存态，退出时合并落盘一次且不持
+        # _LOCK 跨 fsync（序号防旧快照后写覆盖新配置）。
+        self._batch_depth = 0
+        self._batch_dirty = False
+        self._persist_seq = 0
+        self._persist_written_seq = 0
+        self._persist_lock = threading.RLock()
         self.load()
 
 
@@ -721,7 +756,7 @@ class Config:
                 _log.error("config corrupted, restored from backup")
             if not j and not _read_missing:
                 _log.error("no usable config backup, falling back to defaults")
-            cfg = json.loads(json.dumps(DEFAULTS))  # deep copy
+            cfg = fastjson.deepcopy(DEFAULTS)  # deep copy
             cfg.update(j)
             # 中央类型归一化（P1-B4）：磁盘上的 "false"/"0"/字符串数字
             # 在这里按 DEFAULTS 类型强制转换，非法值回默认。
@@ -776,7 +811,8 @@ class Config:
             migration = config_stages.migrate_versions(
                 cfg, j, stored_version=_stored_version,
                 version_known=_version_known, version_missing=_version_missing,
-                current_version=CONFIG_VERSION, log=_log)
+                current_version=CONFIG_VERSION, log=_log,
+                fresh_install=bool(_read_missing or not j))
             migrated = migrated or migration["migrated"]
             _acl_migrated = migration["acl_migrated"]
             _version_normalized = migration["version_normalized"]
@@ -800,13 +836,14 @@ class Config:
             _need_token_persist = config_stages.maintain_admin_token(
                 cfg, now=int(_time.time()),
                 new_token=lambda: secrets.token_hex(32), log=_log)
-            # load() 里落盘只在：文件本就不存在、刚从备份恢复，或刚生成了
-            # 新令牌（P1-B10：新令牌只改内存不落盘时，重启后会再生成另一枚，
-            # 用户手里那枚就失效了）。老令牌补打戳、过期旧令牌清理只改内存，
-            # 等下一次 save() 再落盘——避免覆盖用户手改后待修复的配置文件。
-            _token_is_new = not j.get("admin_token")
+            # load() 里落盘只在：文件本就不存在、刚从备份恢复，或令牌刚被
+            # 生成/轮换（P1-B10：新令牌只改内存不落盘时，重启后会再生成
+            # 另一枚，用户手里那枚就失效了；存量公开默认令牌轮换同理）。
+            # 老令牌补打戳、过期旧令牌清理只改内存，等下一次 save() 再
+            # 落盘——避免覆盖用户手改后待修复的配置文件。
+            _token_changed = cfg.get("admin_token") != j.get("admin_token")
             if _need_token_persist and (_read_missing or self._restored_from_backup
-                                        or _token_is_new):
+                                        or _token_changed):
                 try:
                     self._persist(cfg, backup=False)
                 except Exception as e:
@@ -850,7 +887,7 @@ class Config:
 
     def _copy_current(self) -> dict:
         """Copy current config while caller holds _LOCK; avoids re-entering get()."""
-        return json.loads(json.dumps(self._cfg))
+        return fastjson.deepcopy(self._cfg)
 
     def get(self):
         with _LOCK:
@@ -908,14 +945,20 @@ class Config:
             return tuple(out)
 
     def enabled_sources(self):
+        # 已移除的 Python Spider 存量源行只忽略不删除（见
+        # features.pyspider_source_blocked）：源枚举处过滤，
+        # 不进搜索/独立库/源列表，cfg 原始行与 registry 文件保留。
         self.maybe_reload()
         with _LOCK:
-            return [dict(s) for s in self._cfg["sources"] if s.get("enabled")]
+            return [dict(s) for s in self._cfg["sources"]
+                    if s.get("enabled")
+                    and not features.pyspider_source_blocked(s)]
 
     def all_sources(self):
         self.maybe_reload()
         with _LOCK:
-            return [dict(s) for s in self._cfg["sources"]]
+            return [dict(s) for s in self._cfg["sources"]
+                    if not features.pyspider_source_blocked(s)]
 
     def set_sources(self, sources: list[dict]) -> bool:
         """整表替换资源站列表（导入订阅 / 批量维护用）。
@@ -933,7 +976,7 @@ class Config:
         with _LOCK:
             # We already hold the global config lock; clone once without calling
             # the public getter's JSON round-trip deepcopy path.
-            cfg = json.loads(json.dumps(self._cfg))
+            cfg = fastjson.deepcopy(self._cfg)
             applied = []
             ignored = []
             for k, v in patch.items():
@@ -955,17 +998,30 @@ class Config:
                     cfg["admin_token_created_at"] = int(_time.time())
                     cfg["admin_token_previous"] = ""
                     cfg["admin_token_previous_expires_at"] = 0
+                    cfg["admin_token_customized"] = True
+                    cfg["admin_setup_done"] = True
             # 中央类型归一化（P1-B4）：写入前按 DEFAULTS 类型强制转换。
             _normalize_config(cfg)
             self._persist(cfg)
             return {"applied": applied, "ignored": ignored}
+
+    async def save_async(self, patch: dict):
+        """save() 的异步入口：文件锁 + fsync 的同步落盘移出事件循环。
+
+        语义与 save() 完全一致：仍在线程里串行执行（_LOCK 保序）、
+        返回 applied/ignored、落盘异常原样抛回调用方；只是等待期间
+        事件循环不再被 fsync 堵住。async 处理器一律走这里，不要在
+        事件循环里直接调 save()。"""
+        return await asyncio.to_thread(self.save, patch)
 
     # ---- 管理令牌（admin_token 安全强化）----
     def admin_token_info(self, now=None):
         """令牌状态（掩码展示，不含原文），供管理页显示年龄/过期/宽限。"""
         import admin_auth
         with _LOCK:
-            return admin_auth.token_info(json.loads(json.dumps(self._cfg)), now)
+            # token_info 只读 cfg 标量（不改入参），锁内直传免全量深拷贝；
+            # 鉴权热路径每请求都走这里，整份配置 json 往返纯属浪费。
+            return admin_auth.token_info(self._cfg, now)
 
     def valid_admin_session(self, cookie: str) -> bool:
         import admin_auth
@@ -978,9 +1034,11 @@ class Config:
         登录卡的“生成令牌”首次取令牌入口。"""
         import admin_auth
         with _LOCK:
-            ok, reason = admin_auth.verify_token(json.loads(json.dumps(self._cfg)), candidate, now)
+            # verify_token 只读（同 token_info），锁内直传；只有首次
+            # 置 admin_setup_done 落盘时才需要一份可改的深拷贝（见下）。
+            ok, reason = admin_auth.verify_token(self._cfg, candidate, now)
             if ok and not self._cfg.get("admin_setup_done"):
-                cfg = json.loads(json.dumps(self._cfg))
+                cfg = fastjson.deepcopy(self._cfg)
                 cfg["admin_setup_done"] = True
                 self._persist(cfg)
             return ok, reason
@@ -995,7 +1053,7 @@ class Config:
         import admin_auth
         import time as _time
         with _LOCK:
-            cfg = json.loads(json.dumps(self._cfg))
+            cfg = fastjson.deepcopy(self._cfg)
             now = int(_time.time()) if now is None else int(now)
             old = str(cfg.get("admin_token") or "")
             grace_hours = cfg.get("admin_token_grace_hours") or 0
@@ -1012,6 +1070,10 @@ class Config:
             new_tok = admin_auth.new_token()
             cfg["admin_token"] = new_tok
             cfg["admin_token_created_at"] = now
+            # 轮换即“改过”：管理页登录框不再显示令牌原文
+            # （/token/display 只显示安装生成、未修改的令牌）。
+            cfg["admin_token_customized"] = True
+            cfg["admin_setup_done"] = True
             self._persist(cfg)
             return new_tok, admin_auth.token_info(cfg, now)
 
@@ -1022,13 +1084,14 @@ class Config:
         import admin_auth
         import time as _time
         with _LOCK:
-            cfg = json.loads(json.dumps(self._cfg))
+            cfg = fastjson.deepcopy(self._cfg)
             now = int(_time.time()) if now is None else int(now)
             cfg["admin_token"] = str(new_token)
             cfg["admin_token_created_at"] = now
             cfg["admin_token_previous"] = ""
             cfg["admin_token_previous_expires_at"] = 0
             cfg["admin_setup_done"] = True
+            cfg["admin_token_customized"] = True
             self._persist(cfg)
             return admin_auth.token_info(cfg, now)
 
@@ -1041,24 +1104,34 @@ class Config:
         - fsync 文件与父目录：断电后最新写入不丢。
         失败时抛错，调用方决定是否回滚；主配置与写前备份都还完好。
         """
-        _STATE.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            import fcntl
-        except ImportError:
-            # Windows：无 fcntl，退回仅进程内锁（_LOCK 已由调用方持有）。
-            self._persist_locked(cfg, backup=backup)
+        if getattr(self, "_batch_depth", 0) > 0:
+            # 批量模式：只更新内存态记脏，退出 batch 时合并落盘。
+            self._cfg = cfg
+            self._rev += 1
+            self._persist_seq += 1
+            self._batch_dirty = True
             return
-        lock_path = _STATE.with_suffix(".lock")
-        lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX)
-            self._persist_locked(cfg, backup=backup)
-        finally:
+        # 落盘串行门：staged flush（不持 _LOCK）与普通 persist
+        # （持 _LOCK）共用，避免两份快照交错写文件。
+        with self._persist_lock:
+            _STATE.parent.mkdir(parents=True, exist_ok=True)
             try:
-                fcntl.flock(lock_fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-            os.close(lock_fd)
+                import fcntl
+            except ImportError:
+                # Windows：无 fcntl，退回仅进程内锁。
+                self._persist_locked(cfg, backup=backup)
+                return
+            lock_path = _STATE.with_suffix(".lock")
+            lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                self._persist_locked(cfg, backup=backup)
+            finally:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                os.close(lock_fd)
 
     def _persist_locked(self, cfg: dict, backup: bool = True):
         # P0-6 写前备份：先把旧配置原样存一份，再写新文件。
@@ -1077,11 +1150,21 @@ class Config:
                 old_bytes = None
         tmp = _STATE.with_name(
             f"{_STATE.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.write(json.dumps(cfg, ensure_ascii=False, indent=2))
-            f.flush()
-            os.fsync(f.fileno())
-        os.chmod(tmp, 0o600)
+        try:
+            # tmp 出生即 0600（原先 umask 权限落盘、写完才 chmod，
+            # 失败残留的整份配置副本权限可能宽于 0600，复核确证）。
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(json.dumps(cfg, ensure_ascii=False, indent=2))
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(tmp, 0o600)
+        except BaseException:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                _log.debug("config tmp cleanup failed", exc_info=True)
+            raise
         # 写前校验：临时文件必须能解析为 JSON dict，否则不替换主配置，
         # 旧配置与写前备份都还完好。
         try:
@@ -1096,7 +1179,14 @@ class Config:
             except OSError:
                 pass
             raise
-        tmp.replace(_STATE)
+        try:
+            tmp.replace(_STATE)
+        except BaseException:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                _log.debug("config tmp cleanup failed", exc_info=True)
+            raise
         # fsync 父目录：rename 本身也要落盘，断电后新文件才不丢。
         if hasattr(os, "O_DIRECTORY"):
             try:
@@ -1109,9 +1199,69 @@ class Config:
                 _log.debug("_persist dir fsync failed", exc_info=True)
         if backup and old_bytes is not None:
             _backup_bytes(old_bytes)
+        if getattr(self, "_staged_flush", False):
+            # staged 落盘：内存态/代际已在 _stage_cfg 时更新，
+            # 这里只补 mtime 与已写序号，不重复 bump。
+            self._mtime = _STATE.stat().st_mtime
+            self._persist_written_seq = max(
+                self._persist_written_seq,
+                getattr(self, "_staged_seq", 0))
+        else:
+            self._cfg = cfg
+            self._mtime = _STATE.stat().st_mtime
+            self._rev += 1
+            self._persist_seq += 1
+            self._persist_written_seq = self._persist_seq
+
+    def _stage_cfg(self, cfg: dict) -> int:
+        """内存态先行更新并取落盘序号（调用时须持 _LOCK）。
+
+        之后 _flush_staged 在 _LOCK 外 fsync：配置读不再被
+        fsync 堵住；并发更新序号更大，旧快照落盘时自动跳过，
+        不覆盖新配置。批量模式下只记脏不落盘。"""
         self._cfg = cfg
-        self._mtime = _STATE.stat().st_mtime
         self._rev += 1
+        self._persist_seq += 1
+        if getattr(self, "_batch_depth", 0) > 0:
+            self._batch_dirty = True
+        return self._persist_seq
+
+    def _flush_staged(self, seq: int, cfg: dict) -> None:
+        """_LOCK 外落盘 staged 快照（批量模式内为 no-op）。"""
+        if getattr(self, "_batch_depth", 0) > 0:
+            return
+        with self._persist_lock:
+            if seq <= self._persist_written_seq:
+                return  # 已有更新的快照落盘，旧快照不覆盖
+            self._staged_flush = True
+            self._staged_seq = seq
+            try:
+                # _persist 本体不取 _LOCK（文件锁+fsync），
+                # 批量检查已在上面排除。
+                self._persist(cfg)
+            finally:
+                self._staged_flush = False
+
+    @contextmanager
+    def batch_persist(self):
+        """批量导入合并落盘：区间内所有 _persist 只更新内存，
+        退出时合并 fsync 一次（不持 _LOCK 跨 fsync）。
+
+        嵌套可重入；区间内异常也落盘已更新的内存态（与逐个
+        persist 的已成功部分等价，不丢已导入插件注册）。"""
+        with _LOCK:
+            self._batch_depth = getattr(self, "_batch_depth", 0) + 1
+        try:
+            yield self
+        finally:
+            flush = None
+            with _LOCK:
+                self._batch_depth -= 1
+                if self._batch_depth == 0 and self._batch_dirty:
+                    self._batch_dirty = False
+                    flush = (self._persist_seq, self._cfg)
+            if flush is not None:
+                self._flush_staged(*flush)
 
     @property
     def revision(self) -> int:
@@ -1167,10 +1317,16 @@ class Config:
                     for i, old in enumerate(cfg["sources"]):
                         if old.get("id") == sid:
                             merged = dict(old)
+                            # 修 bug「adult存量config行manifest_adult
+                            # 不自愈」：合并白名单须含 manifest_adult
+                            # （三态，None 也要覆盖旧 true）与 engine，
+                            # 否则同 key 重装/重导订阅治不好存量误标。
+                            # standalone/enabled 不在此列：保留用户勾选。
                             merged.update({k: v for k, v in row.items()
                                            if k in ("name", "api", "_script_key",
                                                     "type", "adult", "permissions",
-                                                    "settings", "kind")})
+                                                    "settings", "kind", "engine",
+                                                    "manifest_adult")})
                             cfg["sources"][i] = merged
                             updated += 1
                             break
@@ -1178,10 +1334,15 @@ class Config:
                 cfg["sources"].append(row)
                 existing.add(sid)
                 added.append(row.get("name") or sid)
-            if added or updated:
-                self._persist(cfg)
-            return {"candidates": len(sources), "added": len(added),
-                    "added_names": added, "updated": updated}
+            seq = self._stage_cfg(cfg) if (added or updated) else None
+            result = {"candidates": len(sources), "added": len(added),
+                      "added_names": added, "updated": updated}
+        # fsync 在 _LOCK 外（根因⑤）：导入大批 idj 源时配置读
+        # （鉴权/源列表热路径）不被落盘堵住；批量模式内合并。
+        if seq is not None:
+            self._flush_staged(seq, cfg)
+        return result
+
 
     # 移植上游 v0.2.69（CMS 源导入/导出：/v/api/ext/source/update 的后端）。
     def update_source(self, sid: str, name: str | None = None,
@@ -1333,6 +1494,8 @@ class Config:
                 return False, "源不存在"
             if target.get("kind") == "t4" and on:
                 return False, "T4 来源统一显示在「T4 选片」，无需逐插件建立独立库"
+            if target.get("kind") == "dblib" and not on:
+                return False, "本地 .db 本身就是独立库，不能取消独立库标记（停用/删除请在虚拟媒体库页操作）"
             target["standalone"] = bool(on)
             self._persist(cfg)
             return True, "ok"
@@ -1451,6 +1614,13 @@ class Config:
                     cfg["removed_ids"].append(sid)
             cfg["sources"] = [s for s in cfg["sources"] if s["id"] != sid]
             self._persist(cfg)
+        if str(target.get("kind") or "") == "dblib":
+            try:
+                import dblib as _dblib
+                _dblib.remove_file(sid)
+            except (ImportError, OSError, ValueError):
+                _log.debug("remove_source dblib cleanup failed",
+                           exc_info=True)
         if str(target.get("kind") or "") == "idj":
             try:
                 import idj as _idjmod
@@ -1469,7 +1639,7 @@ class Config:
         with _LOCK:
             # 深拷贝（P1-B14）：dict(DEFAULTS) 是浅拷贝，可变值会与
             # DEFAULTS 共用同一对象，改配置会污染默认模板。
-            cfg = json.loads(json.dumps(DEFAULTS))
+            cfg = fastjson.deepcopy(DEFAULTS)
             _retired_id = "bili" + "bili"
             cfg["sources"] = [dict(s) for s in DEFAULT_SOURCES
                               if s.get("id") != _retired_id]
@@ -1480,6 +1650,39 @@ class Config:
             for k in list(old.keys()):
                 if k.startswith("admin_token") or k.startswith("admin_auth_"):
                     cfg[k] = copy.deepcopy(old[k])
+            self._persist(cfg)
+            self.load()
+        # 本地 .db 独立库随重置一并清除文件（源行已回内置列表）。
+        try:
+            import dblib as _dblib
+            _dir = _dblib.state_dir()
+            if _dir.is_dir():
+                for _f in _dir.glob("*.db*"):
+                    _f.unlink(missing_ok=True)
+            _dblib.reset_poster_cache()
+        except (ImportError, OSError, ValueError):
+            _log.debug("reset_all dblib cleanup failed", exc_info=True)
+        return True, "ok"
+
+    def reset_subscriptions(self) -> tuple[bool, str]:
+        """一键重置订阅数据：只清订阅/插件/独立库/直播订阅。
+
+        资源站只剩内置源、直播订阅清空；管理令牌、账号授权、
+        TMDB Key、去广告订阅及其余设置保留。用户上传的 .db
+        独立库默认保留（源行与 state/dblib 文件都不动）。
+        插件注册表、直播频道、CMS 订阅注册表由调用方同步清理。
+        """
+        with _LOCK:
+            cfg = self._copy_current()
+            _retired_id = "bili" + "bili"
+            dblib_rows = [dict(s) for s in cfg.get("sources") or []
+                          if str(s.get("kind") or "") == "dblib"]
+            cfg["sources"] = [dict(s) for s in DEFAULT_SOURCES
+                              if s.get("id") != _retired_id] + dblib_rows
+            cfg["removed_ids"] = []
+            cfg["zhibo_subscriptions"] = []
+            cfg["source_user_order"] = []
+            cfg["source_priority"] = {}
             self._persist(cfg)
             self.load()
             return True, "ok"

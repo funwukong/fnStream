@@ -32,11 +32,14 @@ def _store(tmp_path, monkeypatch, cfg=(4000, 4 * 1024 * 1024, 60.0)):
 
 
 def _read(tmp_path):
-    return json.loads((tmp_path / "titles.json").read_text(encoding="utf-8"))
+    import titles_db
+    rows = titles_db.load_all(tmp_path / "titles.db")
+    return {"titles": {k: json.loads(b) for k, b, _ in rows},
+            "orig": {k: o for k, _, o in rows if o}}
 
 
 def _mtime_ns(tmp_path):
-    return os.stat(tmp_path / "titles.json").st_mtime_ns
+    return os.stat(tmp_path / "titles.db").st_mtime_ns
 
 
 def test_identical_remember_merged_does_not_dirty(tmp_path, monkeypatch):
@@ -97,7 +100,7 @@ def test_close_flushes_change_but_not_unchanged(tmp_path, monkeypatch):
     # 有变化：close 强制落盘
     s = _store(tmp_path, monkeypatch)
     s.remember_merged([_brief("g1")])
-    assert not (tmp_path / "titles.json").exists()
+    assert not (tmp_path / "titles.db").exists()
     s.close()
     assert _read(tmp_path)["titles"]["g1"]["title"] == "T"
     # 无变化：close 不重写文件
@@ -111,28 +114,26 @@ def test_close_flushes_change_but_not_unchanged(tmp_path, monkeypatch):
 
 
 def test_flush_now_generation_counter(tmp_path, monkeypatch):
-    # 写盘快照期间又变脏：旧快照落盘后脏标记必须保留，数据不丢
+    # 落盘期间又变脏：本轮只写摘走的脏键，脏标记必须保留，数据不丢
     s = _store(tmp_path, monkeypatch)
     try:
         s.remember_merged([_brief("g1")])
         assert s.flush() is True
-        orig_snapshot = s._snapshot_capped
+        orig_apply = storemod.titles_db.apply_changes
 
-        def hooked():
-            titles, orig = orig_snapshot()
+        def hooked(*a, **kw):
+            result = orig_apply(*a, **kw)
             s.remember_merged([_brief("g2")])
-            return titles, orig
+            return result
 
         # 先制造一次脏（标题变化），让 _flush_now 真正跑起来；
-        # 快照期间 hooked 再注入 g2
+        # 落盘期间 hooked 再注入 g2
         s.remember_merged([_brief("g1", title="T2")])
         assert s._dirty is True
-        s._snapshot_capped = hooked
-        try:
-            assert s._flush_now() is True
-        finally:
-            del s._snapshot_capped
-        # 快照是旧的（只有 g1），但脏标记保留：g2 还没落盘
+        monkeypatch.setattr(storemod.titles_db, "apply_changes", hooked)
+        assert s._flush_now() is True
+        monkeypatch.setattr(storemod.titles_db, "apply_changes", orig_apply)
+        # 本轮只写了 g1，脏标记保留：g2 还没落盘
         assert s._dirty is True
         assert sorted(_read(tmp_path)["titles"]) == ["g1"]
         # 再 flush 一次，g2 落盘

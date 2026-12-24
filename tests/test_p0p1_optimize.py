@@ -28,7 +28,9 @@ def test_live_record_and_snapshot():
     assert dev["errors_recent"] == 1
     assert dev["error_window_sec"] == 300
     # 老错误（400 秒前）不计入窗口
-    dev_obj = live._DEVICES[dev["id"]]
+    # snapshot 的 id 已做 IP 脱敏（1.2.3.x），与 _DEVICES 内部键不同；
+    # reset 后只有一个设备，直接取其对象。
+    dev_obj = next(iter(live._DEVICES.values()))
     assert dev_obj["err_ts"], "err_ts should have entries"
     dev_obj["err_ts"].clear()
     dev_obj["err_ts"].append(time.time() - 400)
@@ -40,7 +42,7 @@ def test_live_record_and_snapshot():
 
 
 def test_quality_min_samples_gate():
-    src = (ROOT / "proxy" / "admin_api.py").read_text(encoding="utf-8")
+    src = (ROOT / "proxy" / "admin_status.py").read_text(encoding="utf-8")
     assert "MIN_QUALITY_SAMPLES = 2" in src
     assert "n < MIN_QUALITY_SAMPLES" in src
 
@@ -87,7 +89,7 @@ def test_sourcehealth_stats_has_dead_count():
 
 
 def test_source_quality_payload_has_last_ok():
-    src = (ROOT / "proxy" / "admin_api.py").read_text(encoding="utf-8")
+    src = (ROOT / "proxy" / "admin_status.py").read_text(encoding="utf-8")
     assert '"last_ok": st.get("last_ok") or 0' in src
     assert '"dead_until": st.get("dead_until") or 0' in src
     assert '"dead_count": st.get("dead_count") or 0' in src
@@ -108,7 +110,7 @@ def test_ui_suspect_filter_and_bulk_disable():
 
 
 def test_features_snapshot_present():
-    src = (ROOT / "proxy" / "admin_api.py").read_text(encoding="utf-8")
+    src = (ROOT / "proxy" / "admin_status.py").read_text(encoding="utf-8")
     assert "def _features_snapshot" in src
     for key in ("linepredict", "browse_probe", "zero_race", "seg_direct",
                 "poster_mirror", "poster_disk"):
@@ -121,5 +123,5 @@ def test_mirror_hits_counter():
     src = (ROOT / "proxy" / "adfilter.py").read_text(encoding="utf-8")
     assert "MIRROR_HITS = 0" in src
     assert "MIRROR_HITS += 1" in src
-    src2 = (ROOT / "proxy" / "admin_api.py").read_text(encoding="utf-8")
+    src2 = (ROOT / "proxy" / "admin_status.py").read_text(encoding="utf-8")
     assert 'getattr(_af, "MIRROR_HITS", 0)' in src2

@@ -24,6 +24,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Optional
+import statejson
 
 import httpx
 
@@ -106,9 +107,7 @@ def _write_runtime_config() -> Path:
     runtime["cache"] = cache
     cfg["runtime"] = runtime
     out = STATE_DIR / "config.json"
-    tmp = out.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(out)
+    statejson.atomic_write_json(out, cfg, indent=2)
     return out
 
 
@@ -132,6 +131,8 @@ def _spawn() -> bool:
     _last_start_ts = now
     try:
         cfg_path = _write_runtime_config()
+        # apikeys.json 由 Node 引擎写入（外部写路径），拉起前收紧 0600
+        statejson.tighten_permissions(STATE_DIR / "apikeys.json")
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
         log_path = STATE_DIR / "engine.log"
         if log_path.is_file() and log_path.stat().st_size > _LOG_MAX_BYTES:

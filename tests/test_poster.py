@@ -44,6 +44,12 @@ def _clear_poster_ok_cache(tmp_path, monkeypatch):
     monkeypatch.setattr(poster_proxy, "_POSTER_DISK_DIR",
                         tmp_path / "poster_disk")
     monkeypatch.setattr(poster_proxy, "_poster_disk_gc_last", 0.0)
+    # SSRF DNS 校验有专门用例；海报并发/缓存用例不依赖真实 DNS，
+    # 否则 CI 干净环境解析 .test 主机串行化会污染信号量峰值断言。
+    import netutil
+    async def _allow(url, *, timeout=1.0):
+        return url
+    monkeypatch.setattr(netutil, "validate_public_http_url_async", _allow)
     yield
     poster_proxy.reset_ok_cache()
     poster_proxy._POSTER_NEG_CACHE.clear()
@@ -167,10 +173,10 @@ def test_poster_mirror_and_global_limits(monkeypatch):
 
     monkeypatch.setattr(appmod, "_poster_get_retry", fetch)
     asyncio.run(run())
-    # 单层信号量：全局 24 + 单 host 8（2026-12-16 日志优化：一页同 host
-    # 40~57 张时旧 4/12 排队 2s 占位是 2s 簇主因）
-    assert peaks.pop("all") == 24
-    assert len(peaks) == 6 and max(peaks.values()) == 8
+    # 单层信号量：全局 12 + 单 host 4（2026-12-20 真机日志：24/8 与
+    # 深翻/探活叠加把事件循环占满、探活连败，收回 12/4）
+    assert peaks.pop("all") == 12
+    assert len(peaks) == 6 and max(peaks.values()) == 4
 
 
 def test_poster_cooldown_is_short_and_host_local(monkeypatch):
@@ -186,7 +192,7 @@ def test_poster_cooldown_is_short_and_host_local(monkeypatch):
             await queue.upstream("slow", failed)
         assert failed.await_count == 3
         assert await queue.upstream("other", healthy)
-        clock.return_value = 31
+        clock.return_value = 71  # 60s 冷却后恢复
         assert await queue.upstream("slow", healthy)
         for index in range(3):
             await queue.upstream("slow", failed)
@@ -430,15 +436,15 @@ def test_serve_online_poster_500_retried_once_then_fallback():
 
 def test_poster_budget_and_cache_constants():
     """海报预算/缓存参数锁死：总预算 4s、单次 3s、排队 2s、全局 12、
-    单 host 4、慢阈值 3s；内存 LRU 2048 项、磁盘默认 512MB。"""
+    单 host 4、慢阈值 2s；内存 LRU 2048 项、磁盘默认 512MB。"""
     import config as cfgmod
     import poster_proxy
-    assert appmod._POSTER_DEADLINE_S == 4.0
+    assert appmod._POSTER_DEADLINE_S == 3.0
     assert appmod._POSTER_PER_TRY_TIMEOUT_S == 3.0
     assert poster_proxy._POSTER_QUEUE_WAIT_S == 1.2
-    assert poster_proxy._POSTER_GLOBAL_LIMIT == 24
-    assert poster_proxy._POSTER_HOST_LIMIT == 8
-    assert poster_proxy._POSTER_SLOW_S == 3.0
+    assert poster_proxy._POSTER_GLOBAL_LIMIT == 12
+    assert poster_proxy._POSTER_HOST_LIMIT == 4
+    assert poster_proxy._POSTER_SLOW_S == 2.0
     assert poster_proxy._POSTER_OK_MAX_ITEMS == 2048
     assert poster_proxy._POSTER_DISK_MAX_BYTES_DEFAULT == 512 * 1024 * 1024
     assert cfgmod.DEFAULTS["poster_disk_cache_mb"] == 512
@@ -457,7 +463,7 @@ def test_poster_lru_holds_2048_items():
 
 
 def test_poster_get_retry_deadline_and_per_try_timeout(monkeypatch):
-    """每次尝试都带 timeout=3 + 同一 deadline（约 4s 后），含 403 重试。"""
+    """每次尝试都带 timeout=3 + 同一 deadline（约 3s 后），含 403 重试。"""
     import time as _t
     calls = []
 
@@ -474,8 +480,8 @@ def test_poster_get_retry_deadline_and_per_try_timeout(monkeypatch):
     assert r.status_code == 200
     assert [c[0] for c in calls] == [3.0, 3.0]
     assert calls[0][1] == calls[1][1]  # 同一总预算 deadline
-    # loop.time() 与 monotonic 同源：deadline 约在开始后 4s
-    assert 3.9 < calls[0][1] - before <= 4.1
+    # loop.time() 与 monotonic 同源：deadline 约在开始后 3s
+    assert 2.9 < calls[0][1] - before <= 3.1
 
 
 def test_poster_get_retry_budget_exhausted_skips_retry(monkeypatch):
@@ -512,9 +518,9 @@ def test_poster_queue_wait_over_limit_returns_placeholder(monkeypatch):
             return _Resp()
 
         tasks = [asyncio.create_task(queue.upstream("img.test", blocking))
-                 for _ in range(8)]  # 占满单 host 8（2026-12-16 日志优化）
+                 for _ in range(4)]  # 占满单 host 4
         await asyncio.sleep(0.05)
-        assert len(started) == 8
+        assert len(started) == 4
         called = []
 
         async def fetch():
@@ -549,7 +555,7 @@ def test_poster_slow_response_counts_toward_circuit(monkeypatch):
             assert (await queue.upstream("slow.test", slow_ok)).status_code == 200
         assert queue.failures["slow.test"][0] == 3
         assert await queue.upstream("slow.test", slow_ok) is None
-        assert len(calls) == 3  # 熔断后不再回源
+        assert len(calls) == 3  # 熔断后不再回源（冷却 15s）
 
         async def slow_err():
             await asyncio.sleep(0.02)

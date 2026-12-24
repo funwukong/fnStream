@@ -51,12 +51,14 @@ CATALOG_CAT_LABEL = {
     "jp_adult": "日韩成人", "domestic": "国产系列", "europe_adult": "欧美专区",
     "ai_adult": "AI成人短剧",
     "sports": "体育节目", "live": "直播视频", "kids": "少儿",
-"music": "音乐MV",
+    "opera": "戏曲", "music": "音乐MV",
 }
 
 _STANDALONE_PREFIX = "fnmedia-standalone:"
 _XLIB_LIB_PREFIX = "fnmedia-xlib:"
 _T4_GUID = hashlib.md5(b"fnmedia-t4-browse").hexdigest()
+# 与 hgdj.HGDJ_LIB_GUID 同式（此处不 import hgdj，避免循环依赖）。
+_HGDJ_GUID = "on" + hashlib.md5(b"fnv-hgdj-lib").hexdigest()[:30]
 
 # 库类型（固定/组开关）与 key 前缀
 K_CHART = "chart"        # 豆瓣真实榜单四库
@@ -65,6 +67,16 @@ K_STANDALONE = "standalone"
 K_XLIB = "xlib"
 K_T4 = "t4"
 K_HGDJ = "hgdj"          # 本 fork 扩展：红果短剧库
+
+# 限制级分类：子账号/未知身份默认不勾选、不可见（管理员默认全开；
+# 管理员可在账号 ACL 里显式勾选放行某个子账号）。
+RESTRICTED_CATS = frozenset(
+    {"adult", "jp_adult", "domestic", "europe_adult", "ai_adult"})
+
+
+def is_restricted_key(key: str) -> bool:
+    return (isinstance(key, str) and key.startswith("catalog:")
+            and key.split(":", 1)[1] in RESTRICTED_CATS)
 
 
 def standalone_guid(source_id: str) -> str:
@@ -85,6 +97,8 @@ def key_of_guid(guid: str) -> str | None:
         return None
     if guid == _T4_GUID:
         return K_T4
+    if guid == _HGDJ_GUID:
+        return K_HGDJ
     for cat, g in CHART_LIB_GUIDS.items():
         if g == guid:
             return make_key(K_CHART, cat)
@@ -273,19 +287,23 @@ def acl_default_online() -> bool:
 
 # --------------------------------------------------------------- 每请求快照
 
+_MISSING = object()  # read_many 缺键哨兵：与显式 None 区分（旧 get 语义）
+
+
 class ViewerContext:
-    """单请求查看者快照：一次 ``config.get()`` 拿到显隐/授权/默认开关。
+    """单请求查看者快照：一次 ``config.read_many`` 拿到显隐/授权/默认开关。
 
     此前 ``account_can_see`` 每调一次要走 ``hidden_libs`` + ``_acl`` +
     ``acl_default_*`` 三次全量 JSON 深拷贝（还持锁）；一次搜索 12 条
-    brief、每条多扇门，累计 70–100 次深拷贝。快照只拷一次，整次
-    搜索/详情过滤复用同一份。
+    brief、每条多扇门，累计 70–100 次深拷贝。快照只读四键（不再
+    ``config.get()`` 整份深拷贝），整次搜索/详情过滤复用同一份：
+    viewer_acl 的每请求 ``_ViewerCtx`` 懒建一份并经
+    ``account_can_see(..., _ctx=快照)`` 传入，同一请求内多个库键
+    只建一次快照。
 
-    本对象是可被其他组（第 1、3 项）复用的每请求上下文形态：app 层
-    按请求建一个挂在 ``request.state`` 上（见 app ``_viewer_ctx``），
-    新代码直接调 ``can_see``；旧入口 ``account_can_see`` /
-    ``account_online_allowed`` 也改走快照（单次调用仍只有一次深拷贝）。
-    fail-open 语义与原 ``account_can_see`` 完全一致。
+    旧入口 ``account_can_see`` / ``account_online_allowed`` 不传快照时
+    现建一份（单次调用一次 read_many）。fail-open 语义与原
+    ``account_can_see`` 完全一致。
     """
 
     __slots__ = ("user", "hidden", "acl", "default_visible", "default_online")
@@ -300,18 +318,27 @@ class ViewerContext:
 
     @classmethod
     def for_user(cls, user):
-        """从当前配置建一份快照（恰好一次 ``config.get()``）。"""
+        """从当前配置建一份快照（一次 read_many 只读四键）。
+
+        read_many 在 config.get 被打桩时走兼容慢路径（恰好一次 get），
+        读到的值与旧实现一致；正常路径只深拷贝 lib_hidden/lib_acl
+        两个容器，不再整份配置 JSON 往返。
+        """
         try:
-            cfg = config.get()
+            hidden, acl, dv, do = config.read_many(
+                "lib_hidden", "lib_acl",
+                "acl_default_visible", "acl_default_online",
+                default=_MISSING)
         except Exception:
             _log.debug("for_user failed: user=%s", user, exc_info=True)
-            cfg = {}
+            hidden, acl, dv, do = [], {}, True, True
         return cls(
             user,
-            hidden=set(cfg.get("lib_hidden", []) or []),
-            acl=dict(cfg.get("lib_acl", {}) or {}),
-            default_visible=bool(cfg.get("acl_default_visible", True)),
-            default_online=bool(cfg.get("acl_default_online", True)),
+            hidden=set(hidden or []) if hidden is not _MISSING else set(),
+            acl=dict(acl or {}) if acl is not _MISSING else {},
+            # 缺键按 fail-open 默认 True；显式 False/None 与旧 get 一致。
+            default_visible=True if dv is _MISSING else bool(dv),
+            default_online=True if do is _MISSING else bool(do),
         )
 
     def can_see(self, key: str) -> bool:
@@ -321,13 +348,14 @@ class ViewerContext:
         if key in self.hidden:
             return False
         user = self.user
-        if not user or not user.get("known"):
-            return self.default_visible
-        if user.get("is_admin"):
+        if user and user.get("is_admin"):
             return True
+        if not user or not user.get("known"):
+            # 未知身份按子账号默认：一般库按默认开关，限制级不放行。
+            return self.default_visible and not is_restricted_key(key)
         allow = self.acl.get(user.get("guid", ""))
         if allow is None:
-            return self.default_visible
+            return self.default_visible and not is_restricted_key(key)
         return key in allow
 
     def can_see_any(self, keys) -> bool:
@@ -347,7 +375,14 @@ class ViewerContext:
         return "__online__" in allow
 
 
-def account_can_see(user: dict, key: str) -> bool:
+def _snapshot_for(user, _ctx):
+    """复用调用方每请求快照（身份须一致），否则现建一份。"""
+    if isinstance(_ctx, ViewerContext) and _ctx.user == (user or {}):
+        return _ctx
+    return ViewerContext.for_user(user)
+
+
+def account_can_see(user: dict, key: str, _ctx=None) -> bool:
     """该账号能否看到某虚拟库（fail-open）。
 
     - 识别不出身份（known=False）→ 按 acl_default_visible 处理（默认 True=可见）
@@ -357,18 +392,19 @@ def account_can_see(user: dict, key: str) -> bool:
     - 任何被管理员全局隐藏的库对所有人不可见（含管理员自己的飞牛列表，
       管理页仍可重新打开）。
 
-    实现走 ``ViewerContext`` 快照：单次调用只有一次 ``config.get()``
-    深拷贝（此前是 hidden/_acl/default 三次）。
+    实现走 ``ViewerContext`` 快照：传 ``_ctx``（每请求快照）时零配置
+    读取复用，不传时单次调用一次 read_many（此前是 hidden/_acl/default
+    三次全量深拷贝）。
     """
-    return ViewerContext.for_user(user).can_see(key)
+    return _snapshot_for(user, _ctx).can_see(key)
 
 
-def account_online_allowed(user: dict) -> bool:
+def account_online_allowed(user: dict, _ctx=None) -> bool:
     """该账号能否使用在线搜索 / 在线片源（家长可只给孩子开本地授权库）。
 
     fail-open：识别不出身份（known=False）→ 按 acl_default_online 处理
     （默认 True=允许）；管理员始终允许；已识别但未配置账号走
     acl_default_online（默认 True）。
-    实现走 ``ViewerContext`` 快照（单次调用一次深拷贝）。
+    实现走 ``ViewerContext`` 快照（传 ``_ctx`` 复用，不传现建一份）。
     """
-    return ViewerContext.for_user(user).online_allowed()
+    return _snapshot_for(user, _ctx).online_allowed()

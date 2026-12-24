@@ -26,7 +26,10 @@ def test_segprefetch_bytes_accounting_tracks_put_take_discard():
     assert segprefetch.info()["cached_bytes"] == 30
     segprefetch.put("m", "u2", 200, {}, b"z" * 70)
     assert segprefetch.info()["cached_bytes"] == 100
-    segprefetch.take("m", "u1")
+    # bundle 多读共享语义：take 不消费，记账不变；discard 才释放
+    assert segprefetch.take("m", "u1") is not None
+    assert segprefetch.info()["cached_bytes"] == 100
+    segprefetch.discard("m", "u1")
     assert segprefetch.info()["cached_bytes"] == 70
     segprefetch.discard("m", "u2")
     assert segprefetch.info()["cached_bytes"] == 0
@@ -35,11 +38,12 @@ def test_segprefetch_bytes_accounting_tracks_put_take_discard():
 
 def test_segprefetch_bytes_bounded_by_budget(monkeypatch):
     segprefetch.clear()
-    monkeypatch.setattr(segprefetch, "_cache_bytes_max", lambda: 150)
-    segprefetch.put("m", "a", 200, {}, b"a" * 100)
-    segprefetch.put("m", "b", 200, {}, b"b" * 100)
+    # bundle 另有单片 cap/4 超大不缓存守卫，预算取 400 使 100 字节片可入
+    monkeypatch.setattr(segprefetch, "_cache_bytes_max", lambda: 400)
+    for k in "abcde":
+        segprefetch.put("m", k, 200, {}, b"x" * 100)
     info = segprefetch.info()
-    assert info["cached"] == 1 and info["cached_bytes"] == 100
+    assert info["cached"] == 4 and info["cached_bytes"] == 400
     segprefetch.clear()
 
 

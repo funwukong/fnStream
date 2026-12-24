@@ -19,12 +19,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "proxy"))
 
 import adfilter
 import app as appmod
+import app_utils
 import catalog as catalogmod
+import catalog_dense as densemod
 import chartbind
 import hls_race as hracemod
 import importlib
 import linepredict
 import pan as panmod
+import playlist_cache as plmod
 import sniff as sniffmod
 import store as storemod
 
@@ -42,51 +45,51 @@ def _heavy_brief(title_len=1500, tag=""):
 
 class HlsRegTests(unittest.TestCase):
     def setUp(self):
-        self._saved = (dict(hracemod._HLS_REG), dict(hracemod._HLS_REG_SIZE),
-                       hracemod._HLS_REG_BYTES)
-        hracemod._HLS_REG.clear()
-        hracemod._HLS_REG_SIZE.clear()
-        hracemod._HLS_REG_BYTES = 0
+        self._saved = (dict(plmod._HLS_REG), dict(plmod._HLS_REG_SIZE),
+                       plmod._HLS_REG_BYTES)
+        plmod._HLS_REG.clear()
+        plmod._HLS_REG_SIZE.clear()
+        plmod._HLS_REG_BYTES = 0
         self.addCleanup(self._restore)
 
     def _restore(self):
-        hracemod._HLS_REG.clear()
-        hracemod._HLS_REG.update(self._saved[0])
-        hracemod._HLS_REG_SIZE.clear()
-        hracemod._HLS_REG_SIZE.update(self._saved[1])
-        hracemod._HLS_REG_BYTES = self._saved[2]
+        plmod._HLS_REG.clear()
+        plmod._HLS_REG.update(self._saved[0])
+        plmod._HLS_REG_SIZE.clear()
+        plmod._HLS_REG_SIZE.update(self._saved[1])
+        plmod._HLS_REG_BYTES = self._saved[2]
 
     def test_byte_cap_evicts_oldest(self):
         # 3 条各 ~1000 字节的注册表，上限 2500：第三条写入后最旧一条被淘汰，
         # 总字节 <= 上限（修复前：只按 4000 条数上限，三条全留）。
-        with patch.object(hracemod, "_cache_budget_bytes",
+        with patch.object(plmod, "_cache_budget_bytes",
                           lambda key, fallback: 2500):
-            r1 = hracemod._hls_reg_put(["u" * 1000])
-            r2 = hracemod._hls_reg_put(["v" * 1000])
-            r3 = hracemod._hls_reg_put(["w" * 1000])
-            self.assertLessEqual(hracemod._HLS_REG_BYTES, 2500)
-            self.assertEqual(hracemod._hls_reg_get(r1, 0), "")
-            self.assertEqual(hracemod._hls_reg_get(r2, 0), "v" * 1000)
-            self.assertEqual(hracemod._hls_reg_get(r3, 0), "w" * 1000)
+            r1 = plmod._hls_reg_put(["u" * 1000])
+            r2 = plmod._hls_reg_put(["v" * 1000])
+            r3 = plmod._hls_reg_put(["w" * 1000])
+            self.assertLessEqual(plmod._HLS_REG_BYTES, 2500)
+            self.assertEqual(plmod._hls_reg_get(r1, 0), "")
+            self.assertEqual(plmod._hls_reg_get(r2, 0), "v" * 1000)
+            self.assertEqual(plmod._hls_reg_get(r3, 0), "w" * 1000)
 
     def test_expired_get_pops_and_frees_bytes(self):
-        rid = hracemod._hls_reg_put(["u" * 100])
-        with patch.object(hracemod, "_HLS_REG_TTL", 0.01):
+        rid = plmod._hls_reg_put(["u" * 100])
+        with patch.object(plmod, "_HLS_REG_TTL", 0.01):
             time.sleep(0.02)
-            self.assertEqual(hracemod._hls_reg_get(rid, 0), "")
-        self.assertNotIn(rid, hracemod._HLS_REG)
-        self.assertEqual(hracemod._HLS_REG_BYTES, 0)
+            self.assertEqual(plmod._hls_reg_get(rid, 0), "")
+        self.assertNotIn(rid, plmod._HLS_REG)
+        self.assertEqual(plmod._HLS_REG_BYTES, 0)
 
     def test_single_huge_entry_kept_but_old_evicted(self):
         # 单条本身超限时保留该条（不清空整表，上限由单条大小兜底），
         # 但旧条目仍被淘汰：总量不超过“上限 + 单条大小”。
-        with patch.object(hracemod, "_cache_budget_bytes",
+        with patch.object(plmod, "_cache_budget_bytes",
                           lambda key, fallback: 2500):
-            r1 = hracemod._hls_reg_put(["a" * 1000])
-            r2 = hracemod._hls_reg_put(["b" * 5000])
-            self.assertEqual(hracemod._hls_reg_get(r1, 0), "")
-            self.assertEqual(hracemod._hls_reg_get(r2, 0), "b" * 5000)
-            self.assertEqual(len(hracemod._HLS_REG), 1)
+            r1 = plmod._hls_reg_put(["a" * 1000])
+            r2 = plmod._hls_reg_put(["b" * 5000])
+            self.assertEqual(plmod._hls_reg_get(r1, 0), "")
+            self.assertEqual(plmod._hls_reg_get(r2, 0), "b" * 5000)
+            self.assertEqual(len(plmod._HLS_REG), 1)
 
 
 class PlaylistCacheTtlTests(unittest.IsolatedAsyncioTestCase):
@@ -116,7 +119,7 @@ class PlaylistCacheTtlTests(unittest.IsolatedAsyncioTestCase):
         hracemod._PLAYLIST_CACHE[key] = (time.monotonic() - 121, FAKE_M3U8)
         request = SimpleNamespace(state=SimpleNamespace(_play_mg=""))
 
-        async def _fake_fetch(request, url, headers):
+        async def _fake_fetch(request, url, headers, picked=None):
             return None, None
 
         async def _fake_verify(body, request, cand):
@@ -313,7 +316,7 @@ class DnsCacheTests(unittest.TestCase):
     def test_full_evicts_oldest_half_not_clear(self):
         appmod._dns_cache.clear()
         self.addCleanup(appmod._dns_cache.clear)
-        with patch.object(appmod, "_real_getaddrinfo",
+        with patch.object(app_utils, "_real_getaddrinfo", return_value=[("fake",)]), patch.object(appmod, "_real_getaddrinfo",
                           return_value=[("fake",)]):
             for i in range(3000):
                 appmod._cached_getaddrinfo(f"h{i}.test", 80)
@@ -347,6 +350,7 @@ class CatalogCacheTests(unittest.IsolatedAsyncioTestCase):
                     for i in range(3)]
 
         with patch.object(catalogmod, "_PAGE_CACHE_MAX", 10), \
+        patch.object(densemod, "_PAGE_CACHE_MAX", 10), \
                 patch.object(cat, "_load_page", new=_fake_load):
             for p in range(1, 16):
                 await cat.get_page("movie", p)

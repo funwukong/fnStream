@@ -35,6 +35,7 @@ from pathlib import Path
 import httpx
 
 import idj as _idj
+import statejson
 import zhibo as _zhibo_live
 
 from fnlog import get_logger as _get_logger
@@ -102,11 +103,7 @@ def _read_catalog() -> dict:
 
 
 def _write_catalog(data: dict) -> None:
-    Path(_STATE_DIR).mkdir(parents=True, exist_ok=True)
-    tmp = Path(_catalog_path()).with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1),
-                   encoding="utf-8")
-    tmp.replace(Path(_catalog_path()))
+    statejson.atomic_write_json(_catalog_path(), data, indent=1)
 
 
 def _entry_urls(entry: dict, sub_url: str) -> tuple[str, str]:
@@ -316,11 +313,7 @@ def _save_catalog_health(rows: dict) -> None:
     with _LOCK:
         data = catalog_health()
         data.update(rows)
-        Path(_STATE_DIR).mkdir(parents=True, exist_ok=True)
-        tmp = Path(_catalog_health_path()).with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1),
-                       encoding="utf-8")
-        tmp.replace(Path(_catalog_health_path()))
+        statejson.atomic_write_json(_catalog_health_path(), data, indent=1)
 
 
 def _probe_catalog_entry(entry: dict, timeout: float = 8.0) -> dict:
@@ -543,11 +536,14 @@ def _install_entry(entry: dict) -> dict:
         "id": "guoapp:" + entry["id"],
         "name": str(manifest.get("name") or entry["name"]),
         "version": str(manifest.get("version") or entry["version"]),
-        "adult": _adult,
         "type": _typ,
         "entry": "main.js",
         "permissions": {"http": hosts},
     }
+    # 修 bug「guoapp adult潜伏隐患」：manifest 没写 adult 时
+    # adapted 不写 adult 键，目录回退值经 fallback_adult 传入，
+    # 不得被 _site_for 存成 manifest_adult=true 误带 🔞；
+    # adult 业务值仍按 _resolve_type_adult 回退口径。
     if "adult" in manifest:
         adapted["adult"] = bool(manifest.get("adult"))
     _sub_name = str((_read_catalog().get("subs") or {}).get(
@@ -557,6 +553,8 @@ def _install_entry(entry: dict) -> dict:
         item = _idj._install(
             entry["name"], adapted, source, reg,
             engine="guoapp", default_enabled=True,
+            fallback_type=_entry_type,
+            fallback_adult=bool(entry.get("adult")),
             origin={"kind": "guoapp", "name": _sub_name,
                     "url": entry["sub_url"],
                     "manifest_url": entry.get("manifest_url") or ""},

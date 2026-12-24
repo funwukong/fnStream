@@ -26,6 +26,7 @@ import time
 from pathlib import Path
 
 import httpx
+import statejson
 
 try:
     from fnlog import get_logger
@@ -81,9 +82,7 @@ def _persist() -> None:
         snap = {k: _STATE.get(k) for k in (
             "last_check", "last_error", "info", "status", "progress",
             "installed_path", "updated_version", "finished_at")}
-        tmp = _STATE_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(snap, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(_STATE_FILE)
+        statejson.atomic_write_json(_STATE_FILE, snap)
     except Exception:  # noqa: BLE001
         _log.debug("_persist failed", exc_info=True)
         pass

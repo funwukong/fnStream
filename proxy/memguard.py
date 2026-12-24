@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import gc
 import logging
+import sys
 import os
 import threading
 import time
@@ -20,15 +21,23 @@ _log = logging.getLogger("fnmedia.memguard")
 
 _LOCK = threading.RLock()
 _TRIMS: dict[str, object] = {}
-_WATCH: dict = {"thread": None, "stop": False, "trims": 0, "last_used": 0}
+_WATCH: dict = {"thread": None, "stop": False, "trims": 0, "last_used": 0,
+                "errors": 0}
+
+
+_MEMINFO_MB = None
 
 
 def _meminfo_mb() -> int:
+    global _MEMINFO_MB
+    if _MEMINFO_MB is not None:
+        return _MEMINFO_MB
     try:
         with open("/proc/meminfo", encoding="ascii") as f:
             for line in f:
                 if line.startswith("MemTotal:"):
-                    return int(line.split()[1]) // 1024
+                    _MEMINFO_MB = int(line.split()[1]) // 1024
+                    return _MEMINFO_MB
     except (OSError, ValueError, IndexError):
         _log.debug("meminfo read failed", exc_info=True)
     return 0
@@ -196,29 +205,278 @@ def _release_os() -> None:
 
 
 def register(name: str, fn) -> None:
+    """注册 trim 回调 fn(level)->统计。无参回调自动适配（注册时
+    探签名，避免运行时 TypeError 重跑回调副作用）。"""
+    import inspect
+    try:
+        params = [q for q in inspect.signature(fn).parameters.values()
+                  if q.kind in (q.POSITIONAL_ONLY, q.POSITIONAL_OR_KEYWORD,
+                                q.VAR_POSITIONAL)]
+        takes_level = bool(params)
+    except (TypeError, ValueError):
+        _log.debug("trim signature probe failed: %s", name, exc_info=True)
+        takes_level = True
+    if takes_level:
+        wrapped = fn
+    else:
+        def wrapped(level: int = 1, _fn=fn):
+            return _fn()
     with _LOCK:
-        _TRIMS[str(name)] = fn
+        _TRIMS[str(name)] = wrapped
 
 
 def trim(level: int = 1) -> dict:
+    """逐个回调裁剪：单个回调抛任何异常只记日志并继续其余回调，
+    绝不让一个坏回调杀死看门狗或挡住其它缓存释放。"""
     with _LOCK:
         items = list(_TRIMS.items())
     out: dict[str, object] = {}
     for name, fn in items:
         try:
             out[name] = fn(int(level))
-        except TypeError:
-            try:
-                out[name] = fn()
-            except (OSError, RuntimeError, ValueError, KeyError) as exc:
-                _log.debug("trim %s failed", name, exc_info=True)
-                out[name] = f"err:{exc}"
-        except (OSError, RuntimeError, ValueError, KeyError) as exc:
-            _log.debug("trim %s failed", name, exc_info=True)
+        except Exception as exc:  # 回调隔离：宽捕获计数靠 sourcehealth 收窄抵消
+            _log.warning("trim %s failed", name, exc_info=True)
             out[name] = f"err:{exc}"
     gc.collect()
     _release_os()
     return out
+
+
+# ---- 大缓存裁剪回调（P1/P2 补注册）-------------------------------------
+# 各模块缓存原先不在看门狗射程内：独立库 merged、线路记忆、
+# _SEG_OK_CACHE、store 详情、item_list/mediadb 短缓存、pansou、
+# seg tee。回调在此统一实现（懒导入各模块、原地 mutate 不重绑，
+# app.py 等持有同一 dict 引用的地方不受影响），只裁可重建内容，
+# 不动在途请求/单飞 future/播放中 tee/扫码会话。
+# 分档：level1 先清过期再丢最旧一部分，level2 丢得更多/整清。
+
+
+def _loaded(name: str):
+    """只裁已加载模块的缓存：未加载即无缓存，绝不为裁剪去导入
+    （standalone_libs 等会反向拉起 app 造成循环导入，store 导入
+    会建单例读盘）。返回模块或 None。"""
+    return sys.modules.get(name)
+
+
+def _drop_oldest(d: dict, level: int, frac1: float = 0.5,
+                 frac2: float = 1.0, ts_of=None, ttl: float = 0.0,
+                 now: float = 0.0) -> int:
+    """先删过期（ts_of+ttl 给定时），再按档位比例删最旧条目。
+    ts_of(value)->时间戳；无 ts_of 按插入序。返回删除条数。"""
+    dropped = 0
+    if ttl > 0 and ts_of is not None:
+        for k in [k for k, v in list(d.items())
+                  if now - ts_of(v) >= ttl]:
+            d.pop(k, None)
+            dropped += 1
+    frac = frac2 if level >= 2 else frac1
+    n = int(len(d) * frac)
+    if n <= 0:
+        return dropped
+    if ts_of is not None:
+        keys = [k for k, _ in sorted(d.items(),
+                                     key=lambda kv: ts_of(kv[1]))[:n]]
+    else:
+        keys = list(d)[:n]
+    for k in keys:
+        d.pop(k, None)
+        dropped += 1
+    return dropped
+
+
+def trim_standalone_cache(level: int = 1) -> dict:
+    """独立库 merged 缓存（每 scope 至多 5000 条 brief，大头）+
+    idj 分类表：level1 丢最旧一半 scope，level2 整清（下次打开
+    独立库重建）。不动在飞构建/预热任务。"""
+    _cat = _loaded("catalog")
+    if _cat is None:
+        return {"standalone_scopes": 0, "standalone_items": 0,
+                "idj_categories": 0}
+    cat = _cat.catalog
+    with cat._lock:
+        cache = cat._standalone_cache
+        scopes = sorted(cache, key=lambda k: cache[k].get("built_at", 0))
+        n = len(scopes) if level >= 2 else len(scopes) // 2
+        items = 0
+        for k in scopes[:n]:
+            entry = cache.pop(k, None) or {}
+            items += len(entry.get("merged") or [])
+        cats = _drop_oldest(cat._idj_categories, level, 0.5, 1.0,
+                            ts_of=lambda v: v[0])
+    return {"standalone_scopes": n, "standalone_items": items,
+            "idj_categories": cats}
+
+
+def trim_line_state(level: int = 1) -> dict:
+    """线路记忆（坏线/吞吐/最快线/idj 换线/码率）：先清各自 TTL
+    过期，再按档位丢最旧 1/4（level1）或 3/4（level2），保留
+    最近记忆不伤正在播的选线。"""
+    _ls = _loaded("line_state")
+    if _ls is None:
+        return {"line_state_dropped": 0}
+    now = time.monotonic()
+    specs = [
+        (_ls._LINE_BAD, lambda v: v, _ls._LINE_BAD_TTL),
+        (_ls._LINE_SPEED, lambda v: v[1], 3600.0),
+        (_ls._EP_BITRATE, lambda v: v[0], _ls._EP_BITRATE_TTL),
+        (_ls._LINE_FAST, lambda v: v[0], _ls._LINE_FAST_TTL),
+        (_ls._IDJ_AUTO_LINE, lambda v: v[0], _ls._IDJ_SWITCH_COOLDOWN),
+        (_ls._IDJ_HAND_PICK, lambda v: v[0], _ls._IDJ_HAND_TTL),
+        (_ls._IDJ_LAST_SERVED, lambda v: v[0], 3600.0),
+        (_ls._MID_SWITCH_FAILS, lambda v: v[1], _ls._MID_SWITCH_FAIL_TTL),
+    ]
+    dropped = sum(_drop_oldest(d, level, 0.25, 0.75, ts_of=ts_of,
+                               ttl=ttl, now=now)
+                  for d, ts_of, ttl in specs)
+    dropped += _drop_oldest(_ls._PROBE_LAST_STATUS, level, 0.25, 0.75)
+    return {"line_state_dropped": dropped}
+
+
+def trim_seg_ok_cache(level: int = 1) -> dict:
+    """首分片验活正缓存：过期先清，再丢最旧一半/全部。"""
+    _probe = _loaded("probe")
+    if _probe is None:
+        return {"seg_ok_dropped": 0}
+    dropped = _drop_oldest(_probe._SEG_OK_CACHE, level, 0.5, 1.0,
+                           ts_of=lambda v: v, ttl=_probe._SEG_OK_TTL,
+                           now=time.monotonic())
+    return {"seg_ok_dropped": dropped}
+
+
+def trim_seg_tee(level: int = 1) -> dict:
+    """seg tee 缓冲：只把已完成/已出错的 tee 摘出注册表，
+    绝不清其 buf/final_body——error 置位后 pump 还在收尾、
+    seg 读者还在 drain 同一缓冲，清掉会截断已声明
+    Content-Length 的分片响应（复核确证 M1）。摘表后新读者
+    不再加入，在读读者持引用读完由 GC 释放。"""
+    _probe = _loaded("probe")
+    if _probe is None:
+        return {"seg_tee_dropped": 0, "seg_tee_freed": 0}
+    dropped = 0
+    for key, tee in list(_probe._SEG_TEE.items()):
+        if not (getattr(tee, "done", False) or getattr(tee, "error", False)):
+            continue
+        if _probe._SEG_TEE.get(key) is tee:
+            _probe._SEG_TEE.pop(key, None)
+            dropped += 1
+    return {"seg_tee_dropped": dropped, "seg_tee_freed": 0}
+
+
+def trim_store(level: int = 1) -> dict:
+    """store：详情缓存/起播凭证/内存软上限（见 Store.trim_memory）。"""
+    _store = _loaded("store")
+    if _store is None:
+        return {"detail_dropped": 0, "play_dropped": 0,
+                "titles_pruned": 0}
+    return _store.store.trim_memory(level)
+
+
+def trim_item_list(level: int = 1) -> dict:
+    """item/list 短缓存（整页 JSON bytes）：过期先清再丢一半/全部；
+    在途合并 future 不动。"""
+    _ir = _loaded("item_routes")
+    if _ir is None:
+        return {"item_list_dropped": 0}
+    dropped = _drop_oldest(_ir._ITEM_LIST_CACHE, level, 0.5, 1.0,
+                           ts_of=lambda v: v[0], ttl=_ir._ITEM_LIST_TTL_S,
+                           now=time.monotonic())
+    return {"item_list_dropped": dropped}
+
+
+def trim_mediadb(level: int = 1) -> dict:
+    """mediadb/list 短缓存（深拷贝卡片 dict）+ 刷新失败冷却表；
+    后台刷新单飞集不动。"""
+    _va = _loaded("viewer_acl")
+    if _va is None:
+        return {"mediadb_dropped": 0}
+    now = time.monotonic()
+    stale = _va._MEDIADB_LIST_CACHE_TTL_S + _va._MEDIADB_LIST_CACHE_STALE_S
+    dropped = _drop_oldest(_va._MEDIADB_LIST_CACHE, level, 0.5, 1.0,
+                           ts_of=lambda v: v[0], ttl=stale, now=now)
+    dropped += _drop_oldest(
+        _va._MEDIADB_REFRESH_FAIL, level, 0.5, 1.0,
+        ts_of=lambda v: v, ttl=_va._MEDIADB_REFRESH_FAIL_COOLDOWN_S,
+        now=now)
+    return {"mediadb_dropped": dropped}
+
+
+def trim_pansou(level: int = 1) -> dict:
+    """pansou 搜索缓存两档都裁；状态/快照/用户意图只在 level2
+    丢最旧一半（丢了只是重走解析，不丢账号）；扫码会话与在途
+    任务不动。"""
+    _ps = _loaded("pansou")
+    if _ps is None:
+        return {"pansou_search_dropped": 0, "pansou_state_dropped": 0}
+    dropped = _drop_oldest(_ps._PANSOU_SEARCH_CACHE, level, 0.5, 1.0,
+                           ts_of=lambda v: v[0],
+                           ttl=_ps._PANSOU_SEARCH_CACHE_TTL,
+                           now=time.time())
+    state_dropped = 0
+    if level >= 2:
+        # 按各自时间戳删最旧（插入序会删掉滑动续期的活跃意图，
+        # 复核确证 M2）；状态表保护 pending/need_login，与
+        # pansou._bounded_state_put 同口径。
+        state = _ps._PANSOU_STATE
+        cands = sorted(
+            (k for k, v in state.items()
+             if not (isinstance(v, dict)
+                     and v.get("state") in ("pending", "need_login"))),
+            key=lambda k: (state[k].get("updated") or 0)
+            if isinstance(state[k], dict) else 0)
+        for k in cands[: len(state) // 2]:
+            state.pop(k, None)
+            state_dropped += 1
+        state_dropped += _drop_oldest(
+            _ps._PANSOU_MAN_SNAP, level, 0.0, 0.5,
+            ts_of=lambda v: v.get("ts") or 0
+            if isinstance(v, dict) else 0)
+        state_dropped += _drop_oldest(
+            _ps._PANSOU_USER_PICK, level, 0.0, 0.5,
+            ts_of=lambda v: v.get("ts") or 0
+            if isinstance(v, dict) else 0)
+        state_dropped += _drop_oldest(
+            _ps._PANSOU_REAL_PLAY, level, 0.0, 0.5,
+            ts_of=lambda v: v or 0)
+    return {"pansou_search_dropped": dropped,
+            "pansou_state_dropped": state_dropped}
+
+
+def trim_zhibo(level: int = 1) -> dict:
+    """直播独立库 briefs/titles 单条大缓存：level1 清 briefs，
+    level2 两者都清（下次打开重建）。原地重置不重绑。"""
+    dropped = 0
+    _sl = _loaded("standalone_libs")
+    cache = _sl._ZHIBO_BRIEFS_CACHE if _sl is not None else {}
+    if cache.get("briefs"):
+        dropped += len(cache["briefs"])
+        cache.update({"key": None, "briefs": [], "store_refs": ()})
+    if level >= 2:
+        _pv = _loaded("providers")
+        tcache = _pv._ZHIBO_TITLES_CACHE if _pv is not None else {}
+        if tcache.get("titles"):
+            dropped += len(tcache["titles"])
+            tcache.update({"key": None, "titles": []})
+    return {"zhibo_dropped": dropped}
+
+
+_DEFAULT_TRIMS = (
+    ("standalone_cache", trim_standalone_cache),
+    ("line_state", trim_line_state),
+    ("seg_ok_cache", trim_seg_ok_cache),
+    ("seg_tee", trim_seg_tee),
+    ("store", trim_store),
+    ("item_list", trim_item_list),
+    ("mediadb", trim_mediadb),
+    ("pansou", trim_pansou),
+    ("zhibo", trim_zhibo),
+)
+
+
+def register_defaults() -> None:
+    """注册大缓存裁剪回调（幂等）。start_watchdog 与 app lifespan
+    注册段都会调；回调懒导入，注册本身不触发各模块加载。"""
+    for name, fn in _DEFAULT_TRIMS:
+        register(name, fn)
 
 
 def _watch_loop(interval: float) -> None:
@@ -238,14 +496,21 @@ def _watch_loop(interval: float) -> None:
             _log.info("内存 %sMB ≥ 目标线 %sMB，已裁剪缓存（%sMB）：%s",
                       used, target, after, res)
             stall = stall + 1 if after >= used - 8 and level >= 2 else 0
-        except (OSError, RuntimeError, ValueError):
-            _log.debug("memguard watch failed", exc_info=True)
+        except Exception:  # 看门狗绝不因单轮异常退出：记日志继续下一轮
+            _WATCH["errors"] += 1
+            _log.warning("memguard watch failed (errors=%s)",
+                         _WATCH["errors"], exc_info=True)
+            stall = min(3, stall + 1)
 
 
 def start_watchdog(interval: float = 30.0) -> None:
+    register_defaults()
     with _LOCK:
         th = _WATCH["thread"]
         if th is not None and th.is_alive():
+            # stop 后立刻 start：清 stop 标志让在睡的旧线程继续，
+            # 否则它醒来退出、无人拉起，看门狗永久停（复核 M3）。
+            _WATCH["stop"] = False
             return
         _WATCH["stop"] = False
         th = threading.Thread(target=_watch_loop, args=(interval,),
@@ -264,4 +529,5 @@ def describe() -> dict:
             "physical_mb": _meminfo_mb(), "cgroup_mb": _cgroup_mb(),
             "target_mb": target_mb(), "usage_mb": usage_mb(),
             "rss_mb": rss_mb(), "budgets": dict(_BUDGETS[tier()]),
-            "trims": _WATCH["trims"], "registered": sorted(_TRIMS)}
+            "trims": _WATCH["trims"], "watch_errors": _WATCH["errors"],
+            "registered": sorted(_TRIMS)}

@@ -1,4 +1,4 @@
-"""新增 catalog 分类：体育 / 直播 / 少儿 / 戏曲 / 音乐MV；TED 改名“🎓教育”。
+"""新增 catalog 分类：体育 / 直播 / 少儿 / 戏曲 / 音乐MV；TED 改名“教育”（标题已去 emoji）。
 
 测试先行：覆盖每个新分类的典型类名归属与关键边界（判定顺序）。
 """
@@ -13,11 +13,11 @@ def _cats():
 
 def test_new_categories_registered():
     cats = _cats()
-    assert cats["sports"] == ("⚽体育节目", "TV")
+    assert cats["sports"] == ("体育节目", "TV")
     assert cats["live"] == ("直播视频", "TV")
-    assert cats["kids"] == ("🧒少儿", "Mix")
-    assert cats["opera"] == ("🎭戏曲", "Mix")
-    assert cats["music"] == ("🎵音乐MV", "Mix")
+    assert cats["kids"] == ("少儿", "Mix")
+    assert cats["opera"] == ("戏曲", "Mix")
+    assert cats["music"] == ("音乐MV", "Mix")
     for c in ("sports", "live", "kids", "opera", "music"):
         assert c in catalog.CATS
         assert catalog.catalog_mdb(c) == cats[c][1]
@@ -104,7 +104,7 @@ def test_new_categories_bypass_neutral_kw():
 
 def test_ted_renamed_but_key_and_guid_unchanged():
     # 显示名由 catalog_title() 从 CATALOG_CATEGORIES 派生，键 ted 不动。
-    assert catalog.catalog_title("ted") == "🎓教育"
+    assert catalog.catalog_title("ted") == "教育"
     assert catalog.catalog_mdb("ted") == "Mix"
     assert "ted" in catalog.CATS
     assert catalog.classify("TED演讲") == "ted"

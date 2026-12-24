@@ -117,7 +117,7 @@ class PanSharedTests(unittest.TestCase):
         # 注：from __future__ import annotations 使注解以字符串形式呈现，
         # 故只断言参数结构，不逐字比注解文本。
         for name, params, defaults in (
-                ("_api", ["c", "method", "url", "_retry", "kw"], {"_retry": 8}),
+                ("_api", ["c", "method", "url", "_retry", "kw"], {"_retry": 3}),  # 风控重试已由 8 收紧到 3
                 ("_pc", ["method", "url", "cookie", "_tries", "kw"],
                  {"_tries": 5}),
                 ("_fresh", ["c"], {}),

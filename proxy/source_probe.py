@@ -117,8 +117,11 @@ async def start(sources: list[dict], *, concurrency: int = 4,
         if key and result.get("alive") is not None:
             try:
                 if sourcehealth is not None:
-                    sourcehealth.record(key, bool(result.get("alive")),
-                                        (result.get("elapsed_ms") or 0) / 1000.0)
+                    sourcehealth.record(
+                        key, bool(result.get("alive")),
+                        (result.get("elapsed_ms") or 0) / 1000.0,
+                        reason=(str(result.get("reason") or "")
+                                or str(result.get("error") or "")))
             except Exception:  # noqa: BLE001
                 _log.debug("probe health record failed: id=%s",
                            source.get("id"), exc_info=True)

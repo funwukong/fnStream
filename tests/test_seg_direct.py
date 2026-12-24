@@ -12,6 +12,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "proxy"))
 
 import hls_race as racemod
+import seg_serve as segmod
 
 
 def _req(dec="0"):
@@ -88,7 +89,7 @@ def test_hosts_cache_reused_and_invalidated_by_revision(tmp_path, monkeypatch):
 
     cfg.save({"seg_direct_hosts": ["A.Example.com", "a.example.com"]})
     assert racemod._seg_direct_hosts() == ("a.example.com",)
-    rev, cached = racemod._SEG_DIRECT_HOSTS_CACHE
+    rev, cached = segmod._SEG_DIRECT_HOSTS_CACHE
     assert rev == cfg.revision
     assert racemod._seg_direct_hosts() is cached
 

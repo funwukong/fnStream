@@ -12,6 +12,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "proxy"))
 
 import catalog
+import catalog_routes
+import catalog_defs
+import catalog_routes
 
 
 def _sources():
@@ -27,7 +30,10 @@ def _sources():
 
 def _setup(monkeypatch, tmp_path, state):
     monkeypatch.setattr(catalog, "_welfare_on", lambda: True)
+    monkeypatch.setattr(catalog_routes, "_welfare_on", lambda: True)
+    monkeypatch.setattr(catalog_defs, "_welfare_on", lambda: True)
     monkeypatch.setattr(catalog, "ROUTE_STATE", tmp_path / "catalog_routes.json")
+    monkeypatch.setattr(catalog_routes, "ROUTE_STATE", tmp_path / "catalog_routes.json")
 
     async def fake_class_list(client, source):
         if source["id"] == "hongguo":
@@ -46,7 +52,11 @@ def _setup(monkeypatch, tmp_path, state):
                   "vod_remarks": ""}], 200)
 
     monkeypatch.setattr(catalog, "_fetch_class_list", fake_class_list)
+    monkeypatch.setattr(catalog_routes, "_fetch_class_list", fake_class_list)
+    monkeypatch.setattr(catalog_defs, "_fetch_class_list", fake_class_list)
     monkeypatch.setattr(catalog, "_fetch_category_page", fake_page)
+    monkeypatch.setattr(catalog_routes, "_fetch_category_page", fake_page)
+    monkeypatch.setattr(catalog_defs, "_fetch_category_page", fake_page)
     sources = _sources()
     cat = catalog.Catalog()
     monkeypatch.setattr(cat, "_source_by_id",

@@ -28,6 +28,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "proxy"))
 
 import catalog
+import catalog_routes
+import catalog_defs
 from catalog import classify, classify_source_class
 
 WELFARE_GUID = "411515e17c85709cf1966697b7b2c58e"
@@ -58,10 +60,14 @@ NOT_ADDED_KW = ("限制级", "R18", "18禁", "激情", "性感", "美女", "诱�
 
 def _welfare_on(monkeypatch):
     monkeypatch.setattr(catalog, "_welfare_on", lambda: True)
+    monkeypatch.setattr(catalog_routes, "_welfare_on", lambda: True)
+    monkeypatch.setattr(catalog_defs, "_welfare_on", lambda: True)
 
 
 def _welfare_off(monkeypatch):
     monkeypatch.setattr(catalog, "_welfare_on", lambda: False)
+    monkeypatch.setattr(catalog_routes, "_welfare_on", lambda: False)
+    monkeypatch.setattr(catalog_defs, "_welfare_on", lambda: False)
 
 
 def test_adult_keywords_expanded():
@@ -114,6 +120,8 @@ def test_mainstream_routing_untouched(monkeypatch):
     """主流分类不受扩围影响（开关开/关一致）。"""
     for on in (True, False):
         monkeypatch.setattr(catalog, "_welfare_on", lambda on=on: on)
+        monkeypatch.setattr(catalog_routes, "_welfare_on", lambda on=on: on)
+        monkeypatch.setattr(catalog_defs, "_welfare_on", lambda on=on: on)
         assert classify_source_class("动作片", adult_allowed=False) == "movie"
         assert classify_source_class("国产剧", adult_allowed=False) == "tv"
         assert classify_source_class("动漫", adult_allowed=False) == "anime"

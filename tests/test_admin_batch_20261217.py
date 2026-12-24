@@ -212,9 +212,10 @@ def test_sub_bulk_actions(monkeypatch):
                         lambda i, on: calls.append(("guo", i, on)) or True)
     monkeypatch.setattr(idj, "remove_remote",
                         lambda k: calls.append(("del", k)) or True)
-    monkeypatch.setattr(admin_api, "_forget_deleted_idj_sources",
+    import admin_idj
+    monkeypatch.setattr(admin_idj, "_forget_deleted_idj_sources",
                         lambda keys: calls.append(("forget", tuple(keys))))
-    monkeypatch.setattr(admin_api, "_sync_guoapp_live_source", lambda: None)
+    monkeypatch.setattr(admin_idj, "_sync_guoapp_live_source", lambda: None)
     import app as appmod
     monkeypatch.setattr(appmod, "_schedule_routes_refresh", lambda: None)
 
@@ -298,7 +299,8 @@ def test_one_click_includes_uninstalled(monkeypatch):
                      "ok": False, "ms": 20, "reason": "超时",
                      "installed": False}],
         "skipped": [], "ok_count": 0, "fail_count": 1})
-    monkeypatch.setattr(admin_api, "_schedule_failed_retest",
+    import admin_idj
+    monkeypatch.setattr(admin_idj, "_schedule_failed_retest",
                         lambda keys: 0)
     status = {"state": "running", "done": 0, "total": 0}
     result = asyncio.run(admin_api._run_idj_probe(

@@ -153,7 +153,8 @@ class NonT4SearchBudgetTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(cancelled.is_set())
 
     async def test_budget_exhaustion_returns_partial_results(self):
-        # 只有 5 条（<25，不触发早返回）：等满 5.0s 预算即返回，不空等慢源
+        # 只有 5 条（<25，不触发早返回）：单源 3.5s 上限先到点放弃慢源，
+        # 返回部分结果（总预算 5.0s 仍是外层兜底），不空等慢源
         self._set_sources([FAST[0], SLOW])
         cancelled = asyncio.Event()
         t0 = time.monotonic()
@@ -163,7 +164,7 @@ class NonT4SearchBudgetTests(unittest.IsolatedAsyncioTestCase):
             briefs = await appmod._aggregate_briefs("冷门片", refresh=True)
         elapsed = time.monotonic() - t0
         self.assertEqual(len(briefs), 5)
-        self.assertGreaterEqual(elapsed, 4.5)
+        self.assertGreaterEqual(elapsed, 3.0)
         self.assertLess(elapsed, 9.0)
         self.assertTrue(cancelled.is_set())
 

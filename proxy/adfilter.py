@@ -26,6 +26,7 @@ from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
 import config as _cfg
+import statejson
 
 try:
     from fnlog import get_logger
@@ -122,7 +123,7 @@ def mirror_poster_url(url: str) -> str:
             if _host_hits_mirror(host_no_port, dom):
                 MIRROR_HITS += 1
                 return url.replace(host_no_port, cdn, 1)
-    except Exception:  # noqa: BLE001
+    except (ValueError, TypeError, AttributeError):
         _log.debug("mirror_poster_url failed", exc_info=True)
     return url
 
@@ -478,11 +479,7 @@ def _load_rules() -> list[dict]:
 
 def _save_rules(rules: list[dict]) -> None:
     global _LOCAL_RULES_CACHE
-    _STATE_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = _RULES_FILE.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(rules, ensure_ascii=False, indent=1),
-                   encoding="utf-8")
-    tmp.replace(_RULES_FILE)
+    statejson.atomic_write_json(_RULES_FILE, rules, indent=1)
     _LOCAL_RULES_CACHE = None   # 写后失效，下次读重新 stat
 
 
@@ -599,7 +596,7 @@ def replace_rules(rules) -> int:
 def _host_matches(hosts: list[str], media_url: str) -> bool:
     try:
         host = urlsplit(media_url).netloc.lower()
-    except Exception:
+    except (ValueError, TypeError, AttributeError):
         _log.debug("_host_matches failed", exc_info=True)
         host = ""
     if not host:
@@ -950,6 +947,12 @@ def _detect_ad_blocks(text: str) -> tuple[str, int]:
         has_kw = bool(_AD_URL_HINTS_RE.search(url_blob))
         # 广告投放域名：整块分片 host 切到广告域，与关键字同等强信号
         has_ad_host = any(_is_ad_host(h) for h in hosts)
+        # 保守阈值：广告段≤120s、单组至多 15 个分片，超限不判广告；
+        # 广告投放域名/明确广告路径是强信号，不受时长上限限制。
+        if not (has_kw or has_ad_host) and (
+                total > AD_BLOCK_MAX_S or len(blk) > AD_BLOCK_MAX_SEGS):
+            pre_duration += total
+            continue
 
         # 片头组若与后续各分组的分片规模中位数接近，属于常规 DISCONTINUITY
         # 封装边界（采集站固定切块），不是广告，跳过启发式删除；URL 强信号除外。
@@ -1117,6 +1120,292 @@ def _fix_sequence_tags(original: str, filtered: str) -> str:
         return filtered
 
 
+# ---- 内置厂商规则库（借鉴开源去广告思路/参数，自行实现） ------------------
+# 阈值取保守值：广告段 3-120s、单个 discontinuity group 至多 15 个分片；
+# 超过上限的块永不判广告。厂商策略按采集云域名模式匹配，时长上限更严。
+AD_BLOCK_MIN_S = 3.0
+AD_BLOCK_MAX_S = 120.0
+AD_BLOCK_MAX_SEGS = 15
+
+VENDOR_AD_RULES = (
+    {"name": "木耳云", "hosts": (r"hmrv", r"heimuer"), "cap": 18.0,
+     "strategy": "equal_dur_3_4",
+     "desc": "间断块内 3-4 个等时长分片、总长≤18s"},
+    {"name": "量子云", "hosts": (r"^lz-?cdn", r"cdnlz"), "cap": 18.0,
+     "strategy": "name_len_mod37",
+     "desc": "分片文件名长度模 37 模式异于正片、总长≤18s"},
+    {"name": "非凡云", "hosts": (r"ffzy",), "cap": 22.0,
+     "strategy": "disc_block",
+     "desc": "间断标记间的非主体块、总长≤22s"},
+    {"name": "艾昆云", "hosts": (r"bfikuncdn",), "cap": 18.0,
+     "strategy": "equal_dur",
+     "desc": "间断块内分片等时长、总长≤18s"},
+    {"name": "魔都云", "hosts": (r"modujx",), "cap": 18.0,
+     "strategy": "url_mark", "mark": "/9104kb",
+     "desc": "分片路径含 /9104kb、总长≤18s"},
+    {"name": "神马云", "hosts": (r"^high\d*-p", r"hdzyk"), "cap": 20.0,
+     "strategy": "tail_block",
+     "desc": "片尾间断块、总长≤20s"},
+)
+
+
+def _vendor_for(hosts: set[str]):
+    for rule in VENDOR_AD_RULES:
+        for pat in rule["hosts"]:
+            rx = re.compile(pat)
+            if any(rx.search(h) for h in hosts if h):
+                return rule
+    return None
+
+
+def _apply_vendor_rules(text: str, media_url: str = "") -> tuple[str, int]:
+    """厂商策略层：命中厂商域名时，按其策略删非主体间断块（点播限定）。"""
+    if "#EXT-X-ENDLIST" not in text:
+        return text, 0
+    lines = text.splitlines()
+    segs, blocks = _split_segments(lines)
+    if len(blocks) < 2 or not segs:
+        return text, 0
+    hosts = {_host_of(media_url)} | {_host_of(u) for _d, u in segs}
+    rule = _vendor_for(hosts)
+    if not rule:
+        return text, 0
+    main_blk = max(range(len(blocks)),
+                   key=lambda k: sum(segs[i][0] for i in blocks[k]))
+    main_names = [segs[i][1].rsplit("/", 1)[-1] for i in blocks[main_blk]]
+    main_mod = None
+    if main_names:
+        mods = [len(n) % 37 for n in main_names]
+        main_mod = max(set(mods), key=mods.count)
+    drop: set[int] = set()
+    for k, blk in enumerate(blocks):
+        if k == main_blk or len(blk) > AD_BLOCK_MAX_SEGS:
+            continue
+        total = sum(segs[i][0] for i in blk)
+        if not (AD_BLOCK_MIN_S <= total <= min(rule["cap"], AD_BLOCK_MAX_S)):
+            continue
+        durs = [segs[i][0] for i in blk]
+        strat = rule["strategy"]
+        ok = False
+        if strat == "equal_dur_3_4":
+            ok = 3 <= len(blk) <= 4 and max(durs) - min(durs) <= 0.05
+        elif strat == "equal_dur":
+            ok = len(blk) >= 2 and max(durs) - min(durs) <= 0.05
+        elif strat == "disc_block":
+            ok = True
+        elif strat == "tail_block":
+            ok = k == len(blocks) - 1
+        elif strat == "url_mark":
+            ok = all(rule["mark"] in segs[i][1] for i in blk)
+        elif strat == "name_len_mod37":
+            mods = {len(segs[i][1].rsplit("/", 1)[-1]) % 37 for i in blk}
+            ok = len(mods) == 1 and main_mod is not None \
+                and mods != {main_mod}
+        if ok:
+            drop.update(blk)
+    if not drop or len(drop) >= len(segs):
+        return text, 0
+    out: list[str] = []
+    i, cur, n = 0, 0, len(lines)
+    while i < n:
+        st = lines[i].strip()
+        if st.startswith("#EXTINF"):
+            j = i + 1
+            while j < n and (lines[j].strip().startswith("#")
+                             or not lines[j].strip()):
+                j += 1
+            if cur not in drop:
+                out.extend(lines[i:j + 1])
+            i = j + 1
+            cur += 1
+            continue
+        out.append(lines[i])
+        i += 1
+    cleaned: list[str] = []
+    for ln in out:
+        if ln.strip() == "#EXT-X-DISCONTINUITY" and (
+                not cleaned
+                or cleaned[-1].strip() == "#EXT-X-DISCONTINUITY"):
+            continue
+        cleaned.append(ln)
+    body = "\n".join(cleaned)
+    return body + ("\n" if text.endswith("\n") else ""), len(drop)
+
+
+# ---- 用户自定义去广告规则 -------------------------------------------------
+# 配置 ad_rules：一行一条 "类型:值"（也接受 {"type":..,"value":..} dict）。
+#   domain:ads.example.com        分片域名包含该串
+#   url_contains:/ad/             分片 URL 包含该串（不分大小写）
+#   regex:.*_ad_\\d+\\.ts          正则匹配分片 URL
+#   duration_lt:3                 时长 <3 秒且处于非主体 DISCONTINUITY 段
+# 保守原则：直播（无 ENDLIST）不应用用户规则；一轮删除超过 60% 分片视为
+# 规则写太宽，整层回退；非法规则忽略并在管理页回显错误。
+_USER_RULE_TYPES = ("domain", "url_contains", "regex", "duration_lt")
+_USER_RULE_MAX = 200          # 规则条数上限
+_USER_RULE_LEN_MAX = 200      # 单条长度上限（regex 同此，防 ReDoS 面）
+# 嵌套量词（(a+)+、(.*)* 等）是灾难性回溯的典型形态，直接拒绝。
+_NESTED_QUANT_RE = re.compile(r"\([^()]*[+*][^()]*\)\s*(?:[+*]|\{\d)")
+_BACKREF_RE = re.compile(r"\\[1-9]|\(\?P=")
+
+
+def parse_user_rules(raw) -> tuple[list[dict], list[str]]:
+    """校验用户规则，返回 (可用规则[{type,value,raw}], 错误信息列表)。"""
+    rules: list[dict] = []
+    errors: list[str] = []
+    items = raw if isinstance(raw, list) else []
+    if len(items) > _USER_RULE_MAX:
+        errors.append(f"规则超过 {_USER_RULE_MAX} 条，多余部分忽略")
+        items = items[:_USER_RULE_MAX]
+    for item in items:
+        if isinstance(item, dict):
+            typ = str(item.get("type") or "").strip().lower()
+            val = str(item.get("value") or "").strip()
+            line = f"{typ}:{val}"
+            if item.get("enabled") is False:
+                continue
+        else:
+            line = str(item or "").strip()
+            if not line or line.startswith("#"):
+                continue
+            typ, sep, val = line.partition(":")
+            typ, val = typ.strip().lower(), val.strip()
+            if not sep:
+                errors.append(f"无法识别（缺类型前缀）: {line[:60]}")
+                continue
+        if typ not in _USER_RULE_TYPES:
+            errors.append(f"未知类型 {typ or '(空)'}: {line[:60]}")
+            continue
+        if not val or len(val) > _USER_RULE_LEN_MAX:
+            errors.append(f"值为空或过长: {line[:60]}")
+            continue
+        if typ == "duration_lt":
+            try:
+                num = float(val)
+            except ValueError:
+                errors.append(f"duration_lt 需为数字秒: {line[:60]}")
+                continue
+            if not (0 < num <= 60):
+                errors.append(f"duration_lt 须在 0-60 秒: {line[:60]}")
+                continue
+            val = str(num)
+        elif typ == "regex":
+            if _NESTED_QUANT_RE.search(val) or _BACKREF_RE.search(val):
+                errors.append(f"regex 含嵌套量词/反向引用，已拒绝: {line[:60]}")
+                continue
+            try:
+                re.compile(val)
+            except re.error as exc:
+                errors.append(f"regex 无法编译（{exc.msg}）: {line[:60]}")
+                continue
+        elif typ == "domain":
+            val = val.lower().split("://")[-1].split("/")[0]
+            if not val or " " in val:
+                errors.append(f"domain 格式不对: {line[:60]}")
+                continue
+        rules.append({"type": typ, "value": val, "raw": f"{typ}:{val}"})
+    return rules, errors
+
+
+def user_rules() -> tuple[list[dict], list[str]]:
+    """从配置读用户规则（校验后）。"""
+    try:
+        raw = _cfg.config.read("ad_rules", []) or []
+    except (AttributeError, TypeError, ValueError):
+        _log.debug("user_rules read failed", exc_info=True)
+        return [], []
+    return parse_user_rules(raw)
+
+
+def save_user_rules(raw) -> tuple[list[str], list[str]]:
+    """校验并保存用户规则到配置。返回 (已保存行, 错误列表)。"""
+    rules, errors = parse_user_rules(raw)
+    lines = [r["raw"] for r in rules]
+    _cfg.config.save({"ad_rules": lines})
+    return lines, errors
+
+
+def _apply_user_rules(text: str) -> tuple[str, int]:
+    """应用用户规则删分片。直播/无规则/删太狠时原样返回。"""
+    rules, _errors = user_rules()
+    if not rules or "#EXT-X-ENDLIST" not in text:
+        return text, 0
+    lines = text.splitlines()
+    segs, blocks = _split_segments(lines)
+    if not segs:
+        return text, 0
+    # 主体段 = 总时长最大的 DISCONTINUITY 块；duration_lt 只删非主体段的短片
+    main_blk = max(range(len(blocks)),
+                   key=lambda k: sum(segs[i][0] for i in blocks[k])) \
+        if blocks else -1
+    seg_block = {}
+    for k, blk in enumerate(blocks):
+        for idx in blk:
+            seg_block[idx] = k
+    compiled = []
+    for r in rules:
+        if r["type"] == "regex":
+            try:
+                compiled.append((r, re.compile(r["value"], re.I)))
+            except re.error:
+                _log.debug("user regex compile failed", exc_info=True)
+        else:
+            compiled.append((r, None))
+
+    def hit(idx: int) -> bool:
+        dur, url = segs[idx]
+        low = url.lower()
+        host = _host_of(low)
+        for r, rx in compiled:
+            t, v = r["type"], r["value"]
+            if t == "domain" and v in host:
+                return True
+            if t == "url_contains" and v.lower() in low:
+                return True
+            if t == "regex" and rx is not None and rx.search(url[:2048]):
+                return True
+            if t == "duration_lt" and len(blocks) > 1 \
+                    and seg_block.get(idx) != main_blk \
+                    and 0 < dur < float(v):
+                return True
+        return False
+
+    drop = {i for i in range(len(segs)) if hit(i)}
+    if not drop:
+        return text, 0
+    # 护栏：删掉超过 60% 分片说明规则写太宽，整层回退保正片
+    if len(drop) > max(1, int(len(segs) * 0.6)):
+        _log.info("用户去广告规则命中 %d/%d 分片过宽，已回退",
+                  len(drop), len(segs))
+        return text, 0
+    out: list[str] = []
+    i, cur, n = 0, 0, len(lines)
+    while i < n:
+        st = lines[i].strip()
+        if st.startswith("#EXTINF"):
+            j = i + 1
+            while j < n and (lines[j].strip().startswith("#")
+                             or not lines[j].strip()):
+                j += 1
+            if cur in drop:
+                i = j + 1
+            else:
+                out.extend(lines[i:j + 1])
+                i = j + 1
+            cur += 1
+            continue
+        out.append(lines[i])
+        i += 1
+    cleaned: list[str] = []
+    for ln in out:
+        if ln.strip() == "#EXT-X-DISCONTINUITY" and (
+                not cleaned
+                or cleaned[-1].strip() == "#EXT-X-DISCONTINUITY"):
+            continue
+        cleaned.append(ln)
+    body = "\n".join(cleaned)
+    return body + ("\n" if text.endswith("\n") else ""), len(drop)
+
+
 def filter_hls(text: str | None, media_url: str = "",
                use_heuristic: bool = True) -> tuple[str, int]:
     """对一份 m3u8 文本去广告（同步、不探测分片）。
@@ -1149,6 +1438,14 @@ def filter_hls(text: str | None, media_url: str = "",
         if use_heuristic:
             text, _removed_h = _apply_heuristic(text, lines=lines)
             lines = None  # 返回新文本，旧行数组不再代表当前内容
+        # 2.4) 内置厂商规则库（采集云策略 + 保守阈值）
+        text, _removed_vendor = _apply_vendor_rules(text, media_url)
+        if _removed_vendor:
+            lines = None
+        # 2.5) 用户自定义规则（可补充/覆盖厂商层未覆盖的广告）（直播不应用，删太宽整层回退）
+        text, _removed_user = _apply_user_rules(text)
+        if _removed_user:
+            lines = None
         # 3) 播放时动态检测（无 rules 时按分段+时长+CDN 识别广告段）
         if _dynamic_enabled():
             # 计数只在上面的层确实改过文本时才重扫
@@ -1163,6 +1460,36 @@ def filter_hls(text: str | None, media_url: str = "",
 
         # 安全护栏：媒体分片被清空说明规则误伤，回退（复用 after，不再重扫）
         if before > 0 and after == 0:
+            return original, 0
+        # 时长护栏：长片被删掉过半时长必是规则误伤正片（真机
+        # 《拾遗》只剩 7 分钟疑似此类），整表回退宁可带广告。
+        def _dur(t: str) -> float:
+            total = 0.0
+            for m in re.finditer(r"#EXTINF:\s*([\d.]+)", t or ""):
+                try:
+                    total += float(m.group(1))
+                except ValueError:
+                    _log.debug("extinf parse failed", exc_info=True)
+            return total
+
+        _before_dur, _after_dur = _dur(original), _dur(text)
+        # 点播（有 ENDLIST）分片数护栏：EXTINF 缺失/为 0 时时长
+        # 护栏失效，短片（<600s，如短剧单集）此前也无保护——
+        # 规则误删过半分片一律整表回退。直播窗口不套（广告时段
+        # 本就可能占窗口过半，SCTE  cue 删除是正常行为）。
+        _is_vod = "#EXT-X-ENDLIST" in original
+        if _is_vod and before >= 8 and after * 2 < before:
+            _log.warning(
+                "adfilter removed over half segments "
+                "(%d -> %d), rollback", before, after)
+            return original, 0
+        # 时长护栏保持 600s 门槛：短片广告占比本就可能过半
+        # （片头广告 200s + 正文 100s 的合成样本即如此），短片
+        # 防误伤靠上面的分片数护栏，不靠时长。
+        if _before_dur >= 600 and _after_dur < _before_dur * 0.5:
+            _log.warning(
+                "adfilter removed over half duration "
+                "(%.0fs -> %.0fs), rollback", _before_dur, _after_dur)
             return original, 0
         # 剥离后修正序号标签（前导删除才动 MEDIA-SEQUENCE）
         return _fix_sequence_tags(original, text), removed

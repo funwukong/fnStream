@@ -1,5 +1,5 @@
 """Phase 2: cookie jar / cookieShare / storage 落盘 / 多流择优（走真实 sidecar idj 宿主）。"""
-import asyncio, base64, hashlib, json, subprocess, sys, tempfile, unittest
+import asyncio, base64, hashlib, json, os, subprocess, sys, tempfile, unittest
 from pathlib import Path
 from unittest.mock import patch
 
@@ -48,6 +48,12 @@ def make_site(tmp):
 
 class Phase2HostTests(unittest.TestCase):
     def setUp(self):
+        # 真 sidecar 宿主测试跑的是本文件自带插件；容器/CI 里 chown
+        # nobody 可能不被允许，fail-closed 降权会直接拒绝启动，故显式
+        # 用排障开关以当前用户跑（生产默认仍 fail-closed）。
+        env_patch = patch.dict(os.environ, {"FNMEDIA_SIDECAR_ROOT": "1"})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
         self._tmp = tempfile.mkdtemp()
         # 把 idj 的 state 目录指到 tmp（避免污染产品树）
         self._old_state = None
@@ -76,17 +82,18 @@ class Phase2HostTests(unittest.TestCase):
             drpy._sidecar.stop()
 
     def test_play_filters_proxy_streams(self):
+        # idj._call 已统一解 {ok, result} 信封（失败抛错），直接拿 result。
         res = self._call("play", {"episodeId": "e1"})
-        self.assertTrue(res.get("ok"))
-        streams = (res.get("result") or {}).get("streams") or []
+        streams = (res or {}).get("streams") or []
         self.assertEqual(len(streams), 1)
         self.assertEqual(streams[0]["url"], "https://src.test/a.m3u8")
 
     def test_cookie_set_and_get(self):
         # cookie.set 后同域名 get 能读到
         res = self._call("detail", {"id": "1"})
-        # 无 cookie 时 get 返回 null → detail 里没抛错即可
-        self.assertTrue(res.get("ok"))
+        # 无 cookie 时 get 返回 null → detail 里没抛错、正常返回即可
+        # （信封已在 idj._call 解包，失败会抛 RuntimeError）。
+        self.assertEqual((res or {}).get("id"), "1")
 
 
 if __name__ == "__main__":

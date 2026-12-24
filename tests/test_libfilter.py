@@ -227,6 +227,9 @@ class OnlineSearchTests(unittest.IsolatedAsyncioTestCase):
             self.patches.append(_p)
         self._patch_obj = _patch_obj
         self._patch_obj(appmod, "_aggregate_briefs", _fake_agg)
+        # search_rank 会滤掉与关键词不相关的标题（独立测试覆盖）；
+        # 本类测按库过滤/缓存，隔离排序层。
+        self._patch_obj(appmod, "_rank_briefs", lambda briefs, kw: briefs)
 
     async def asyncTearDown(self):
         # 逆序停：同一属性多次打桩时，正序停会把中间值漏到测试外。

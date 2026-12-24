@@ -12,8 +12,14 @@ def mode(target: dict | None) -> str:
         return "none"
     if target.get("drpy"):
         return "drpy"
+    if target.get("pyspider"):
+        # 存量已移除脚本源的集：不可播，不拿 token 当直链打。
+        return "none"
     if target.get("idj"):
         return "idj"
+    if target.get("dblib"):
+        # 本地 .db 直链：m3u8 走 HLS 代理（preset/去广告），其余直链代理。
+        return "hls" if target.get("m3u8") else "direct"
     if target.get("zhibo"):
         # 直播直出流：m3u8 走 HLS 代理，其余走直链代理。
         return "hls" if target.get("m3u8") else "direct"

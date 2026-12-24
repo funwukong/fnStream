@@ -70,21 +70,21 @@ class PanCacheTests(unittest.TestCase):
         self.assertIn('"pan_cache_ttl_days"', src)
 
     def test_cleanup_endpoint_exists(self):
-        src = (PROXY / "admin_api.py").read_text(encoding="utf-8")
+        src = (PROXY / "admin_pan.py").read_text(encoding="utf-8")
         self.assertIn('"/v/api/ext/pan/cache/clear"', src)
 
     def test_cleanup_supports_force(self):
-        src = (PROXY / "app.py").read_text(encoding="utf-8")
+        src = (PROXY / "app.py").read_text(encoding="utf-8") + (PROXY / "app_lifespan.py").read_text(encoding="utf-8")
         self.assertIn("async def _pan_cache_cleanup_once(force: bool = False)",
                       src)
         self.assertIn("if not force and not bool(", src)
 
     def test_days_ttl_used(self):
-        src = (PROXY / "app.py").read_text(encoding="utf-8")
+        src = (PROXY / "app.py").read_text(encoding="utf-8") + (PROXY / "app_lifespan.py").read_text(encoding="utf-8")
         self.assertIn("ttl = days * 86400", src)
 
     def test_days_in_allowed_config_keys(self):
-        src = (PROXY / "admin_api.py").read_text(encoding="utf-8")
+        src = (PROXY / "admin_config.py").read_text(encoding="utf-8")
         self.assertIn('"pan_cache_ttl_days"', src)
 
 
@@ -129,7 +129,7 @@ class ResetAllTests(unittest.TestCase):
         self.assertIn("admin_token", seg)
 
     def test_reset_endpoint_exists(self):
-        src = (PROXY / "admin_api.py").read_text(encoding="utf-8")
+        src = (PROXY / "admin_config.py").read_text(encoding="utf-8")
         self.assertIn('"/v/api/ext/config/reset"', src)
 
     def test_ui_button_exists(self):

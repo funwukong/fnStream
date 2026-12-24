@@ -22,6 +22,7 @@ import app as appmod
 import hls_race
 import linepredict
 import providers
+import segprefetch
 import store as storemod
 import test_t4_app as fixtures
 from pansou import PANSOU_LABEL, PANSOU_LINE, _pansou_mark_user_pick
@@ -32,6 +33,7 @@ SEG = b"\x47" * 188
 class PanSouGatesV110Tests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         await fixtures.AppTests.asyncSetUp(self)
+        segprefetch.clear()  # 多读共享缓存跨用例残留会让 record_seg 不触发
 
     def handle(self, request):
         return fixtures.AppTests.handle(self, request)

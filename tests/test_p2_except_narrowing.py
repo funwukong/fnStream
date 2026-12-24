@@ -87,7 +87,11 @@ def test_history_load_corrupt_and_missing(tmp_path, monkeypatch):
 
 
 def test_history_load_unexpected_error_propagates(monkeypatch):
-    monkeypatch.setattr(history, "_STATE", _RaisingPath())
+    # history 加载已改走 netutil.read_state_json（损坏回退 .bak），
+    # 哨兵改注入该入口：非 OSError/ValueError 的意外错误仍须上抛，
+    # 不能被吞成空历史。
+    import netutil
+    monkeypatch.setattr(netutil, "read_state_json", _raising_open)
     with pytest.raises(RuntimeError, match="sentinel-boom"):
         history.History()
 

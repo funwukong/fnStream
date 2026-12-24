@@ -136,6 +136,10 @@ def normalize_card(row: dict, client: Client) -> dict:
     if not client.strict_card:
         return row
     out = {k: row[k] for k in TV_CARD_KEEP if k in row}
+    # 详情形状卡（线路墙）只有 posters 没有 poster：TV 白名单只留
+    # poster，不映射则线路卡必无海报（.db 单线最显眼）。
+    if not out.get("poster") and row.get("posters"):
+        out["poster"] = row["posters"]
     out["status"] = "1"
     # 仅在原卡确实带日期键时才输出（补成完整日期）；缺键给空串而非字符串 "None"，
     # 否则比缺键更易触发严格模型解析失败。

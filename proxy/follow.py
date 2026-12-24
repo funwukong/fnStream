@@ -22,6 +22,7 @@ import json
 import threading
 import time
 from pathlib import Path
+import statejson
 
 try:
     from fnlog import get_logger
@@ -47,8 +48,14 @@ class FollowList:
     def _load(self):
         try:
             j = json.loads(self._path.read_text(encoding="utf-8"))
-            self._items = j.get("items", {}) if isinstance(j, dict) else {}
-        except Exception:
+            raw = j.get("items", {}) if isinstance(j, dict) else {}
+            # 脏条目（非 dict/缺 guid）不进内存：否则超 _MAX 时
+            # _persist_locked 的 r.get/r["guid"] 冒泡成管理接口 500，
+            # 且每次 follow/unfollow 重复失败（复核确证）。
+            self._items = {k: v for k, v in raw.items()
+                           if isinstance(v, dict) and v.get("guid")} \
+                if isinstance(raw, dict) else {}
+        except (OSError, ValueError, TypeError, AttributeError):
             _log.debug("_load failed", exc_info=True)
             self._items = {}
 
@@ -61,12 +68,9 @@ class FollowList:
                               reverse=True)[:_MAX]
                 items = {r["guid"]: r for r in keep}
                 self._items = items
-            tmp = self._path.with_suffix(".tmp")
-            tmp.write_text(json.dumps({"items": items}, ensure_ascii=False),
-                           encoding="utf-8")
-            tmp.replace(self._path)
-        except Exception:
-            _log.debug("_persist_locked failed", exc_info=True)
+            statejson.atomic_write_json(self._path, {"items": items})
+        except (OSError, TypeError, ValueError, AttributeError, KeyError):
+            _log.warning("follow persist failed", exc_info=True)
             pass
 
     def follow(self, guid: str, title: str = "", episodes: int = 0) -> bool:

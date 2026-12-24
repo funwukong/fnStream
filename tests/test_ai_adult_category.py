@@ -6,11 +6,16 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "proxy"))
 
 import catalog
+import catalog_routes
+import catalog_defs
+import catalog_routes
 import libfilter
 
 
 def _welfare(monkeypatch, on: bool):
     monkeypatch.setattr(catalog, "_welfare_on", lambda: on)
+    monkeypatch.setattr(catalog_routes, "_welfare_on", lambda: on)
+    monkeypatch.setattr(catalog_defs, "_welfare_on", lambda: on)
 
 
 def test_guid_and_title_are_stable():
@@ -93,7 +98,10 @@ def test_zero_pagecount_route_still_counts_as_unknown_pages():
 def test_refresh_routes_builds_ai_adult_from_parent_category(monkeypatch, tmp_path):
     """父类 AI成人短剧 + 中性子类（都市/逆袭）必须建出 ai_adult 路由。"""
     monkeypatch.setattr(catalog, "_welfare_on", lambda: True)
+    monkeypatch.setattr(catalog_routes, "_welfare_on", lambda: True)
+    monkeypatch.setattr(catalog_defs, "_welfare_on", lambda: True)
     monkeypatch.setattr(catalog, "ROUTE_STATE", tmp_path / "catalog_routes.json")
+    monkeypatch.setattr(catalog_routes, "ROUTE_STATE", tmp_path / "catalog_routes.json")
 
     async def fake_class_list(client, source):
         return [
@@ -107,7 +115,11 @@ def test_refresh_routes_builds_ai_adult_from_parent_category(monkeypatch, tmp_pa
                   "vod_remarks": ""}], 0)
 
     monkeypatch.setattr(catalog, "_fetch_class_list", fake_class_list)
+    monkeypatch.setattr(catalog_routes, "_fetch_class_list", fake_class_list)
+    monkeypatch.setattr(catalog_defs, "_fetch_class_list", fake_class_list)
     monkeypatch.setattr(catalog, "_fetch_category_page", fake_page)
+    monkeypatch.setattr(catalog_routes, "_fetch_category_page", fake_page)
+    monkeypatch.setattr(catalog_defs, "_fetch_category_page", fake_page)
 
     sources = [{"id": "s1", "name": "测试源", "enabled": True,
                 "api": "http://example.invalid/api.php/provide/vod/at/json"}]
@@ -266,7 +278,10 @@ def test_briefs_from_vods_filters_derived_route_only(monkeypatch):
 def _refresh_cat(monkeypatch, tmp_path, classes, pages):
     """pages: type_id -> (vods, pagecount)；返回 (cat, sources)。"""
     monkeypatch.setattr(catalog, "_welfare_on", lambda: True)
+    monkeypatch.setattr(catalog_routes, "_welfare_on", lambda: True)
+    monkeypatch.setattr(catalog_defs, "_welfare_on", lambda: True)
     monkeypatch.setattr(catalog, "ROUTE_STATE", tmp_path / "catalog_routes.json")
+    monkeypatch.setattr(catalog_routes, "ROUTE_STATE", tmp_path / "catalog_routes.json")
 
     async def fake_class_list(client, source):
         return classes
@@ -275,7 +290,11 @@ def _refresh_cat(monkeypatch, tmp_path, classes, pages):
         return pages.get(type_id, ([], 0))
 
     monkeypatch.setattr(catalog, "_fetch_class_list", fake_class_list)
+    monkeypatch.setattr(catalog_routes, "_fetch_class_list", fake_class_list)
+    monkeypatch.setattr(catalog_defs, "_fetch_class_list", fake_class_list)
     monkeypatch.setattr(catalog, "_fetch_category_page", fake_page)
+    monkeypatch.setattr(catalog_routes, "_fetch_category_page", fake_page)
+    monkeypatch.setattr(catalog_defs, "_fetch_category_page", fake_page)
     sources = [{"id": "s1", "name": "测试源", "enabled": True, "adult": True,
                 "api": "http://example.invalid/api.php/provide/vod/at/json"}]
     cat = catalog.Catalog()
@@ -361,6 +380,8 @@ def test_derived_route_retained_on_probe_failure(monkeypatch, tmp_path):
         return [], 0
 
     monkeypatch.setattr(catalog, "_fetch_category_page", empty_page)
+    monkeypatch.setattr(catalog_routes, "_fetch_category_page", empty_page)
+    monkeypatch.setattr(catalog_defs, "_fetch_category_page", empty_page)
     asyncio.run(cat.refresh_routes(sources, force=True))
     assert cat._routes[key][0].get("derived")
     assert cat.available("ai_adult")

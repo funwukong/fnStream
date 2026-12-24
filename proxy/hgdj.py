@@ -33,6 +33,7 @@ from typing import Any, Optional
 import httpx
 
 import features
+import statejson
 import hongguo_engine
 from config import config
 
@@ -295,10 +296,7 @@ def _save(force: bool = False) -> None:
             with _write_lock:
                 if now != _last_save_ts:
                     return
-                STATE.parent.mkdir(parents=True, exist_ok=True)
-                tmp = STATE.with_suffix(".tmp")
-                tmp.write_text(snapshot, encoding="utf-8")
-                tmp.replace(STATE)
+                statejson.atomic_write_text(STATE, snapshot)
         except OSError:
             _log.warning("hgdj cache save failed", exc_info=True)
 

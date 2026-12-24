@@ -10,10 +10,10 @@
 - proxy/catalog.py::refresh_routes / _load_page：CMS 源抓取，与 providers.py
   已校验的 CMS 抓取走同一批主机、同一默认。
 
-保留 verify=False（用户任意配置的主机，自签/IP/断链常见；不带凭据）：
-- proxy/subfetch.py：订阅 URL / GitHub 镜像站。
-- proxy/app.py ext_source_heal 的 _fetch：用户自建源 API。
-- proxy/app.py 订阅代理连通探测：经用户自配代理发出，代理可能重签 TLS。
+保留 verify=False（仅用户显式确认后）：
+- admin_api._heal_fetch：域名自愈证书校验失败且用户传
+  allow_insecure_tls=True 时才退回，且结果带 insecure 标记。
+其余全部校验：subfetch 订阅抓取、订阅代理连通探测（固定官方目标）。
 
 本文件只断言“客户端构造时传了什么 verify”，不碰真实网络。
 """
@@ -91,9 +91,9 @@ def test_panali_client_verifies():
     assert _no_verify_false(seen)
 
 
-# ---------------------------------------------------------- 订阅抓取（保留）
-def test_subfetch_keeps_verify_false():
-    """subfetch：用户配置的任意订阅 URL，自签/IP/断链常见，保留并有注释。"""
+# ---------------------------------------------------------- 订阅抓取
+def test_subfetch_verifies():
+    """subfetch：订阅含可执行代码，严格校验 TLS。"""
     import subfetch
 
     seen: list[dict] = []
@@ -133,7 +133,7 @@ def test_subfetch_keeps_verify_false():
         blob, hit = subfetch.fetch_first(["https://example.com/a.jar"])
     assert blob == b"hello" and hit == "https://example.com/a.jar"
     assert len(seen) == 3
-    assert all(kw.get("verify") is False for kw in seen)
+    assert all(_no_verify_false(kw) for kw in seen)
 
 
 # ---------------------------------------------------------- 分类路由 / 深翻
@@ -248,3 +248,45 @@ def test_pan_stream_verifies():
             assert r.content == b"video-bytes"
     assert len(seen) == 2
     assert all(_no_verify_false(kw) for kw in seen)
+
+
+# ---------------------------------------------------------- 域名自愈
+def test_heal_fetch_insecure_only_with_explicit_ack():
+    """证书失败：未确认不退回 verify=False；确认后才退回并标记。"""
+    import admin_api
+    import httpx
+
+    seen: list[dict] = []
+
+    class _Resp:
+        status_code = 200
+        text = "ok"
+
+    class _FakeClient:
+        def __init__(self, **kwargs):
+            seen.append(kwargs)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def get(self, url, headers=None):
+            if seen[-1].get("verify") is not False:
+                raise httpx.ConnectError("certificate verify failed")
+            return _Resp()
+
+    with mock.patch.object(admin_api.httpx, "Client", _FakeClient):
+        # 未确认：直接抛错，只构造过校验客户端。
+        try:
+            admin_api._heal_fetch("https://cms.example.com/api")
+            raise AssertionError("should have raised")
+        except httpx.ConnectError:
+            pass
+        assert len(seen) == 1 and seen[0].get("verify") is True
+        # 显式确认：退回不校验并标记 insecure。
+        status, text, insecure = admin_api._heal_fetch(
+            "https://cms.example.com/api", allow_insecure_tls=True)
+        assert (status, text, insecure) == (200, "ok", True)
+        assert seen[-1].get("verify") is False

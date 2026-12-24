@@ -39,11 +39,19 @@ def merge_sources(defaults, saved, removed, normalize, retired_id):
 
 def migrate_versions(cfg: dict, raw: dict, *, stored_version: int | None,
                       version_known: bool, version_missing: bool,
-                      current_version: int, log) -> dict:
+                      current_version: int, log,
+                      fresh_install: bool = False) -> dict:
     migrated = False
     acl_migrated = False
     version_normalized = False
-    if not version_known:
+    if fresh_install:
+        # 全新安装（无存量配置）：直接用当前版本默认值（ACL fail-closed），
+        # 不跑 v1→v2→v3 迁移链——迁移链是给存量用户翻值的，跑在新装上
+        # 会把默认翻成 fail-open，与 DEFAULTS/安全预期相反。
+        cfg["config_version"] = current_version
+        cfg["acl_v2_auto"] = False
+        log.info("fresh install: using current defaults, skipping migrations")
+    elif not version_known:
         log.warning("config_version unparsable (%r), skipping migrations; normalizing to %d",
                     raw.get("config_version"), current_version)
         cfg["config_version"] = current_version
@@ -88,17 +96,27 @@ def migrate_versions(cfg: dict, raw: dict, *, stored_version: int | None,
             "version_normalized": version_normalized}
 
 
+# 历史公开默认令牌（与 admin_auth.DEFAULT_TOKEN 保持一致）：仅用于识别
+# 存量配置并强制轮换，绝不再作为新令牌写入。
+LEGACY_DEFAULT_TOKEN = "fnstream"
+
+
 def maintain_admin_token(cfg: dict, *, now: int, new_token, log) -> bool:
     """Ensure current token metadata; return whether a persist is needed."""
     changed = False
-    if not cfg.get("admin_token"):
-        # 首次/未设置：默认令牌 fnstream（owner 2026-12-16 决定）。
-        # 已有令牌（旧随机令牌或用户自定义）原样保留，不覆盖。
-        cfg["admin_token"] = "fnstream"
+    if not cfg.get("admin_token") or cfg.get("admin_token") == LEGACY_DEFAULT_TOKEN:
+        # 安装即生成随机令牌（owner 决定）：管理页登录框直接显示，
+        # 复制登录；登录后可自行修改，不修改也可。改过之后不再显示。
+        cfg["admin_token"] = new_token()
         cfg["admin_token_created_at"] = now
-        log.warning("admin_token 未设置，使用默认令牌 fnstream 登录管理页；"
-                    "默认令牌是公开的，建议登录后在管理台改成自定义令牌")
+        cfg["admin_token_customized"] = False
+        log.warning("已生成随机管理令牌，打开管理页即可复制登录，"
+                    "登录后可自行修改")
         return True
+    if "admin_token_customized" not in cfg:
+        # 存量令牌（升级前已存在）：视为已自定义，管理页不显示原文。
+        cfg["admin_token_customized"] = True
+        changed = True
     if not cfg.get("admin_token_created_at"):
         cfg["admin_token_created_at"] = now
         changed = True

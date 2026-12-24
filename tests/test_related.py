@@ -136,6 +136,9 @@ def test_cached_dense_returns_materialized_only():
     # 同步取已物化的 dense：只读内存，不触发网络；未物化的分类返回 []。
     import catalog as catalogmod
     cat = catalogmod.Catalog()
+    # Catalog() 会从共享 state 文件回填 dense，全量运行时其他用例
+    # 物化的分类会漏进来；本用例只测内存读取，先清空再种子。
+    cat._dense.clear()
     key = catalogmod.Catalog._scope_key(catalogmod.AGG_SCOPE, "tv")
     cat._dense[key] = [_b(f"d{i}", f"剧名{i}", catalog_cat="tv")
                        for i in range(5)]

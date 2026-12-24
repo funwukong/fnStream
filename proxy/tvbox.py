@@ -138,7 +138,7 @@ def _json_loads_dict(text: str) -> dict | None:
         try:
             j = json.loads(candidate)
             return j if isinstance(j, dict) else None
-        except Exception:
+        except (ValueError, TypeError):
             _log.debug("_json_loads_dict failed", exc_info=True)
             continue
     return None

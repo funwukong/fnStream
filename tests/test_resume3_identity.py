@@ -355,27 +355,26 @@ class CrossLineResumeTests(unittest.IsolatedAsyncioTestCase):
         guid, ts, _ = await self.play_info("og-ffzy")
         self.assertEqual((guid, ts), (self.ffzy_eps[0], 0))
 
-    # ---- marks 分源碎裂：只核实、不改（本测试断言现状，供另开任务） ----
+    # ---- marks 跨线共享（原分源碎裂已修复） ----
     async def test_marks_fragmentation_verified_only(self):
-        """收藏仍按分源 guid 存：ffzy 标题收藏后，dytt 标题查不到。
-        本轮只核实并报告，不改 marks；此测试断言现状，通过即表示
-        碎裂确实存在、另开任务再定。"""
+        """收藏/已看按规范身份共享：ffzy 标题收藏后，dytt 同剧标题
+        也查得到（原测试断言碎裂现状，marks 规范化后改为断言共享）。"""
         r = await self.client.request(
             "PUT", "/v/api/v1/item/favorite",
             json={"guid": "og-ffzy"}, headers=ADMIN)
         self.assertEqual(r.json()["code"], 0, r.json())
         self.assertTrue(self.marks.is_favorite("og-ffzy",
                                                 user="admin-guid"))
-        self.assertFalse(self.marks.is_favorite("og-dytt",
-                                                user="admin-guid"))
+        self.assertTrue(self.marks.is_favorite("og-dytt",
+                                               user="admin-guid"))
         r = await self.client.request(
             "PUT", "/v/api/v1/item/favorite",
             json={"guid": self.ffzy_eps[0]}, headers=ADMIN)
         self.assertEqual(r.json()["code"], 0, r.json())
-        self.assertFalse(self.marks.is_watched(self.dytt_eps[0],
-                                                user="admin-guid")
-                         or self.marks.is_favorite(self.dytt_eps[0],
-                                                   user="admin-guid"))
+        self.assertTrue(self.marks.is_watched(self.dytt_eps[0],
+                                              user="admin-guid")
+                        or self.marks.is_favorite(self.dytt_eps[0],
+                                                  user="admin-guid"))
 
 
 class CanonicalKeyUnitTests(unittest.TestCase):

@@ -20,6 +20,7 @@ import pytest
 
 import app as appmod
 import hls_race
+import resolve_line
 import idj as idjmod
 import linepredict
 import play_proxy
@@ -154,7 +155,7 @@ def test_filter_probe_403_reresolves_once():
 
     async def main():
         with patch.object(appmod, "_resolve_idj", new=fake_resolve), \
-                patch.object(hls_race, "_probe_playable_url",
+                patch.object(resolve_line, "_probe_playable_url",
                              new=fake_probe):
             kept = await hls_race._filter_idj_playable(targets)
         assert [t["line"] for t in kept] == ["线1"]

@@ -18,6 +18,15 @@
   app.py +1（user/getData 请求体解析 fail-open）、config_export.py +2
   （导出/恢复内嵌 idj 脚本）、idj.py +1（导入时 base64 非法跳过）。
   都是“坏一个插件/坏一份快照不能影响主流程”的 fail-open 路径。
+  2026-12-21 P2 收敛：实测 650 → 603，-47。纯解析/IO 型收窄 41 处
+  （play_proxy 请求体 JSON×10、item_routes b64 token×2、poster_proxy×4、
+  netutil host_of×2、adfilter urlsplit×2、sniff×3、tvbox/catalog_subcat/
+  playlist_cache×2/pansou/fnusers/pan/panuc/panali/idj/admin_cache 各 1、
+  状态 load charts/hot/chartbind/follow/subscriptions×5、状态 persist
+  follow/chartbind×2 并 debug→warning），pan 三件套 _save 统一原子写层
+  后删 replace 后 chmod 的宽捕获×3，fnmedia_authx 密钥加载收窄×1 并
+  debug→warning（回退公开内置密钥不能埋没）；其余差额为同期树内变化。
+  app 装配层口径同步收紧 301 → 100（app.py 拆分后实测值）。
 - 守门：任何用到 ``_log.`` / ``logger.`` 的模块，必须在模块级定义了
   ``_log`` / ``logger``，否则脚本化插入的日志行会在异常时抛 NameError。
 """
@@ -49,10 +58,17 @@ def _run_counter():
 
 def test_broad_except_totals_do_not_grow():
     total, logged, per_file = _run_counter()
-    assert total <= 650, f"broad except grew past baseline 650: {total}"
+    assert total <= 603, f"broad except grew past baseline 603: {total}"
     assert logged / total >= 0.90, f"logged ratio too low: {logged}/{total}"
-    app_total, app_logged = per_file["proxy/app.py"]
-    assert app_total <= 301, f"app.py broad except grew past 301: {app_total}"
+    # app.py 已拆分：装配层 + 拆出模块合计口径（2026-12-19 阶段3）
+    app_files = ["proxy/app.py", "proxy/viewer_acl.py", "proxy/mediadb_list.py",
+                 "proxy/item_routes.py", "proxy/browse_probe.py",
+                 "proxy/poster_serve.py", "proxy/app_lifespan.py",
+                 "proxy/aggregate_search.py", "proxy/chart_bind.py",
+                 "proxy/standalone_libs.py"]
+    app_total = sum(per_file.get(f, (0, 0))[0] for f in app_files)
+    app_logged = sum(per_file.get(f, (0, 0))[1] for f in app_files)
+    assert app_total <= 100, f"app.py broad except grew past 100: {app_total}"
     assert app_logged / app_total >= 0.90, (
         f"app.py logged ratio too low: {app_logged}/{app_total}")
 
@@ -72,10 +88,23 @@ def test_every_module_using_log_defines_a_logger():
             for t in targets:
                 if isinstance(t, ast.Name) and t.id in ("_log", "logger"):
                     defined.add(t.id)
+        # 局部绑定（函数参数/赋值/导入）不是模块级 logger，如
+        # fnlog.warn_sampled(logger, ...) 的参数——排除误报，
+        # 真未定义的名字仍会被抓。
+        bound = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.arg):
+                bound.add(node.arg)
+            elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                bound.add(node.id)
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                for a in node.names:
+                    bound.add((a.asname or a.name).split(".")[0])
         used = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
-                if node.value.id in ("_log", "logger"):
+                if node.value.id in ("_log", "logger") \
+                        and node.value.id not in bound:
                     used.add(node.value.id)
         assert used <= defined, (
             f"{path.name} uses {sorted(used - defined)} without a module-level "

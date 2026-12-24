@@ -15,7 +15,9 @@
 from __future__ import annotations
 
 import collections
+import os
 import queue
+import signal
 import threading
 
 from runner_errors import RunnerTimeoutError
@@ -52,8 +54,24 @@ def readline_timeout(proc, timeout: float, name: str) -> str:
     return val
 
 
+def _signal_group(proc, sig) -> bool:
+    """进程是会话首领（start_new_session 拉起）时整组发信号，
+    连插件自己 spawn 的子进程一起收；否则返回 False 走单进程信号。"""
+    pid = getattr(proc, "pid", None)
+    if not isinstance(pid, int) or pid <= 1 or not hasattr(os, "killpg"):
+        return False
+    try:
+        if os.getpgid(pid) != pid:
+            return False
+        os.killpg(pid, sig)
+        return True
+    except Exception:  # noqa: BLE001
+        _log.debug("sidecar io killpg failed", exc_info=True)
+        return False
+
+
 def stop_proc(proc, wait_s: float = 5.0) -> None:
-    """关 stdin → terminate → wait(5s) → 还活着就 kill → 再 wait。"""
+    """关 stdin → terminate（整组优先）→ wait(5s) → 还活着就 kill → 再 wait。"""
     if proc is None:
         return
     try:
@@ -62,14 +80,16 @@ def stop_proc(proc, wait_s: float = 5.0) -> None:
                 proc.stdin.close()
             except Exception:  # noqa: BLE001
                 _log.debug("sidecar io stdin close failed", exc_info=True)
-        proc.terminate()
+        if not _signal_group(proc, signal.SIGTERM):
+            proc.terminate()
     except Exception:  # noqa: BLE001
         _log.debug("sidecar io terminate failed", exc_info=True)
     try:
         proc.wait(timeout=wait_s)
     except Exception:  # noqa: BLE001
         try:
-            proc.kill()
+            if not _signal_group(proc, signal.SIGKILL):
+                proc.kill()
         except Exception:  # noqa: BLE001
             _log.debug("sidecar io kill failed", exc_info=True)
         try:

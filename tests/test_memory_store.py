@@ -55,6 +55,8 @@ def _store(tmp_path, monkeypatch, cfg=(4000, 4 * 1024 * 1024, 60.0)):
 
 
 def _write_state(tmp_path, obj):
+    # 写旧 JSON 前清掉已迁移的 db，否则 db 优先、json 被忽略。
+    (tmp_path / "titles.db").unlink(missing_ok=True)
     (tmp_path / "titles.json").write_text(
         json.dumps(obj, ensure_ascii=False), encoding="utf-8")
 
@@ -298,15 +300,15 @@ def test_compact_roundtrip_old_file(tmp_path, monkeypatch):
         with s._lock:
             s._dirty = True
         assert s.flush() is True
-        raw = (tmp_path / "titles.json").read_text(encoding="utf-8")
+        import titles_db
+        raw = titles_db.load_all(tmp_path / "titles.db")[0][1]
         new_size = len(raw.encode("utf-8"))
         old_size = len(json.dumps({"titles": {"g1": old_brief},
                                    "orig": {"g1": "cms:g1"}},
                                   ensure_ascii=False).encode("utf-8"))
         assert new_size < old_size, (new_size, old_size)
         # 落盘形态：线路级一份 headers + eps，且无恒 False 布尔字段
-        data = json.loads(raw)
-        line = data["titles"]["g1"]["lines"]["A"]
+        line = json.loads(raw)["lines"]["A"]
         assert isinstance(line, dict) and "eps" in line
         assert line["headers"] == {"Referer": "http://cdn.example.com/vod/",
                                    "User-Agent": UA}
@@ -365,9 +367,9 @@ def test_compact_keeps_divergent_headers(tmp_path, monkeypatch):
     try:
         s.remember_merged([brief])
         assert s.flush() is True
-        data = json.loads((tmp_path / "titles.json").read_text(
-            encoding="utf-8"))
-        line = data["titles"]["g1"]["lines"]["A"]
+        import titles_db
+        data = json.loads(titles_db.load_all(tmp_path / "titles.db")[0][1])
+        line = data["lines"]["A"]
         # 各集 headers 不同时不得提为线路级：逐集保留
         assert isinstance(line, list)
         assert line[0]["headers"]["Referer"] == "http://cdn.example.com/vod/"

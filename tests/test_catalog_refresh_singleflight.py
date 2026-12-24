@@ -7,6 +7,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "proxy"))
 
 import catalog as catalog_mod
+import catalog_dense as densemod
 
 
 def test_refresh_routes_reuses_inflight_refresh(monkeypatch, tmp_path):

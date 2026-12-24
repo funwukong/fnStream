@@ -232,7 +232,8 @@ def test_maybe_mid_switch_auto_returns_alt(monkeypatch):
     _patch_candidates(monkeypatch)
     _seed_slow_cur()
     _seed_fast_alt()
-    monkeypatch.setattr(racemod, "_mid_switch_on", lambda: True)
+    import line_state
+    monkeypatch.setattr(line_state, "_mid_switch_on", lambda: True)
     out = racemod._maybe_mid_switch(_picked(), auto=True)
     assert out is not None and out["line"] == ALT
 
@@ -242,7 +243,8 @@ def test_maybe_mid_switch_off_returns_none(monkeypatch):
     _patch_candidates(monkeypatch)
     _seed_slow_cur()
     _seed_fast_alt()
-    monkeypatch.setattr(racemod, "_mid_switch_on", lambda: False)
+    import line_state
+    monkeypatch.setattr(line_state, "_mid_switch_on", lambda: False)
     assert racemod._maybe_mid_switch(_picked(), auto=True) is None
 
 

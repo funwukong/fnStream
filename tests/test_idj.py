@@ -301,7 +301,8 @@ class IdjPlaybackTests(unittest.IsolatedAsyncioTestCase):
         src = {"id": "idj-abc", "name": "测试", "kind": "idj",
                "_script_key": "k", "api": "idj://k"}
         calls = {}
-        def fake_play(source, play_id, flag):
+        def fake_play(source, play_id, flag, series_id="", timeout=None):
+            # idj.play 现签名含 series_id/timeout（跨集身份与超时透传）
             calls["flag"] = flag
             return {"streams": [{"url": "https://cdn.test/v2.m3u8", "format": "hls"}]}
         with patch("play_proxy._idj_source_for", return_value=src), \
@@ -570,7 +571,7 @@ class IdjPlayableFilterTests(unittest.IsolatedAsyncioTestCase):
             return url == "https://cdn.test/v.m3u8"
 
         with patch("app._resolve_idj", new=fake_resolve), \
-                patch("hls_race._probe_playable_url", new=fake_probe):
+                patch("resolve_line._probe_playable_url", new=fake_probe):
             kept = await _filter_idj_playable(targets)
         self.assertEqual([t["line"] for t in kept], ["好线", "普通线"])
 
@@ -599,7 +600,7 @@ class IdjPlayableFilterTests(unittest.IsolatedAsyncioTestCase):
             return "真活线" in url
 
         with patch("app._resolve_idj", new=fake_resolve), \
-                patch("hls_race._probe_playable_url", new=fake_probe):
+                patch("resolve_line._probe_playable_url", new=fake_probe):
             kept = await _filter_idj_playable(targets)
         self.assertEqual([t["line"] for t in kept], ["真活线"])
 

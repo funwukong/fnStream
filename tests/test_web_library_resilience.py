@@ -35,7 +35,7 @@ def _fake_catalog(**overrides):
         cached_page_posters=lambda cat, n=8, scope=None: [],
         cached_dense=lambda cat, n=40, scope=None: [],
         available=lambda cat, scope=None: True,
-        routes_stale=lambda: False,
+        routes_stale=lambda *a, **kw: False,  # 现签名 routes_stale(sources)
         find_brief_by_guid=lambda guid: None,
         total=lambda cat, scope=None: 0,
         _refreshing=False,
@@ -61,7 +61,10 @@ def _post(path, body):
 def _patches(fake):
     return (
         patch.object(appmod, "config",
-                     SimpleNamespace(read=lambda key, default=None: True)),
+                     SimpleNamespace(read=lambda key, default=None: True,
+                                     # item/list 路径现在会查源列表
+                                     enabled_sources=lambda: [],
+                                     all_sources=lambda: [])),
         patch.object(appmod, "catalog", fake),
         patch.object(appmod, "_viewer_can_open_lib",
                      lambda request, guid: True),

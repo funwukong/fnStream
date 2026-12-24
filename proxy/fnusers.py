@@ -44,8 +44,8 @@ def _db_dir() -> str | None:
 
 _lock = threading.Lock()
 _cache: dict[str, tuple[float, dict | None]] = {}
-_TTL = 30.0   # token→用户 缓存秒数（登录会话较长，30s 足够省 DB 压力）
-_NEG_TTL = 10.0
+_TTL = 300.0  # token→用户 缓存秒数（载入慢优化：每请求 to_thread 查官方 SQLite，300s 大幅降频；会话撤销最迟 300s 生效）
+_NEG_TTL = 30.0
 
 
 def _ro_connect(path: str) -> sqlite3.Connection:
@@ -65,7 +65,7 @@ def _clean_token(tok: str) -> str:
     try:
         from urllib.parse import unquote
         tok = unquote(tok).strip().strip('"').strip("'")
-    except Exception:
+    except (ValueError, TypeError, AttributeError):
         _log.debug("token unquote failed", exc_info=True)
     return tok
 
@@ -145,7 +145,7 @@ def _result(u: dict | None) -> dict:
 def _prune_expired(now: float) -> None:
     """清理过期缓存条目（P1-A11）：原先过期条目只在超 2000 条时才
     淘汰最旧一半，长期挂机下过期 token 仍驻留内存。每次 resolve
-    写缓存时顺带清理已过期条目（TTL 30s/10s，扫描成本可忽略）。"""
+    写缓存时顺带清理已过期条目（TTL 300s/30s，扫描成本可忽略）。"""
     expired = [k for k, (ts, u) in _cache.items()
                if now - ts >= (_TTL if u else _NEG_TTL)]
     for k in expired:
@@ -164,7 +164,7 @@ def resolve(request) -> dict:
     2) 未命中时锁外查库（SQLite I/O 不持锁，并发请求不再互相堵）；
     3) 再加锁写入缓存，写前再查一次——并发请求可能已写入更新鲜的
        条目，别用本次查到的旧结果覆盖它。
-    TTL 语义不变：正缓存 30s、负缓存 10s；查库失败仍返回未知身份，
+    TTL 语义：正缓存 300s、负缓存 30s；查库失败仍返回未知身份，
     由调用方按 fail-closed 处理。
     """
     # 多候选逐个查：8005 门户 Authorization 可能不是 trim token，

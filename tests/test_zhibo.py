@@ -47,7 +47,8 @@ _ZHIBO_CFG_KEYS = ("zhibo_enabled", "zhibo_hide_dead",
                    "zhibo_direct", "zhibo_subscriptions",
                    "zhibo_categories", "zhibo_categories_v2",
                    "zhibo_ua", "zhibo_ua_auto_proxy",
-                   "zhibo_auto_refresh")
+                   "zhibo_auto_refresh",
+                   "acl_default_visible", "acl_default_online")
 
 
 @pytest.fixture(autouse=True)
@@ -58,6 +59,9 @@ def _fresh(tmp_path, monkeypatch):
     # 不把开关/订阅泄漏给后续用例（conftest 只恢复内存 _cfg）。
     import copy
     snap = {k: copy.deepcopy(config.read(k)) for k in _ZHIBO_CFG_KEYS}
+    # 新装 ACL 默认 fail-closed；本文件测直播不测 ACL，显式放行可见性，
+    # 用例后由 snap 恢复原值。
+    config.save({"acl_default_visible": True, "acl_default_online": True})
     yield
     zhibo._reset_for_test()
     config.save(snap)

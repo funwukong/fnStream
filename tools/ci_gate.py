@@ -167,8 +167,15 @@ def public_import_smoke(repo: Path = REPO) -> int:
             return 1
         check = subprocess.run(
             [sys.executable, "-c",
-             "import app; "
-             "routes={getattr(r,'path',None) for r in app.app.routes}; "
+             "import app\n"
+             "def _ar(rs):\n"
+             " s=set()\n"
+             " for r in rs:\n"
+             "  s.add(r.path) if getattr(r,'path',None) else None\n"
+             "  sub=getattr(r,'original_router',None)\n"
+             "  s|=_ar(sub.routes) if sub is not None else set()\n"
+             " return s\n"
+             "routes=_ar(app.app.routes); "
              "assert '/v/api/v1/mediadb/list' in routes, routes; "
              "print('[ci-gate] public import app ok, routes:', len(routes))"],
             cwd=root / "proxy", capture_output=True, text=True)

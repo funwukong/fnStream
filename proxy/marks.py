@@ -28,6 +28,8 @@ item/list、item/{guid}、favorite/list 中回填，使收藏夹和「已看」�
 """
 from __future__ import annotations
 
+import asyncio
+import atexit
 import contextvars
 import json
 import threading
@@ -41,6 +43,8 @@ _log = _get_logger("marks")
 _STATE = Path(__file__).resolve().parent.parent / "state" / "marks.json"
 _LOCK = threading.RLock()
 _MAX = 5000
+_PERSIST_DEBOUNCE = 0.25  # loop 上收藏/已看连点合并落盘的防抖窗口（秒）
+_PERSIST_RETRY = 3.0  # 落盘失败保留脏标记的重试间隔（秒）
 
 # 每个请求设置的当前飞牛账号 guid；"" = 未识别，使用全局分区
 _current_user: "contextvars.ContextVar[str]" = contextvars.ContextVar(
@@ -104,6 +108,13 @@ class Marks:
         self._users: dict[str, dict[str, dict]] = {}
         # 已从旧全局分区继承过收藏的账号（持久化，避免每次重启重复继承）
         self._adopted: set[str] = set()
+        # 后台落盘（防抖 writer）：timer/writing/cond 均在 _LOCK 下读写。
+        self._dirty = False
+        self._persist_timer: threading.Timer | None = None
+        self._persist_fire_at = 0.0
+        self._persist_writing = False
+        self._persist_cond = threading.Condition(_LOCK)
+        self._persist_path = None
         # P2：remember_meta 在列表渲染热路径上被逐行调用，原先每次补齐
         # 元信息都在请求线程里持 _LOCK 同步重写整个 marks.json（首屏 22 行
         # + 收藏/已看命中多时每个 GET 都写盘）。改为合并 3s 防抖落盘：
@@ -188,30 +199,138 @@ class Marks:
                 self._adopted.add(u)
                 self._persist_locked()
 
-    def _persist_locked(self):
+    # ---- 落盘：移出事件循环 + 防抖，数据不丢 ----
+    # 原先每次收藏/已看/补元信息都在 loop 线程上同步序列化 + 原子写
+    # + fsync 并持 _LOCK，列表渲染 remember_meta 还会连环触发。现：
+    # loop 上调用只置脏 + 安排后台 writer（0.25s 防抖合并连点），
+    # 序列化在 writer 线程持锁做、写盘在锁外做；写失败保留 _dirty
+    # 并定时重试，写期间的新变更由 writer 收尾再刷一轮。同步上下文
+    # （测试/脚本/atexit）保持立即落盘语义；flush() 是同步屏障。
+    # 干净退出由模块尾 atexit flush 兜底；崩溃窗口为防抖+写盘的
+    # 亚秒级（收藏是低频用户动作，换 loop 不卡）。
+
+    def _serialize_locked(self) -> str:
+        """持 _LOCK 序列化当前状态为落盘 blob（含每分区条数裁剪）。"""
+        users: dict[str, dict] = {}
+        for u, bucket in self._users.items():
+            entry: dict[str, dict] = {}
+            for kind in ("favorites", "watched"):
+                mapping = bucket.get(kind) or {}
+                if len(mapping) > _MAX:
+                    keep = sorted(mapping.items(),
+                                  key=lambda kv: kv[1].get("ts", 0),
+                                  reverse=True)[:_MAX]
+                    mapping = dict(keep)
+                    bucket[kind] = mapping
+                if mapping:
+                    entry[kind] = mapping
+            if entry:
+                users[u] = entry
+        return json.dumps({"users": users,
+                           "adopted": sorted(self._adopted)},
+                          ensure_ascii=False)
+
+    @staticmethod
+    def _write_blob(path, blob: str) -> bool:
         try:
-            _STATE.parent.mkdir(parents=True, exist_ok=True)
-            users: dict[str, dict] = {}
-            for u, bucket in self._users.items():
-                entry: dict[str, dict] = {}
-                for kind in ("favorites", "watched"):
-                    mapping = bucket.get(kind) or {}
-                    if len(mapping) > _MAX:
-                        keep = sorted(mapping.items(),
-                                      key=lambda kv: kv[1].get("ts", 0),
-                                      reverse=True)[:_MAX]
-                        mapping = dict(keep)
-                        bucket[kind] = mapping
-                    if mapping:
-                        entry[kind] = mapping
-                if entry:
-                    users[u] = entry
+            path.parent.mkdir(parents=True, exist_ok=True)
             import netutil as _netutil
-            _netutil.write_state_json(_STATE, json.dumps(
-                {"users": users, "adopted": sorted(self._adopted)},
-                ensure_ascii=False))
-        except Exception:
+            _netutil.write_state_json(path, blob)
+            return True
+        except (OSError, TypeError, ValueError):
             _log.warning("marks persist failed", exc_info=True)
+            return False
+
+    def _schedule_persist_locked(self, delay: float) -> None:
+        """安排后台 writer（调用时须持 _LOCK）；已有更早的计时器则复用。"""
+        self._persist_path = _STATE
+        if self._persist_writing:
+            return  # writer 收尾会看到 _dirty 并再刷一轮
+        fire_at = time.monotonic() + max(0.0, delay)
+        if self._persist_timer is not None \
+                and self._persist_fire_at <= fire_at + 0.001:
+            return
+        if self._persist_timer is not None:
+            self._persist_timer.cancel()
+        timer = threading.Timer(max(0.0, delay), self._persist_worker)
+        timer.daemon = True
+        self._persist_timer = timer
+        self._persist_fire_at = fire_at
+        timer.start()
+
+    def _persist_worker(self) -> None:
+        with _LOCK:
+            self._persist_timer = None
+            self._persist_fire_at = 0.0
+            if not self._dirty or self._persist_writing:
+                self._persist_cond.notify_all()
+                return
+            self._persist_writing = True
+            path = self._persist_path or _STATE
+            try:
+                blob = self._serialize_locked()
+            except Exception:
+                _log.warning("marks persist failed", exc_info=True)
+                self._persist_writing = False
+                self._schedule_persist_locked(_PERSIST_RETRY)
+                self._persist_cond.notify_all()
+                return
+            self._dirty = False  # 写期间的新变更会重新置脏
+        ok = self._write_blob(path, blob)
+        with _LOCK:
+            self._persist_writing = False
+            if not ok:
+                self._dirty = True  # 失败不丢：保留脏标记重试
+            if self._dirty:
+                self._schedule_persist_locked(
+                    0.0 if ok else _PERSIST_RETRY)
+            self._persist_cond.notify_all()
+
+    def _persist_sync_locked(self) -> None:
+        """同步屏障落盘（调用时须持 _LOCK）：等 writer、写完脏数据。"""
+        if self._persist_timer is not None:
+            self._persist_timer.cancel()
+            self._persist_timer = None
+            self._persist_fire_at = 0.0
+        while self._persist_writing:
+            self._persist_cond.wait()
+        if not self._dirty:
+            return
+        try:
+            blob = self._serialize_locked()
+        except (AttributeError, KeyError, TypeError, ValueError):
+            _log.warning("marks persist failed", exc_info=True)
+            self._schedule_persist_locked(_PERSIST_RETRY)
+            return
+        # 同步屏障持锁写完，避免与 writer/新变更交错出旧覆盖新。
+        if self._write_blob(_STATE, blob):
+            self._dirty = False
+        else:
+            self._schedule_persist_locked(_PERSIST_RETRY)
+
+    def _persist_locked(self):
+        with _LOCK:
+            self._dirty = True
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                self._persist_sync_locked()  # 同步上下文：立即落盘
+            else:
+                self._schedule_persist_locked(_PERSIST_DEBOUNCE)
+
+    def flush(self):
+        """同步屏障：后台 writer 与剩余脏数据全部落盘后才返回。"""
+        with self._meta_lock:
+            t = self._meta_timer
+            self._meta_timer = None
+            meta_dirty = self._meta_dirty
+            self._meta_dirty = False
+        if t is not None:
+            t.cancel()
+        with _LOCK:
+            if meta_dirty:
+                self._dirty = True
+            self._persist_sync_locked()
 
     # ---- 收藏 ----
     def add_favorite(self, guid: str, extra: dict | None = None,
@@ -387,18 +506,8 @@ class Marks:
         with _LOCK:
             self._persist_locked()
 
-    def flush(self) -> None:
-        """立即落盘（关机/重启前调用；也用于测试与运维脚本）。"""
-        with self._meta_lock:
-            t = self._meta_timer
-            self._meta_timer = None
-            dirty = self._meta_dirty
-            self._meta_dirty = False
-        if t is not None:
-            t.cancel()
-        if dirty:
-            with _LOCK:
-                self._persist_locked()
 
 
 marks = Marks()
+# 干净退出兜底：把防抖窗口内未刷的收藏/已看写完。
+atexit.register(marks.flush)

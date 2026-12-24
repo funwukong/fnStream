@@ -25,6 +25,16 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "proxy"))
 
 import app as appmod
+
+def _all_paths(rs):
+    out = set()
+    for r in rs:
+        if getattr(r, "path", None):
+            out.add(r.path)
+        sub = getattr(r, "original_router", None)
+        if sub is not None:
+            out |= _all_paths(sub.routes)
+    return out
 from admin_requests import post_admin
 import config as config_mod
 import fnusers as fnusersmod
@@ -35,9 +45,16 @@ CHART_TV = "chart:tv"
 
 
 def _fresh_cfg(monkeypatch):
-    """把配置单例换成内存替身：DEFAULTS 深拷贝 + save 只合并不落盘。"""
-    monkeypatch.setattr(config_mod.config, "_cfg",
-                        copy.deepcopy(config_mod.DEFAULTS))
+    """把配置单例换成内存替身：DEFAULTS 深拷贝 + save 只合并不落盘。
+
+    本套件测的是 v3 存量用户的 fail-open 行为：DEFAULTS 是新装
+    fail-closed（False），这里显式翻回迁移后的 True 作为基线，
+    关闭默认的用例再自行 save(False)。
+    """
+    cfg = copy.deepcopy(config_mod.DEFAULTS)
+    cfg["acl_default_visible"] = True
+    cfg["acl_default_online"] = True
+    monkeypatch.setattr(config_mod.config, "_cfg", cfg)
 
     def _fake_save(patch):
         cfg = config_mod.config.get()
@@ -194,8 +211,9 @@ def _dbs(monkeypatch, tmp_path):
 
 def test_resolve_known_user_from_sqlite(_dbs):
     u = fnusersmod.resolve(_req({"authorization": "tok-alice"}))
+    # resolve 不回传 token 原文（避免令牌随 viewer 对象四处流转）。
     assert u == {"known": True, "guid": "u-alice", "name": "alice",
-                 "is_admin": False, "token": "tok-alice"}
+                 "is_admin": False}
     a = fnusersmod.resolve(_req({"authorization": "tok-admin"}))
     assert a["known"] is True and a["is_admin"] is True
 
@@ -295,7 +313,7 @@ def test_virtual_lib_list_has_keys_hidden_order():
 
 
 def test_app_routes_registered():
-    paths = {getattr(r, "path", "") for r in appmod.app.routes}
+    paths = _all_paths(appmod.app.routes)
     for p in ("/v/api/ext/libs", "/v/api/ext/lib/visibility",
               "/v/api/ext/lib/order", "/v/api/ext/accounts",
               "/v/api/ext/account/acl", "/v/api/ext/account/defaults",
@@ -312,6 +330,9 @@ class _AclEndpointTests(unittest.IsolatedAsyncioTestCase):
         # 配置内存替身（不落盘）
         self._orig_cfg = copy.deepcopy(config_mod.config._cfg)
         config_mod.config._cfg = copy.deepcopy(config_mod.DEFAULTS)
+        # v3 存量 fail-open 基线（DEFAULTS 是新装 fail-closed）。
+        config_mod.config._cfg["acl_default_visible"] = True
+        config_mod.config._cfg["acl_default_online"] = True
         config_mod.config._cfg["admin_token"] = secrets.token_hex(32)
 
         def _fake_save(patch):
@@ -460,3 +481,15 @@ class _AclEndpointTests(unittest.IsolatedAsyncioTestCase):
         # 透传官方：模拟上游返回空 data（本测试的 MockTransport）
         assert r.status_code == 200
         assert r.json()["data"] == []
+
+
+def test_restricted_libs_default_hidden_for_subaccounts():
+    # 默认权限：管理员全开；子账号/未知身份只开一般库，限制级不勾；
+    # 管理员显式配置后可放行。
+    for key in ("catalog:adult", "catalog:ai_adult", "catalog:jp_adult"):
+        assert vlibsmod.account_can_see(ADMIN, key) is True
+        assert vlibsmod.account_can_see(_user("kid"), key) is False
+        assert vlibsmod.account_can_see(UNKNOWN, key) is False
+    assert vlibsmod.account_can_see(_user("kid"), CHART_TV) is True
+    vlibsmod.set_account_acl("kid", ["catalog:adult"])
+    assert vlibsmod.account_can_see(_user("kid"), "catalog:adult") is True

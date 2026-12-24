@@ -80,11 +80,9 @@ def _persist_now() -> None:
     try:
         with _LOCK:
             snapshot = {k: list(v) for k, v in _FAST.items()}
-        _STATE.parent.mkdir(parents=True, exist_ok=True)
-        tmp = _STATE.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"fast": snapshot}, ensure_ascii=False,
-                                  separators=(",", ":")), encoding="utf-8")
-        tmp.replace(_STATE)
+        import statejson
+        statejson.atomic_write_json(_STATE, {"fast": snapshot},
+                                    separators=(",", ":"))
     except Exception:
         _log.debug("_persist_now failed", exc_info=True)
         pass

@@ -120,8 +120,10 @@ jobs:
           if [[ "${GITHUB_REF:-}" != refs/tags/v* ]]; then
             TAG="v$(head -n1 VERSION | tr -d '[:space:]')-fpk"
           fi
+          VER="${TAG#v}"
+          VER="${VER%-fpk}"
           gh release create "$TAG" dist/* \
-            --title "fnmedia-ext ${TAG#v}" --generate-notes \
+            --title "fnStream ${VER}" --generate-notes \
             || gh release upload "$TAG" dist/* --clobber
 
   public:
@@ -186,6 +188,8 @@ jobs:
           if [[ "${GITHUB_REF:-}" != refs/tags/v* ]]; then
             TAG="v$(head -n1 VERSION | tr -d '[:space:]')-fpk"
           fi
+          VER="${TAG#v}"
+          VER="${VER%-fpk}"
           gh release create "$TAG" dist/* \
-            --title "fnmedia-ext ${TAG#v}" --generate-notes \
+            --title "fnStream ${VER}" --generate-notes \
             || gh release upload "$TAG" dist/* --clobber

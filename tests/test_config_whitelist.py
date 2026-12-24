@@ -23,7 +23,7 @@ import app as appmod
 from admin_requests import post_admin
 import config as config_mod
 
-ADMIN_API = Path(__file__).resolve().parent.parent / "proxy" / "admin_api.py"
+ADMIN_API = Path(__file__).resolve().parent.parent / "proxy" / "admin_config.py"
 
 # ---------------- 配置键分类：管理 API 可写/专用/只读键 ----------------
 
@@ -49,6 +49,7 @@ WHITELIST = {
     "pan_lib_enabled",
     "poster_mirror_hosts",
     "source_sort_mode", "source_user_order",
+    "source_pinned", "source_tags",
     "auto_cache_clear_enabled", "auto_cache_clear_hours",
     "follow_enabled", "source_health_enabled", "domain_heal_enabled",
     "metadata_enabled", "related_enabled",
@@ -57,6 +58,10 @@ WHITELIST = {
     "hls_reg_cache_mb", "poster_cache_mb", "poster_disk_cache_mb",
     "seg_direct_enabled", "seg_direct_hosts",
     "playlist_ttl_vod", "playlist_ttl_live",
+    # 独立库按分类建库开关/全局卡数上限
+    "standalone_cat_libs_enabled", "standalone_cat_libs_max",
+    # SSRF 局域网自建源白名单（6-12）
+    "allow_private_sources", "private_source_hosts",
 }
 
 DEDICATED = {
@@ -90,6 +95,8 @@ DEDICATED = {
     "source_proxy", "source_proxy_mode",
     # POST /v/api/ext/adfilter/toggle（ad_filter_enabled 经 adfilter.set_enabled）
     "ad_filter_enabled", "ad_filter_dynamic", "ad_filter_sps",
+    # POST /v/api/ext/adfilter/user-rules（用户自定义去广告规则）
+    "ad_rules",
     # POST /v/api/ext/admin/token/rotate（令牌原文只走轮换路径）
     "admin_token",
 }
@@ -192,7 +199,9 @@ def test_defaults_fully_classified():
     # 121 → 119：删死键 zhibo_sections / zhibo_refresh_hours（无人读，
     # 老配置经 _DEPRECATED 清除）。
     # 119 → 116：红果模块移除，删 hgdj_enabled/hgdj_url/hgdj_cache_max_mb。
-    assert len(keys) == 116
+    # 117 → 119：独立库按分类建库开关/上限 2 键
+    # 119 → 121：资源站置顶/标签 source_pinned / source_tags 2 键
+    assert len(keys) == 123  # +ad_rules +SSRF白名单2键
     assert WHITELIST & DEDICATED == set()
     assert WHITELIST & NOT_WRITABLE == set()
     assert DEDICATED & NOT_WRITABLE == set()

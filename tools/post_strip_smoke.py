@@ -86,7 +86,16 @@ import providers
 
 assert appmod.features.CATVOD is False
 assert appmod.features.DRPY is False
-routes = {getattr(r, "path", None) for r in appmod.app.routes}
+def _all_routes(routes):
+    out = set()
+    for r in routes:
+        if getattr(r, "path", None):
+            out.add(r.path)
+        sub = getattr(r, "original_router", None)
+        if sub is not None:
+            out |= _all_routes(sub.routes)
+    return out
+routes = _all_routes(appmod.app.routes)
 for p in ("/v/api/v1/search/list", "/v/api/v1/item/list",
           "/v/api/v1/mediadb/list"):
     assert p in routes, p

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""分片单步预取（上游 1.4.30/1.4.31，按本仓 hls_race 适配）。
+"""分片单步预取 + 多读共享缓存。
 
-只做增量：清单相邻分片确定，当前片回源成功后后台拉下一片进内存，
-播放器随后请求时命中直接应答。约束：
-- 只预取紧跟当前播放位置的 1 片；纯内存、短 TTL、单次取用；
+清单相邻分片确定，当前片回源成功后后台拉下一片进内存；流式/缓冲
+回源的整片也入缓存。条目多读不弹出（多人同片/复播共享），字节
+预算 LRU 淘汰、TTL 600s。约束：
+- 只预取紧跟当前播放位置的 1 片；纯内存；
 - 顺序表带下一片自身的 dec/k/iv（本仓 IV 按 media_seq+序号逐片不同，
   不能拿当前片的解密参数解下一片——上游实现此点不适配）；
 - 键含 mg，防不同线路同 URL 串话；预取失败只记日志，不影响播放；
@@ -20,8 +21,8 @@ _log = logging.getLogger("fnmedia.segprefetch")
 
 _NEXT_TTL = 900.0
 _NEXT_MAX = 4000
-CACHE_TTL = 60.0  # 播放器缓冲/暂停常超20s，太短预取白下；字节上限兜底
-CACHE_MAX = 12
+CACHE_TTL = 600.0  # 多读共享：复播/多人同片窗口；字节预算 LRU 兜底
+CACHE_MAX = 512  # 条数上限仅防小片爆量，实际由字节预算淘汰
 
 # (mg, url) -> (写入时刻, 下一片 url, 下一片 dec 参数 dict|None)
 _next: "OrderedDict[tuple, tuple]" = OrderedDict()
@@ -33,6 +34,10 @@ _hits = 0
 _misses = 0
 _prefetched = 0
 _joins = 0
+_next_ep_scheduled = 0
+_next_ep_completed = 0
+_next_ep_failed = 0
+_next_ep_first_seg = 0
 
 
 def enabled() -> bool:
@@ -86,6 +91,9 @@ def put(mg: str, url: str, status: int, headers: dict, body: bytes) -> bool:
     global _cache_bytes
     if not url or not body:
         return False
+    cap = _cache_bytes_max()
+    if len(body) > max(cap // 4, 1):
+        return False  # 超大分片不缓存，防挤爆共享预算
     _old = _cache.pop((mg, url), None)
     if _old is not None:
         _cache_bytes = max(0, _cache_bytes - len(_old[3]))
@@ -107,12 +115,14 @@ def take(mg: str, url: str):
     global _hits, _misses, _cache_bytes
     if not url:
         return None
-    hit = _cache.pop((mg, url), None)
-    if hit is not None:
-        _cache_bytes = max(0, _cache_bytes - len(hit[3]))
+    hit = _cache.get((mg, url))
     if not hit or time.time() - hit[0] > CACHE_TTL:
+        _old = _cache.pop((mg, url), None)
+        if _old is not None:
+            _cache_bytes = max(0, _cache_bytes - len(_old[3]))
         _misses += 1
         return None
+    _cache.move_to_end((mg, url))  # LRU：命中续命
     _hits += 1
     return hit[1], hit[2], hit[3]
 
@@ -131,6 +141,7 @@ def peek(mg: str, url: str):
         if _old is not None:
             _cache_bytes = max(0, _cache_bytes - len(_old[3]))
         return None
+    _cache.move_to_end((mg, url))
     return hit[1], hit[2], hit[3]
 
 
@@ -167,6 +178,22 @@ def mark_join() -> None:
     _joins += 1
 
 
+def mark_next_episode(scheduled: bool = False, completed: bool = False,
+                      failed: bool = False,
+                      first_seg: bool = False) -> None:
+    """下一集预取计数（清单/首分片，见 playlist_build 调度）。"""
+    global _next_ep_scheduled, _next_ep_completed
+    global _next_ep_failed, _next_ep_first_seg
+    if scheduled:
+        _next_ep_scheduled += 1
+    if completed:
+        _next_ep_completed += 1
+    if failed:
+        _next_ep_failed += 1
+    if first_seg:
+        _next_ep_first_seg += 1
+
+
 def trim_cache(level: int = 1) -> dict:
     """memguard 回调：清预取缓存（可重建），保留顺序表。"""
     global _cache_bytes
@@ -183,10 +210,19 @@ def info() -> dict:
             "cached": len(_cache), "inflight": len(_inflight),
             "cached_bytes": _cache_bytes,
             "hits": _hits, "misses": _misses, "prefetched": _prefetched,
-            "joins": _joins}
+            "joins": _joins,
+            "next_ep_scheduled": _next_ep_scheduled,
+            "next_ep_completed": _next_ep_completed,
+            "next_ep_failed": _next_ep_failed,
+            "next_ep_first_seg": _next_ep_first_seg}
 
 
 def clear() -> None:
+    global _hits, _misses, _prefetched, _joins
+    global _next_ep_scheduled, _next_ep_completed
+    global _next_ep_failed, _next_ep_first_seg
+    _next_ep_scheduled = _next_ep_completed = 0
+    _next_ep_failed = _next_ep_first_seg = 0
     global _hits, _misses, _prefetched, _joins, _cache_bytes
     _next.clear()
     _cache.clear()

@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "proxy"))
 
 import app as appmod
 import catalog as catalogmod
+import catalog_dense as densemod
 import memguard
 
 

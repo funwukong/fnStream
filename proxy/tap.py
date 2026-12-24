@@ -171,7 +171,7 @@ def interesting_path(path: str) -> bool:
 def parse_head(raw: bytes) -> tuple[str, str, dict] | None:
     try:
         head = raw.split(b"\r\n\r\n", 1)[0].decode("latin1")
-    except Exception:
+    except (ValueError, TypeError, AttributeError, IndexError):
         _log.debug("parse_head failed", exc_info=True)
         return None
     lines = head.split("\r\n")
