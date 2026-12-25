@@ -155,11 +155,8 @@ streams / play / media / favorite / history` 等类；`_LIVE_MERGE_PATHS` 是需
   shortdrama / overseas / ai_comic / ted / sports / live / kids / opera / music`
 - 福利 5 个（只在 `_welfare_on()` 且源 `adult=true` 时建路由，**不进** `CATS`）：
   `adult / ai_adult / jp_adult / domestic / europe_adult`
-- `ai_adult`（🔞🤖AI成人短剧，v1.2.19 新增）合并：`AI成人短剧 / AI成人漫剧 / AI擦边短剧 /
-  AI伦理短剧 / AI情色短剧 / 成人短剧 / 成人漫剧 / 成人微短剧`。
-  判定顺序必须是 `_AI_ADULT_KW` → `_AI_COMIC_KW` → `_EXCLUDE_KW`，否则「AI成人漫剧」会被
-  「漫剧」抢进 AI 漫剧库、被排除表裸词「AI」丢弃。
-- `ai_adult` 合成路由（2026-12-16 owner 要求重新喂入）：启用的成人
+  判定顺序必须是 `_AI_ADULT_KW` → `_AI_COMIC_KW` → `_EXCLUDE_KW`，
+- `ai_adult` 合成路由（2026-12-16 owner 要求重新喂入）：启用的
   idj 短剧插件 + 已装启用的成人 guoapp 短剧模块（`kind=idj` +
   `adult=true` + 短剧 type，普通短剧/成人非短剧不进）合成路由并入
   聚合库，与 CMS 显式/派生路由合并去重（显式 → 合成 → 派生）。
