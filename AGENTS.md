@@ -410,8 +410,6 @@ $h = (Get-FileHash -Algorithm SHA256 'fnstream-1.4.0.fpk').Hash
 | v1.2.16 | 管理页 idj 卡片 + 导入/启停/删除 UI；首屏有界等待；详情单飞；孤儿脚本清理；公开构建剥离 `IDJ` |
 | v1.2.17 | 订阅导入 6 路并发 + 后台线程执行（42 插件 185s → 48s）；宽捕获收窄 |
 | v1.2.18 | 修复 `ext_import_idj` 的 `NameError: config`（导入必失败）；补接口级回归测试 |
-| v1.2.19 | 新增福利库 `ai_adult`（🤖AI成人短剧），合并 AI 成人短剧/漫剧等分类名 |
-| v1.2.26 | 修复 AI成人短剧“一直建库中”：福利父类子类继承 + building 状态 + 关键词大小写 + 恢复 WELFARE_CATS 全集 |
 | v1.2.27 | 修复父类继承复活黑名单类目 + libfilter AI 词表大小写导致的串库 |
 | v1.2.28 | Web “网络异常”根因（getData 本地拦截）+ 路由刷新补跑 + idj 脚本迁 state/导出内嵌 + dense 快照 + 子类同义归并 + 二级库 7 类白名单 + 福利预热/status + 测试顺序污染修复 |
 | v1.2.29 | 修复 TV/App 二级目录“加载失败”：Directory 卡不补 video_guid + 空墙 total 自洽 + cached_subcat 即时出墙/后台深翻 |
@@ -422,7 +420,6 @@ $h = (Get-FileHash -Algorithm SHA256 'fnstream-1.4.0.fpk').Hash
 - 「建库中…」不是进度，是前端对 `count==0` 的旧文案。现在只有 `catalog._refreshing=True` 才显示“建库中…”，
   扫描完成后仍 0 路由会显示“暂无可用分类”，代表**当前启用的源没有该类目**（不是 bug）。
 - 判断某福利库为何为空，先看源分类表：`GET {api_base}?ac=list`，确认是否存在：
-  `AI成人*`（ai_adult）、`日韩成人/日本无码`（jp_adult）、`国产专区/传媒名`（domestic）、`欧美无码`（europe_adult）。
 - 父类继承在 `catalog.resolve_leaf_cat()`；新增福利分类时同步 `_AI_ADULT_KW`/`WELFARE_CATS`/`CATALOG_GUIDS`/`vlibs.CATALOG_CAT_LABEL`/`libfilter._KNOWN_CATALOG_CATS`。
 - `ai_adult` guid 固定 `87fb57b7264f44867010a19fac71d9e4`（官方 1.2.19+ 同值），改它会让客户端旧库卡变孤儿。
 
