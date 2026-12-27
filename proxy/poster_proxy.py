@@ -191,12 +191,21 @@ _POSTER_POOL_KEEPALIVE_EXPIRY_S = 300.0
 
 
 def make_poster_client() -> httpx.AsyncClient:
-    """海报专用 AsyncClient（独立连接池，见上方常量说明）。"""
+    """海报专用 AsyncClient（独立连接池，见上方常量说明）。
+
+    池宽走统一池宽表 config.pool_limits("poster")（批C 优化6：
+    standard 32/32 与旧值等价，low 16/16、tiny 12/12 收紧，
+    tiny 不低于全局信号量 12 不成新瓶颈）；创建时定型。"""
+    try:
+        limits = cfgmod.pool_limits("poster")
+    except (AttributeError, TypeError, ValueError):
+        _log.debug("poster pool limits read failed", exc_info=True)
+        limits = {"max_connections": _POSTER_POOL_MAX_CONNECTIONS,
+                  "max_keepalive_connections": _POSTER_POOL_MAX_KEEPALIVE}
     return httpx.AsyncClient(
         timeout=httpx.Timeout(30), trust_env=False, follow_redirects=True,
         limits=httpx.Limits(
-            max_connections=_POSTER_POOL_MAX_CONNECTIONS,
-            max_keepalive_connections=_POSTER_POOL_MAX_KEEPALIVE,
+            **limits,
             keepalive_expiry=_POSTER_POOL_KEEPALIVE_EXPIRY_S))
 
 

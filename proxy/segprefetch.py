@@ -8,7 +8,7 @@
 - 顺序表带下一片自身的 dec/k/iv（本仓 IV 按 media_seq+序号逐片不同，
   不能拿当前片的解密参数解下一片——上游实现此点不适配）；
 - 键含 mg，防不同线路同 URL 串话；预取失败只记日志，不影响播放；
-- 开关 FNM_SEG_PREFETCH=0 关闭；缓存字节上限按 memguard 档位收紧。
+- 开关 FNM_SEG_PREFETCH=0 关闭；缓存字节上限走统一预算表。
 """
 from __future__ import annotations
 
@@ -46,10 +46,16 @@ def enabled() -> bool:
 
 
 def _cache_bytes_max() -> int:
+    # 批C（优化6）：统一预算表 seg_prefetch_cache_mb（standard 24MB
+    # 与旧 memguard normal 档等价，low 12MB / tiny 8MB 收紧）；
+    # FNM_SEG_CACHE_MB 环境覆盖保留（旧 memguard.budget 语义）。
+    env = os.environ.get("FNM_SEG_CACHE_MB", "").strip()
+    if env.isdigit() and int(env) > 0:
+        return int(env) * 1024 * 1024
     try:
-        import memguard
-        return int(memguard.budget("seg_cache_mb", 24)) * 1024 * 1024
-    except (ImportError, TypeError, ValueError):
+        import config as _cfg
+        return _cfg.cache_budget_bytes("seg_prefetch_cache_mb")
+    except (ImportError, AttributeError, TypeError, ValueError):
         _log.debug("seg cache budget failed", exc_info=True)
         return 24 * 1024 * 1024
 

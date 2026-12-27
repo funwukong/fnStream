@@ -103,7 +103,9 @@ def test_pan_family_load(tmp_path, monkeypatch, mod):
     assert mod._load() == {}
     monkeypatch.setattr(mod, "_STATE_PATH", str(tmp_path / "missing.json"))
     assert mod._load() == {}
-    monkeypatch.setattr(mod, "open", _raising_open, raising=False)
+    # 批D-9a：加载改走 statejson.read_json（损坏隔离），哨兵改注入该入口
+    import statejson
+    monkeypatch.setattr(statejson, "read_json", _raising_open)
     with pytest.raises(RuntimeError, match="sentinel-boom"):
         mod._load()
 
@@ -129,14 +131,9 @@ def test_drpy_read_remote_registry(tmp_path, monkeypatch):
     monkeypatch.setattr(drpy, "_SUB_REG", str(bad))
     assert drpy._read_remote_registry() == {}
 
-    class FakePath:
-        def __init__(self, *a, **k):
-            pass
-
-        def read_text(self, *a, **k):
-            raise RuntimeError("sentinel-boom")
-
-    monkeypatch.setattr(drpy, "Path", FakePath)
+    # 批D-9a：加载改走 statejson.read_json，哨兵改注入该入口
+    import statejson
+    monkeypatch.setattr(statejson, "read_json", _raising_open)
     with pytest.raises(RuntimeError, match="sentinel-boom"):
         drpy._read_remote_registry()
 
@@ -171,10 +168,11 @@ def test_xlib_load_posters_and_queue(tmp_path, monkeypatch):
     good = _write(tmp_path / "posters.json", '{"a": 1}')
     lib._load_posters()
     assert lib._posters == {"a": 1}
-    monkeypatch.setattr(xlib, "open", _raising_open, raising=False)
+    # 批D-9a：加载改走 statejson.read_json，哨兵改注入该入口
+    import statejson
+    monkeypatch.setattr(statejson, "read_json", _raising_open)
     with pytest.raises(RuntimeError, match="sentinel-boom"):
         lib._load_posters()
-    monkeypatch.setattr(xlib, "open", _raising_open, raising=False)
     with pytest.raises(RuntimeError, match="sentinel-boom"):
         lib._load_queue("c1")
 

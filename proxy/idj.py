@@ -74,21 +74,19 @@ def _migrate_legacy() -> None:
 
 def _read_registry() -> dict:
     _migrate_legacy()
-    try:
-        return json.loads(Path(_REG).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        _log.debug("_read_registry failed", exc_info=True)
-        return {}
+    data = statejson.read_json(_REG, {}, backup_fallback=True,
+                               want_dict=True)
+    return data if isinstance(data, dict) else {}
 
 
 def _write_registry(reg: dict) -> None:
     # 与降权 sidecar 共享目录，须 0644（见 statejson 盘点）
-    statejson.atomic_write_json(_REG, reg, indent=1,
+    statejson.atomic_write_json(_REG, reg, indent=1, backup=True,
                                 mode=statejson.MODE_SHARED)
 
 
-def _atomic_write_json(path: str, data) -> None:
-    statejson.atomic_write_json(path, data, indent=1,
+def _atomic_write_json(path: str, data, *, backup: bool = False) -> None:
+    statejson.atomic_write_json(path, data, indent=1, backup=backup,
                                 mode=statejson.MODE_SHARED)
 
 
@@ -102,11 +100,7 @@ def _health_path() -> str:
 
 def subscriptions() -> list[dict]:
     """已保存的订阅源（URL 导入时自动记录），供一键更新。"""
-    try:
-        data = json.loads(Path(_subs_path()).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        _log.debug("idj subscriptions read failed", exc_info=True)
-        return []
+    data = statejson.read_json(_subs_path(), {}, backup_fallback=True)
     rows = data.get("subscriptions") if isinstance(data, dict) else data
     return [dict(x) for x in rows if isinstance(x, dict) and x.get("url")] \
         if isinstance(rows, list) else []
@@ -137,7 +131,7 @@ def _record_subscription(url: str, *, name: str = "", result: dict | None = None
             row["last_errors"] = len(result.get("errors") or [])
             row["plugin_count"] = len(result.get("items") or [])
     try:
-        _atomic_write_json(_subs_path(), {"subscriptions": rows})
+        _atomic_write_json(_subs_path(), {"subscriptions": rows}, backup=True)
     except OSError:
         _log.debug("idj subscription record failed", exc_info=True)
 
@@ -149,7 +143,7 @@ def remove_subscription(url: str) -> bool:
     if len(kept) == len(rows):
         return False
     try:
-        _atomic_write_json(_subs_path(), {"subscriptions": kept})
+        _atomic_write_json(_subs_path(), {"subscriptions": kept}, backup=True)
     except OSError:
         _log.debug("idj subscription remove failed", exc_info=True)
         return False
@@ -161,12 +155,8 @@ def _read_health() -> dict:
     with _HEALTH_LOCK:
         if _HEALTH_CACHE is not None:
             return _HEALTH_CACHE
-        try:
-            data = json.loads(Path(_health_path()).read_text(encoding="utf-8"))
-            _HEALTH_CACHE = data if isinstance(data, dict) else {}
-        except (OSError, ValueError):
-            _log.debug("idj health read failed", exc_info=True)
-            _HEALTH_CACHE = {}
+        data = statejson.read_json(_health_path(), {}, want_dict=True)
+        _HEALTH_CACHE = data if isinstance(data, dict) else {}
         return _HEALTH_CACHE
 
 

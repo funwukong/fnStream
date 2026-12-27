@@ -402,12 +402,8 @@ class XiaoyaLibrary:
         return os.path.join(_state_dir(), "posters.json")
 
     def _load_posters(self) -> None:
-        try:
-            with open(self._poster_path, encoding="utf-8") as fh:
-                self._posters = json.load(fh) or {}
-        except (OSError, ValueError):
-            _log.debug("_load_posters failed", exc_info=True)
-            self._posters = {}
+        data = statejson.read_json(self._poster_path, {}, want_dict=True)
+        self._posters = data if isinstance(data, dict) else {}
 
     def save_poster(self, show_id: str, poster: str, overview: str = "") -> None:
         if not poster:
@@ -773,12 +769,8 @@ class XiaoyaLibrary:
         return os.path.join(_state_dir(), f"{cat_id}.queue.json")
 
     def _load_queue(self, cat_id: str) -> list[str]:
-        try:
-            with open(self._queue_path(cat_id), encoding="utf-8") as fh:
-                return json.load(fh)
-        except (OSError, ValueError):
-            _log.debug("_load_queue failed", exc_info=True)
-            return []
+        data = statejson.read_json(self._queue_path(cat_id), [])
+        return data if isinstance(data, list) else []
 
     def _save_queue(self, cat_id: str, q: list[str]) -> None:
         try:

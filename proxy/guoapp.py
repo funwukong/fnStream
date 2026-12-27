@@ -93,12 +93,9 @@ def _catalog_path() -> str:
 
 
 def _read_catalog() -> dict:
-    try:
-        data = json.loads(Path(_catalog_path()).read_text(encoding="utf-8"))
-        if isinstance(data, dict) and isinstance(data.get("subs"), dict):
-            return data
-    except (OSError, ValueError):
-        _log.debug("guoapp catalog read failed", exc_info=True)
+    data = statejson.read_json(_catalog_path(), {}, want_dict=True)
+    if isinstance(data, dict) and isinstance(data.get("subs"), dict):
+        return data
     return {"subs": {}}
 
 
@@ -298,13 +295,8 @@ def _catalog_health_path() -> str:
 
 def catalog_health() -> dict:
     """未安装模块检测结果（manifest 可达/延时/失败原因），落盘重启不丢。"""
-    try:
-        data = json.loads(Path(_catalog_health_path()).read_text(
-            encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        _log.debug("guoapp catalog health read failed", exc_info=True)
-        return {}
+    data = statejson.read_json(_catalog_health_path(), {}, want_dict=True)
+    return data if isinstance(data, dict) else {}
 
 
 def _save_catalog_health(rows: dict) -> None:

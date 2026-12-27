@@ -1266,7 +1266,24 @@ _ITEM_LIST_EMPTY_TTL_S = 12.0
 _ITEM_LIST_ERROR_TTL_S = 3.0
 _ITEM_LIST_REFRESH_FAIL_COOLDOWN_S = 45.0
 _ITEM_LIST_CACHE_MAX = 128
+# standard 档旧上限（回落值）；实际预算走统一预算表
+# item_list_cache_mb（批C 优化6：low 16MB / tiny 8MB 收紧）。
 _ITEM_LIST_CACHE_MAX_BYTES = 32 * 1024 * 1024
+
+
+def _item_list_cache_max_bytes() -> int:
+    try:
+        import config as _cfg
+        return _cfg.cache_budget_bytes("item_list_cache_mb")
+    except (ImportError, AttributeError, TypeError, ValueError):
+        _log.debug("item_list budget read failed", exc_info=True)
+        return _ITEM_LIST_CACHE_MAX_BYTES
+
+
+def _item_list_cache_bytes() -> int:
+    """当前占用字节（管理台内存状态展示用）。"""
+    return sum(len(v[1]) for v in list(_ITEM_LIST_CACHE.values())
+               if len(v) > 1 and isinstance(v[1], (bytes, bytearray)))
 # 条目形状 (ts, body, kind, status)；kind ∈ normal/empty/error。
 # 旧两元组 (ts, body) 读侧按 normal/200 兼容（memguard 只读 v[0]）。
 _ITEM_LIST_CACHE: dict = {}
@@ -1529,10 +1546,15 @@ def _item_list_ttl(kind: str) -> float:
 
 
 def _item_list_cache_put(key, body: bytes, kind: str, status: int):
+    # 重写同键先摘旧条目再入队尾：淘汰序按最近写入（LRU 近似），
+    # 切小档后下一次写入即按新预算淘汰最旧，不抖动新条目。
+    _ITEM_LIST_CACHE.pop(key, None)
     _ITEM_LIST_CACHE[key] = (time.monotonic(), body, kind, status)
-    while (len(_ITEM_LIST_CACHE) > _ITEM_LIST_CACHE_MAX
-           or sum(len(v[1]) for v in _ITEM_LIST_CACHE.values())
-           > _ITEM_LIST_CACHE_MAX_BYTES):
+    budget = _item_list_cache_max_bytes()
+    while len(_ITEM_LIST_CACHE) > 1 and (
+            len(_ITEM_LIST_CACHE) > _ITEM_LIST_CACHE_MAX
+            or sum(len(v[1]) for v in _ITEM_LIST_CACHE.values())
+            > budget):
         _ITEM_LIST_CACHE.pop(next(iter(_ITEM_LIST_CACHE)), None)
 
 
@@ -1564,7 +1586,7 @@ async def _item_list_leader(request, key, fut, refresh: bool = False):
         status = getattr(resp, "status_code", 0) or 0
         body = getattr(resp, "body", None)
         kind, cacheable = _item_list_classify(status, body)
-        if cacheable and len(body) <= _ITEM_LIST_CACHE_MAX_BYTES:
+        if cacheable and len(body) <= _item_list_cache_max_bytes():
             old = _ITEM_LIST_CACHE.get(key)
             old_normal = bool(old) and (len(old) < 3 or old[2] == "normal")
             if refresh and kind != "normal" and old_normal:

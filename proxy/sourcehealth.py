@@ -145,16 +145,11 @@ def _decayed(s: dict, level: str, now: float) -> tuple:
 
 
 def _load() -> dict:
-    try:
-        with open(_STATE_PATH, "r", encoding="utf-8") as f:
-            d = json.load(f)
-        if not isinstance(d, dict):
-            return {}
-        return {k: _ensure(v) for k, v in d.items()
-                if isinstance(v, dict)}
-    except (OSError, ValueError, TypeError, AttributeError):
-        _log.debug("_load failed", exc_info=True)
+    import statejson
+    d = statejson.read_json(_STATE_PATH, {}, want_dict=True)
+    if not isinstance(d, dict):
         return {}
+    return {k: _ensure(v) for k, v in d.items() if isinstance(v, dict)}
 
 
 _STATS: dict[str, dict] = _load()

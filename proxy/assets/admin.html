@@ -783,6 +783,7 @@ body.has-savebar .main{padding-bottom:128px}
           <span>启用飞流服务<span class="sub">关闭后影视请求由飞牛官方服务处理，管理页仍可用；重新开启会重载资源站路由与热门榜单。</span></span></label>
         <div class="hint" id="extensionEnabledMsg"></div>
         <div class="hint" id="migrationHint"></div>
+        <div class="hint" id="stateCorruptHint" style="color:#c0392b"></div>
       </div>
 
       <div class="card hero">
@@ -1587,14 +1588,15 @@ body.has-savebar .main{padding-bottom:128px}
       <!-- 内存缓存预算（v1.2.6）：档位 + 实时占用 -->
       <div class="card">
         <div class="card-title">🧠 内存缓存
-          <span class="hint" style="font-weight:400">默认自动档：总内存 ≤1.5GB 用低内存预算；改档立即生效，无需重启</span>
+          <span class="hint" style="font-weight:400">默认自动档：总内存 ≤1.1GB 极小、≤1.5GB 低内存预算；改档立即生效（连接池宽重启后生效）</span>
         </div>
         <div class="row" style="align-items:flex-end;gap:12px;flex-wrap:wrap">
           <label class="field" style="max-width:220px"><span>预算档位</span>
             <select id="cacheBudgetProfile" onchange="saveCacheBudget()">
               <option value="auto">自动（按总内存选档）</option>
-              <option value="standard">标准（128/64/64/64 MB）</option>
-              <option value="low">低内存（32/16/16/16 MB）</option>
+              <option value="standard">标准（合计 472 MB）</option>
+              <option value="low">低内存（合计 156 MB）</option>
+              <option value="tiny">极小内存（合计 84 MB）</option>
               <option value="custom">自定义</option>
             </select></label>
           <div class="muted" id="cacheRss" style="padding-bottom:6px">进程 RSS：-</div>
@@ -1982,6 +1984,8 @@ async function loadDblibs(){
         +'<span class="hint">'+l.count+' 条'+(cats?" · "+cats:"")+(l.file_ok?"":" · ⚠ 文件缺失")+(l.poster_notice?" · ⚠ "+esc(l.poster_notice):"")+'</span>'
         +'<label style="display:flex;gap:4px;align-items:center"><input type="checkbox" '+(l.enabled?"checked":"")+' onchange="toggleDblib(\''+l.id+'\',this.checked)"/>启用</label>'
         +'<label style="display:flex;gap:4px;align-items:center"><input type="checkbox" '+(l.adult?"checked":"")+' onchange="adultDblib(\''+l.id+'\',this.checked)"/>启用成人库显示</label>'
+        +'<label style="display:flex;gap:4px;align-items:center" title="勾上后播放地址直接给客户端，不经本机代理/去广告/竞速；http 明文或需 Referer 的源可能播不了"><input type="checkbox" '+(l.direct_play?"checked":"")+' onchange="directDblib(\''+l.id+'\',this.checked)"/>直连</label>'
+        +'<span class="hint">直连：地址直给客户端，不经代理/去广告/竞速；http/需Referer可能播不了</span>'
         +'<button class="small" onclick="renameDblib(\''+l.id+'\',\''+esc(l.name).replace(/'/g,"\\'")+'\')">改名</button>'
         +'<button class="small" onclick="removeDblib(\''+l.id+'\',\''+esc(l.name).replace(/'/g,"\\'")+'\')">删除</button>'
         +'</div>';}).join("");
@@ -2020,6 +2024,11 @@ async function adultDblib(id,adult){
   const j=await jpost("/v/api/ext/dblib/update",{id,adult});
   toast(j.code===0?(adult?"已启用成人库显示":"已取消成人库显示"):(j.msg||"保存失败"),j.code===0?"ok":"fail");
   loadDblibs(); loadLibs().then(renderLibrary);
+}
+async function directDblib(id,direct_play){
+  const j=await jpost("/v/api/ext/dblib/update",{id,direct_play});
+  toast(j.code===0?(direct_play?"已开启直连，播放地址直给客户端":"已关闭直连，恢复代理播放"):(j.msg||"保存失败"),j.code===0?"ok":"fail");
+  loadDblibs();
 }
 async function renameDblib(id,oldName){
   const name=prompt("库名",oldName); if(name===null||!name.trim())return;
@@ -4798,7 +4807,7 @@ async function clearCaches(targets){
   }else toast(r.msg||"清除失败","fail");
 }
 /* ---------- 内存缓存预算（v1.2.6） ---------- */
-const CACHE_LABELS={agg_cache_mb:"搜索结果聚合",playlist_cache_mb:"播放清单",hls_reg_cache_mb:"分片注册表",poster_cache_mb:"成功海报"};
+const CACHE_LABELS={agg_cache_mb:"搜索结果聚合",playlist_cache_mb:"播放清单",hls_reg_cache_mb:"分片注册表",poster_cache_mb:"成功海报",item_list_cache_mb:"列表短缓存",seg_tee_cache_mb:"首分片验活缓冲",chartbind_cache_mb:"榜单绑定",seg_prefetch_cache_mb:"分片预取",mediadb_list_cache_mb:"库列表卡片"};
 let CACHE_MEM=null;
 async function loadCacheMemory(){
   try{const r=await jget("/v/api/ext/cache/memory");if(r.code===0)CACHE_MEM=r.data;}catch(e){}
@@ -4814,7 +4823,7 @@ function renderCacheMemory(){
     const inp=$(k==="agg_cache_mb"?"aggCacheMb":k==="playlist_cache_mb"?"playlistCacheMb":k==="hls_reg_cache_mb"?"hlsRegCacheMb":"posterCacheMb");
     if(inp&&document.activeElement!==inp)inp.value=b[k]||"";
   });
-  const rows=["agg_cache_mb","playlist_cache_mb","hls_reg_cache_mb","poster_cache_mb"].map(k=>{
+  const rows=Object.keys(CACHE_LABELS).filter(k=>k in b).map(k=>{
     const used=+u[k]||0,bud=+b[k]||0;
     const pct=bud>0?Math.min(100,Math.round(used/bud*100)):0;
     return `<tr><td>${CACHE_LABELS[k]||k}</td><td>${used.toFixed(2)} MB</td><td>${bud} MB</td>
@@ -5137,6 +5146,8 @@ async function loadStatus(){
   const _migText=_mig.migrated?"已自动迁移旧版配置与记录，确认无误后可卸载旧版。":"";
   if($("migrationHint"))$("migrationHint").textContent=_migText;
   if($("aboutMigrationHint"))$("aboutMigrationHint").textContent=_migText;
+  const _corrupt=STATUS.state_corrupt_alerts||[];
+  if($("stateCorruptHint"))$("stateCorruptHint").textContent=_corrupt.length?("⚠ 状态文件损坏已隔离保留："+_corrupt.map(a=>a.file+" → "+a.quarantined+(a.recovered_from_backup?"（已从备份恢复）":"")).join("；")+"。原文件未删除，可在 state 目录找回。"):"";
   PRIO=STATUS.source_priority||{};
 }
 async function saveExtensionEnabled(){

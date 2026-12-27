@@ -1387,6 +1387,10 @@ async def media_range(mg: str, request: Request):
         if _raw:
             return RedirectResponse(_raw, status_code=302,
                                     headers={"Cache-Control": "no-store"})
+    # .db 直连勾选：App 原生播放器同样 302 原始地址，不进代理。
+    if _apply_dblib_direct(target):
+        return RedirectResponse(str(target["url"]), status_code=302,
+                                headers={"Cache-Control": "no-store"})
     # 同样【不在此同步解析】（会卡 App 起播、像点了没反应）：先瞬时 302 到对应代理，
     # 由 preset/main、direct 内部在播放加载阶段解析，并有双向 302 兜底。
     _wrapper, is_hls = _guess_wrapper(target)
@@ -1627,7 +1631,15 @@ async def play_play(request: Request):
     if target.get("zhibo"):
         import zhibo as _zb
         _zhibo_raw = _zb.direct_play_url(target)
-    if _zhibo_raw:
+    # .db 直连勾选：原始 m3u8/mp4 直给客户端，绕过 preset/HLS
+    # 代理/去广告/竞速/占位，也不预热；iOS 转封装同样不介入。
+    _dblib_raw = str(target.get("url") or "") \
+        if _apply_dblib_direct(target) else ""
+    if _dblib_raw:
+        play_link = _dblib_raw
+        wrapper = "HLS" if re.search(r"\.m3u8(\?|$)", _dblib_raw, re.I) \
+            else "MP4"
+    elif _zhibo_raw:
         play_link = _zhibo_raw
         wrapper = "HLS" if re.search(r"\.m3u8(\?|$)", _zhibo_raw, re.I) \
             else "MP4"
@@ -1718,6 +1730,10 @@ async def direct_proxy(mg: str, request: Request):
     # P0-3：已知在线标题但打不开任一归属库时直接 -6（403）。
     if _online_target_viewable(request, target, mg, _ctx=_viewer_ctx(request)) is False:
         return _denied_lib_response(status_code=403)
+    # .db 直连勾选：旧 direct 链接也 302 原始地址，不探活不换线。
+    if _apply_dblib_direct(target):
+        return RedirectResponse(str(target["url"]), status_code=302,
+                                headers={"Cache-Control": "no-store"})
     # 线路健康探测 + 自动换线（直链/小雅等非 HLS 线路）
     request.state._play_mg = mg
     if _autofail_on():
@@ -2309,6 +2325,31 @@ def _request_without_line(request: Request) -> Request:
         return request
 
 
+def _apply_dblib_direct(target: dict | None) -> bool:
+    """.db 库勾「直连」时给 target 打 client_direct（动态读配置）。
+
+    开关切换即时生效：不依赖 brief 里烘焙的标记，收藏/历史旧
+    brief 同样按当前源行判定。未勾选时零改动、旧路径不变。
+    """
+    if not target or not target.get("dblib"):
+        return False
+    if target.get("client_direct"):
+        return True
+    try:
+        from app import config, store  # noqa: E402 延迟导入防环
+        import dblib as _dblib
+        og = str(target.get("online_guid") or "")
+        brief = store.get_title_by_guid(og) if og else None
+        provider = store.provider_of(og) if og else ""
+        return _dblib.apply_direct_play(
+            target, config.all_sources(), brief=brief,
+            provider=provider)
+    except (ImportError, AttributeError, TypeError, ValueError,
+            KeyError):
+        _log.debug("dblib direct apply failed", exc_info=True)
+        return False
+
+
 def _pick_episode(mg: str, request: Request) -> dict | None:
     """选集目标 + 直播全局 UA 注入（线路自带 UA 不覆盖）。
 
@@ -2316,6 +2357,8 @@ def _pick_episode(mg: str, request: Request) -> dict | None:
     当前全局设置，覆盖改 UA 后未刷新的收藏/历史 brief。
     """
     target = _pick_episode_inner(mg, request)
+    if target is not None:
+        _apply_dblib_direct(target)
     if target is not None and target.get("zhibo"):
         import zhibo as _zb
         return _zb.inject_global_ua(target)
@@ -2487,7 +2530,8 @@ async def _await_pending_chart(mg: str) -> str:
     return ""
 
 
-def _seg_url(mg: str, absolute: str, qs: str = "") -> str:
+def _seg_url(mg: str, absolute: str, qs: str = "",
+             _blocked_cache: dict | None = None) -> str:
     from app import b64e  # noqa: E402 延迟导入：避免与 app.py 循环导入
     # SSRF 私网拦截（第 10 项）字面层：清单里的分片/密钥地址若是
     # 字面私网/回环/内网后缀/非 http(s)，不生成 /seg 代理地址
@@ -2495,9 +2539,25 @@ def _seg_url(mg: str, absolute: str, qs: str = "") -> str:
     # 结构完整、播放器不硬报错。域名解析到私网的 DNS 层判定在
     # /seg 回源入口做（seg_serve，见报告集成点）；局域网自建源
     # 走 netutil 白名单开关放行。
-    if _netutil.url_blocked_literal(absolute):
-        _log.warning("分片地址命中私网拦截 host=%s",
-                     urllib.parse.urlsplit(absolute).hostname)
+    # host 级判定缓存（批B-5a）：字面判定只取决于 scheme+netloc
+    # （含凭证/端口），同一清单构建内同 host 只判一次；缓存由
+    # 调用方按构建传入，不跨构建驻留，配置变更下次构建即生效。
+    if _blocked_cache is not None:
+        _parts = urllib.parse.urlsplit(absolute)
+        _key = (_parts.scheme.lower(), _parts.netloc.lower())
+        _blocked = _blocked_cache.get(_key)
+        if _blocked is None:
+            _blocked = _netutil.url_blocked_literal(absolute)
+            _blocked_cache[_key] = _blocked
+            if _blocked:
+                _log.warning("分片地址命中私网拦截 host=%s",
+                             _parts.hostname)
+    else:
+        _blocked = _netutil.url_blocked_literal(absolute)
+        if _blocked:
+            _log.warning("分片地址命中私网拦截 host=%s",
+                         urllib.parse.urlsplit(absolute).hostname)
+    if _blocked:
         return f"{ONLINE_PREFIX}/{mg}/_placeholder/placeholder.ts"
     suffix = f"&{qs}" if qs else ""
     return f"{ONLINE_PREFIX}/{mg}/seg?u={b64e(absolute)}{suffix}"

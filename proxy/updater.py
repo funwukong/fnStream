@@ -19,6 +19,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import threading
@@ -72,13 +73,38 @@ _STATE: dict = {
 }
 
 _ROOT = Path(__file__).resolve().parent.parent
-_STATE_FILE = Path("/tmp/fnstream-update/state.json")
+# 批D-8a：更新工作目录从可预测 /tmp/fnstream-update（不验属主/
+# 符号链接，脚本 chmod 755 后 root 执行，本地用户可预建符号链接
+# 劫持）迁到 state/update 私有目录 0700 + 属主/符号链接校验。
+_UPDATE_DIR = _ROOT / "state" / "update"
+_STATE_FILE = _UPDATE_DIR / "state.json"
+
+
+def _ensure_update_dir(base: Path | None = None) -> Path:
+    """确保更新私有目录：预建符号链接/异属主一律拒绝，权限收紧
+    0700。返回目录路径；不合规抛 RuntimeError 中止更新。"""
+    work = Path(base) if base is not None else _UPDATE_DIR
+    if work.is_symlink():
+        raise RuntimeError(f"更新目录是符号链接，拒绝使用: {work}")
+    work.mkdir(parents=True, exist_ok=True)
+    if work.is_symlink() or not work.is_dir():
+        raise RuntimeError(f"更新目录不合规，拒绝使用: {work}")
+    if hasattr(os, "geteuid"):
+        owner = work.stat().st_uid
+        if owner != os.geteuid():
+            raise RuntimeError(
+                f"更新目录属主异常（uid={owner}），拒绝使用: {work}")
+    try:
+        os.chmod(work, 0o700)
+    except OSError:
+        _log.debug("update dir chmod failed", exc_info=True)
+    return work
 
 
 def _persist() -> None:
     """把进度落盘：安装会重启服务，重启后管理页仍能读到“已完成/失败”。"""
     try:
-        _STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        _ensure_update_dir(_STATE_FILE.parent)
         snap = {k: _STATE.get(k) for k in (
             "last_check", "last_error", "info", "status", "progress",
             "installed_path", "updated_version", "finished_at")}
@@ -99,7 +125,7 @@ def _restore() -> None:
             if snap.get("status") in ("downloading", "installing"):
                 ok_ver = ""
                 try:
-                    _txt = Path("/tmp/fnstream-update/apply-result").read_text(
+                    _txt = (_UPDATE_DIR / "apply-result").read_text(
                         encoding="utf-8").strip()
                     if _txt.startswith("OK "):
                         ok_ver = _txt[3:].strip()
@@ -113,7 +139,7 @@ def _restore() -> None:
                 else:
                     snap["status"] = "error"
                     snap["progress"] = ("安装被中断：重启后仍停留在下载/安装中，"
-                                        "请检查 /tmp/fnstream-update/apply.log")
+                                        "请检查 state/update/apply.log")
                     snap["last_error"] = (snap.get("last_error")
                                           or "安装中断，未确认完成")
                     snap["finished_at"] = time.time()
@@ -445,12 +471,21 @@ def _download_with_fallbacks(url: str, dest: Path, total_hint: int = 0) -> None:
                     if resp.status_code != 200:
                         raise RuntimeError(f"HTTP {resp.status_code}")
                     total = int(resp.headers.get("content-length") or total_hint or 0)
+                    # 流式限长：fpk 正常数 MB，256MB 封顶防塞爆磁盘
+                    cap = max(total * 2, 32 << 20) if total else (256 << 20)
+                    cap = min(cap, 256 << 20)
                     got = 0
+                    if dest.is_symlink():
+                        raise RuntimeError("下载目标是符号链接，拒绝写入")
                     tmp = dest.with_suffix(dest.suffix + ".part")
+                    if tmp.is_symlink():
+                        tmp.unlink()
                     with tmp.open("wb") as f:
                         for chunk in resp.iter_bytes(1 << 20):
-                            f.write(chunk)
                             got += len(chunk)
+                            if got > cap:
+                                raise RuntimeError("安装包体积超限，已中止")
+                            f.write(chunk)
                             if total:
                                 pct = got * 100 // total
                                 with _LOCK:
@@ -482,9 +517,15 @@ def _get_text_with_fallbacks(url: str) -> str:
             if proxy:
                 kwargs["proxy"] = proxy
             with httpx.Client(**kwargs) as cli:
-                r = cli.get(url)
-                r.raise_for_status()
-                return r.text
+                with cli.stream("GET", url) as r:
+                    r.raise_for_status()
+                    chunks, got = [], 0
+                    for chunk in r.iter_bytes(64 * 1024):
+                        got += len(chunk)
+                        if got > 64 * 1024:
+                            raise RuntimeError("校验文件体积超限")
+                        chunks.append(chunk)
+                    return b"".join(chunks).decode("utf-8", "replace")
         except Exception as exc:  # noqa: BLE001
             _log.debug("_get_text_with_fallbacks failed", exc_info=True)
             last_err = str(exc)
@@ -498,79 +539,158 @@ def _live_root() -> Path:
 
 
 def _write_upgrade_script(pkg: Path, target_version: str) -> Path:
-    """生成独立热替换脚本。由 systemd-run 瞬态单元以 root 执行。"""
+    """生成独立热替换脚本。由 systemd-run 瞬态单元以 root 执行。
+
+    批D-8a 加固：工作目录 state/update（0700+属主/符号链接校验，
+    脚本 0700）；tar 解包成员过滤（拒绝 ../、绝对路径、链接逃逸、
+    设备文件）；健康探活到 HTTP 层（UDS /_ext/healthz）；回滚连
+    state 一起还原。rsync 评估后仍不加 --delete：ROOT 内有用户
+    自导入资产与本地文件，--delete 一旦排除表漏一项即删用户数据，
+    而旧版残留文件不被新代码引用、危害低；收益不抵风险，维持
+    叠加覆盖 + pycache 清理。
+    """
     # tag 白名单二次校验（P1-A13）：target_version 拼进 shell 脚本，
     # 不合规范的版本号直接拒绝，不生成脚本。
     if not _is_valid_tag(target_version):
         raise ValueError(f"拒绝生成更新脚本：版本号不合规范: {target_version!r}")
     root = _live_root()
-    work = Path("/tmp/fnstream-update")
+    work = _ensure_update_dir()
     script = work / "apply-update.sh"
+    if script.is_symlink():
+        raise RuntimeError("更新脚本路径是符号链接，拒绝写入")
     marker = work / "apply-result"
     extract = work / ("extract-" + target_version.replace(".", "_"))
-    pkg_q = str(pkg)
-    extract_q = str(extract)
-    root_q = str(root)
-    marker_q = str(marker)
     body = f"""#!/usr/bin/env bash
 # 飞流 fnStream 自更新热替换（瞬态系统单元执行，与 fpk upgrade 生命周期等价）。
 set -uo pipefail
-exec >/tmp/fnstream-update/apply.log 2>&1
+WORK={shlex.quote(str(work))}
+exec >"$WORK/apply.log" 2>&1
 echo "[upd] start $(date -Is) target={target_version}"
-PKG={pkg_q!r}; EXTRACT={extract_q!r}; ROOT={root_q!r}; MARK={marker_q!r}
+PKG={shlex.quote(str(pkg))}; EXTRACT={shlex.quote(str(extract))}; ROOT={shlex.quote(str(root))}; MARK={shlex.quote(str(marker))}
 fail(){{ echo "[upd] FAIL: $*"; echo "FAIL $*" > "$MARK"; exit 1; }}
+# 私有目录复核：符号链接/属主非 root/权限过宽一律中止（root 执行前最后一道）
+[ -L "$WORK" ] && fail "更新目录是符号链接，拒绝执行"
+[ "$(stat -c %u "$WORK" 2>/dev/null)" = "0" ] || fail "更新目录属主异常，拒绝执行"
+chmod 700 "$WORK" || fail "更新目录权限收紧失败"
+PYBIN="$ROOT/.venv/bin/python"; [ -x "$PYBIN" ] || PYBIN=python3
+# tar 安全解包：成员路径过滤，拒绝 ../、绝对路径、符号/硬链接逃逸、设备/FIFO
+safe_extract(){{
+  "$PYBIN" - "$1" "$2" <<'PYEOF'
+import os, sys, tarfile
+src, dest = sys.argv[1], os.path.realpath(sys.argv[2])
+os.makedirs(dest, exist_ok=True)
+with tarfile.open(src, "r:*") as tf:
+    members = tf.getmembers()
+    for m in members:
+        name = m.name
+        if name.startswith("/") or name.startswith("\\\\"):
+            sys.exit(f"拒绝绝对路径成员: {{name}}")
+        parts = [p for p in name.replace("\\\\", "/").split("/") if p not in ("", ".")]
+        if ".." in parts:
+            sys.exit(f"拒绝路径穿越成员: {{name}}")
+        target = os.path.realpath(os.path.join(dest, *parts)) if parts else dest
+        if target != dest and not target.startswith(dest + os.sep):
+            sys.exit(f"拒绝逃逸成员: {{name}}")
+        if m.islnk() or m.issym():
+            link = m.linkname or ""
+            if os.path.isabs(link):
+                sys.exit(f"拒绝绝对链接成员: {{name}} -> {{link}}")
+            lt = os.path.realpath(os.path.join(os.path.dirname(target), link))
+            if lt != dest and not lt.startswith(dest + os.sep):
+                sys.exit(f"拒绝链接逃逸成员: {{name}} -> {{link}}")
+        if m.isdev() or m.isfifo():
+            sys.exit(f"拒绝设备/FIFO 成员: {{name}}")
+    try:
+        tf.extractall(dest, members=members, filter="data")
+    except TypeError:
+        tf.extractall(dest, members=members)
+PYEOF
+}}
+health_ok(){{
+  # HTTP 层探活：接管 socket 上 GET /_ext/healthz 须 200 且自报 fnstream
+  "$PYBIN" - <<'PYEOF'
+import socket, sys
+try:
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(3)
+    s.connect("/var/run/trim_media.sock")
+    s.sendall(b"GET /_ext/healthz HTTP/1.0\\r\\nHost: x\\r\\n\\r\\n")
+    data = s.recv(8192).decode("utf-8", "replace")
+    s.close()
+except OSError:
+    sys.exit(1)
+sys.exit(0 if (" 200" in data.splitlines()[0] and "fnstream" in data) else 1)
+PYEOF
+}}
+wait_healthy(){{
+  # 大库加载可达数十秒：最多等 120s，is-active 与 HTTP 双确认
+  local i
+  for i in $(seq 1 60); do
+    if systemctl is-active --quiet fnstream.service && health_ok; then
+      return 0
+    fi
+    sleep 2
+  done
+  return 1
+}}
 rm -rf "$EXTRACT"; mkdir -p "$EXTRACT"
 # fpk 外层为 tar.gz，内层 app.tgz 内是 repo/
-tar xzf "$PKG" -C "$EXTRACT" app.tgz || fail "解开 fpk 失败"
-tar xzf "$EXTRACT/app.tgz" -C "$EXTRACT" || fail "解开 app.tgz 失败"
+safe_extract "$PKG" "$EXTRACT" || fail "解开 fpk 失败（或成员不合规）"
+[ -f "$EXTRACT/app.tgz" ] || fail "fpk 内缺少 app.tgz"
+safe_extract "$EXTRACT/app.tgz" "$EXTRACT" || fail "解开 app.tgz 失败（或成员不合规）"
 [ -f "$EXTRACT/repo/deploy/install.sh" ] || fail "包内缺少 repo/deploy/install.sh"
 [ -f "$EXTRACT/repo/VERSION" ] || fail "包内缺少 VERSION"
 NEWVER="$(cat "$EXTRACT/repo/VERSION" 2>/dev/null | tr -d '[:space:]')"
 echo "[upd] new version=$NEWVER"
-# P0-5：先备份整份代码（与 rsync 同一套排除口径），覆盖失败时整体回滚。
-# /tmp 剩余空间不足 200MB 时直接失败，不停服、不动代码。
-FREE_MB="$(df -Pm /tmp 2>/dev/null | tail -1 | awk '{{print $4}}')"
-if [ -n "$FREE_MB" ] && [ "$FREE_MB" -lt 200 ]; then fail "磁盘空间不足（/tmp 剩余 ${{FREE_MB}}MB，需 200MB），已中止，未动代码"; fi
-CODEBK=/tmp/fnstream-update/code-backup.tar.gz
+# 先备份整份代码（与 rsync 同一套排除口径），覆盖失败时整体回滚。
+FREE_MB="$(df -Pm "$WORK" 2>/dev/null | tail -1 | awk '{{print $4}}')"
+if [ -n "$FREE_MB" ] && [ "$FREE_MB" -lt 200 ]; then fail "磁盘空间不足（剩余 ${{FREE_MB}}MB，需 200MB），已中止，未动代码"; fi
+CODEBK="$WORK/code-backup.tar.gz"
 rm -f "$CODEBK"
-tar --exclude='.venv' --exclude='state' --exclude='__pycache__' --exclude='*.pyc' \
-    --exclude='proxy/assets/spiders' --exclude='proxy/assets/catvod' \
-    --exclude='proxy/assets/drpy' --exclude='*local.json' \
+tar --exclude='.venv' --exclude='state' --exclude='__pycache__' --exclude='*.pyc' \\
+    --exclude='proxy/assets/spiders' --exclude='proxy/assets/catvod' \\
+    --exclude='proxy/assets/drpy' --exclude='*local.json' \\
     -czf "$CODEBK" -C "$ROOT" . || fail "备份代码失败"
 tar -tzf "$CODEBK" >/dev/null || fail "代码备份损坏"
 echo "[upd] code backup done: $CODEBK"
-# 覆盖后失败时的回滚：停服→还原代码备份→重新渲染并重启旧版。
-restore_code(){{
-  echo "[upd] rolling back code from $CODEBK"
+BK="$WORK/state-backup.tar.gz"
+LOCALBK="$WORK/localjson-backup.tar.gz"
+# 覆盖后失败时的回滚：停服→还原代码+state→重新渲染并重启旧版+HTTP 探活。
+restore_all(){{
+  echo "[upd] rolling back code+state from $CODEBK"
   [ -f "$CODEBK" ] || {{ echo "[upd] WARN: no code backup, cannot roll back"; return 1; }}
   systemctl stop fnstream.service || true
-  tar xzf "$CODEBK" -C "$ROOT" || {{ echo "[upd] rollback extract failed"; return 1; }}
+  safe_extract "$CODEBK" "$ROOT" || {{ echo "[upd] rollback code extract failed"; return 1; }}
+  # state 一起还原（批D-8a：此前只还原代码，新版迁移过的 state 留给旧版读）
+  if [ -f "$BK" ]; then
+    safe_extract "$BK" "$ROOT" || echo "[upd] WARN: rollback state extract failed"
+  fi
+  if [ -f "$LOCALBK" ]; then
+    safe_extract "$LOCALBK" "$ROOT" || echo "[upd] WARN: rollback localjson extract failed"
+  fi
   find "$ROOT/proxy" -name '__pycache__' -type d -prune -exec rm -rf {{}} + 2>/dev/null || true
   bash "$ROOT/deploy/install.sh" || {{ echo "[upd] rollback restart failed"; return 1; }}
-  sleep 3
-  systemctl is-active --quiet fnstream.service
+  wait_healthy
 }}
 fail_after_replace(){{
-  restore_code || echo "[upd] WARN: rollback failed, manual reinstall required"
+  restore_all || echo "[upd] WARN: rollback failed, manual reinstall required"
   fail "$*"
 }}
-# 备份运行态：state 和 DRPY 本地配置；已移除的 Jar 资产不再保留。
-BK=/tmp/fnstream-update/state-backup.tar.gz
-rm -f "$BK" /tmp/fnstream-update/localjson-backup.tar.gz
+# 备份运行态：state（不含 state/update 本身，防递归与覆盖在跑脚本）和 DRPY 本地配置。
+rm -f "$BK" "$LOCALBK"
 TARARGS=()
 [ -d "$ROOT/state" ] && TARARGS+=(state)
 [ -d "$ROOT/proxy/assets/drpy" ] && TARARGS+=(proxy/assets/drpy)
 if [ "${{#TARARGS[@]}}" -gt 0 ]; then
-  tar --ignore-failed-read -czf "$BK" -C "$ROOT" "${{TARARGS[@]}}" || true
+  tar --ignore-failed-read --exclude='state/update' -czf "$BK" -C "$ROOT" "${{TARARGS[@]}}" || true
 fi
-( cd "$ROOT" 2>/dev/null && find proxy -name '*local.json' -type f 2>/dev/null \
-  | tar --ignore-failed-read -czf /tmp/fnstream-update/localjson-backup.tar.gz -T - ) || true
+( cd "$ROOT" 2>/dev/null && find proxy -name '*local.json' -type f 2>/dev/null \\
+  | tar --ignore-failed-read -czf "$LOCALBK" -T - ) || true
 # 停服（supervise 自动还原官方 socket）
 systemctl stop fnstream.service || true
 sleep 2
-# 覆盖代码：绝不使用 --delete（避免删掉用户自导入源/jar）。仅把包内文件叠加
-# 覆盖到 ROOT，并显式排除全部用户运行数据；这些目录 live 上有用户文件、包里
-# 只有 .gitkeep 占位，叠加不会触碰它们。
+# 覆盖代码：绝不使用 --delete（评估结论见 _write_upgrade_script 注释：
+# 误删用户资产风险 > 残留文件危害）。仅叠加覆盖并排除用户运行数据。
 RSYNC_EX=(
   --exclude='.venv/' --exclude='state/' --exclude='__pycache__/'
   --exclude='*.pyc' --exclude='proxy/assets/spiders/'
@@ -580,31 +700,30 @@ RSYNC_EX=(
 if command -v rsync >/dev/null 2>&1; then
   rsync -a "${{RSYNC_EX[@]}}" "$EXTRACT/repo/" "$ROOT/" || fail "rsync 覆盖代码失败"
 else
-  ( cd "$EXTRACT/repo" && tar --exclude='.venv' --exclude='state' \
-      --exclude='__pycache__' --exclude='*.pyc' \
-      --exclude='proxy/assets/spiders' \
-      --exclude='proxy/assets/catvod' --exclude='proxy/assets/drpy' \
-      --exclude='*local.json' -cf - . ) | ( cd "$ROOT" && tar -xf - ) \
-      || fail "tar 覆盖代码失败"
+  # 无 rsync 时用安全解包叠加：先按排除口径打包再过滤解包到 ROOT
+  ( cd "$EXTRACT/repo" && tar --exclude='.venv' --exclude='state' \\
+      --exclude='__pycache__' --exclude='*.pyc' \\
+      --exclude='proxy/assets/spiders' \\
+      --exclude='proxy/assets/catvod' --exclude='proxy/assets/drpy' \\
+      --exclude='*local.json' -czf "$WORK/overlay.tar.gz" . ) \\
+    && safe_extract "$WORK/overlay.tar.gz" "$ROOT" \\
+    || fail "tar 覆盖代码失败"
 fi
 # 恢复运行态（state / 本地资产 / local.json）
-[ -f "$BK" ] && tar xzf "$BK" -C "$ROOT" || true
-[ -f /tmp/fnstream-update/localjson-backup.tar.gz ] && tar xzf /tmp/fnstream-update/localjson-backup.tar.gz -C "$ROOT" || true
-# 仅清理字节码缓存（不碰任何数据文件）
+[ -f "$BK" ] && safe_extract "$BK" "$ROOT" || true
+[ -f "$LOCALBK" ] && safe_extract "$LOCALBK" "$ROOT" || true
 find "$ROOT/proxy" -name '__pycache__' -type d -prune -exec rm -rf {{}} + 2>/dev/null || true
 echo "[upd] code replaced; installed VERSION=$(cat "$ROOT/VERSION" 2>/dev/null)"
-# 渲染 systemd 单元并重启（install.sh 内部会 daemon-reload/enable/restart）
 bash "$ROOT/deploy/install.sh" || fail_after_replace "install.sh 启动失败"
-sleep 3
-if systemctl is-active --quiet fnstream.service; then
-  echo "[upd] OK service active; VERSION=$(cat "$ROOT/VERSION")"
+if wait_healthy; then
+  echo "[upd] OK service healthy (HTTP); VERSION=$(cat "$ROOT/VERSION")"
   echo "OK $NEWVER" > "$MARK"
 else
-  fail_after_replace "服务未正常启动"
+  fail_after_replace "服务未通过 HTTP 健康探活"
 fi
 """
     script.write_text(body, encoding="utf-8")
-    script.chmod(0o755)
+    script.chmod(0o700)
     return script
 
 
@@ -613,7 +732,7 @@ def _launch_transient_updater(pkg: Path, target_version: str) -> None:
     script = _write_upgrade_script(pkg, target_version)
     # 先清结果标记
     try:
-        (Path("/tmp/fnstream-update") / "apply-result").unlink(missing_ok=True)
+        (_ensure_update_dir() / "apply-result").unlink(missing_ok=True)
     except Exception:  # noqa: BLE001
         _log.debug("_launch_transient_updater failed", exc_info=True)
         pass
@@ -633,10 +752,9 @@ def _launch_transient_updater(pkg: Path, target_version: str) -> None:
 
 
 def _blocking_install(info: dict, binp: str) -> None:
-    tmp_dir = Path("/tmp/fnstream-update")
     try:
-        tmp_dir.mkdir(parents=True, exist_ok=True)
-        pkg_name = info["asset_name"] or "fnstream.fpk"
+        tmp_dir = _ensure_update_dir()
+        pkg_name = Path(info["asset_name"] or "fnstream.fpk").name
         pkg_path = tmp_dir / pkg_name
 
         with _LOCK:

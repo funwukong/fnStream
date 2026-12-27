@@ -17,6 +17,10 @@ def mode(target: dict | None) -> str:
         return "none"
     if target.get("idj"):
         return "idj"
+    if target.get("client_direct"):
+        # 客户端直连优先于 dblib/zhibo 的代理判定：.db 库勾「直连」
+        # 后原始地址直给客户端，不经 preset/HLS 代理/去广告/竞速。
+        return "client_direct"
     if target.get("dblib"):
         # 本地 .db 直链：m3u8 走 HLS 代理（preset/去广告），其余直链代理。
         return "hls" if target.get("m3u8") else "direct"
@@ -31,8 +35,6 @@ def mode(target: dict | None) -> str:
         return "resolve"
     if target.get("m3u8"):
         return "hls"
-    if target.get("client_direct"):
-        return "client_direct"
     if target.get("direct") or target.get("url"):
         return "direct"
     return "none"
@@ -50,6 +52,8 @@ def is_slow_line(target: dict | None) -> bool:
     """Whether the target should use the slow-line placeholder budget."""
     if not isinstance(target, dict):
         return False
+    if target.get("client_direct"):
+        return False  # 直连不解析、不占位、不走慢线预算
     if needs_special_resolution(target):
         return True
     line = str(target.get("line") or "")

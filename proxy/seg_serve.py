@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 import time
 import urllib.parse
@@ -17,7 +18,7 @@ import httpx
 import linepredict
 import segprefetch
 from fnlog import get_logger
-from line_state import (_episode_key, _remember_ep_bitrate, _mark_line_bad, _mid_switch_note_fail,
+from line_state import (_episode_key, _line_speed, _remember_ep_bitrate, _mark_line_bad, _mid_switch_note_fail,
                         _mid_switch_note_ok, _remember_speed)
 from playlist_build import _dduo_strip_referer, _playlist_cache_key
 from playlist_cache import _hls_reg_get, _playlist_cache_drop
@@ -36,6 +37,62 @@ _FETCH_TOTAL_BUDGET = 60.0
 # 播放器早在这之前就超时重拉，长预算只是把死线占着连接池和事件循环。
 # （main 5989c7e 移植；常量与 _FETCH_TOTAL_BUDGET 同住本模块，play_routes 消费）
 _FETCH_TOTAL_BUDGET_FAST = 25.0
+
+
+def _env_float(name: str, default: float, lo: float, hi: float) -> float:
+    try:
+        return max(lo, min(hi, float(os.environ.get(name, "") or default)))
+    except ValueError:
+        _log.debug("env float parse failed %s", name, exc_info=True)
+        return default
+
+
+# 分片卡顿看门狗（批B-4a）：旧流式 read 超时 90s、无无进展截止，
+# 源站假死恢复最长 150s 级（90s 流式 + 60s 整段重试），且卡死片
+# 不记慢样本、静默换线学不到。现首字节截止 + 无进展 abort，阈值
+# 保守防误杀慢线：实测慢源 10~250KB/s、16KB 块间隔 0.06~1.6s，
+# 默认首字节 15s / 无进展 20s 留了十倍余量；已知吞吐更低时按
+# 块间隔×10 自适应放宽（上限 60s）。env 可调：
+# FNM_SEG_FIRST_BYTE_TIMEOUT / FNM_SEG_STALL_TIMEOUT。
+_SEG_FIRST_BYTE_TIMEOUT = _env_float(
+    "FNM_SEG_FIRST_BYTE_TIMEOUT", 15.0, 1.0, 90.0)
+_SEG_STALL_TIMEOUT = _env_float("FNM_SEG_STALL_TIMEOUT", 20.0, 1.0, 90.0)
+_SEG_CHUNK_KB = 16.0
+
+
+def _seg_stall_budget(picked: dict | None, base: float) -> float:
+    """无进展/首字节预算：已知吞吐时按 16KB 块间隔×10 放宽，
+    不低于 base、不高于 60s。无吞吐数据用 base（保守默认值）。"""
+    speed = _line_speed(picked or {})
+    if speed and speed > 0:
+        return min(60.0, max(base, _SEG_CHUNK_KB / speed * 10.0))
+    return base
+
+
+def _seg_dur_for(request, src_url: str) -> float:
+    """按请求路径 mg 查该分片 EXTINF；request 缺失/形态异常回 0。"""
+    try:
+        _parts = [x for x in request.url.path.split("/") if x]
+        _mg = _parts[-2] if len(_parts) >= 2 and _parts[-1] == "seg" else ""
+        return _SEG_DUR.get((_mg, src_url), 0.0)
+    except (AttributeError, TypeError, IndexError):
+        return 0.0
+
+
+def _record_stall_sample(request, picked, src_url: str, dt: float,
+                         allow: bool = True) -> None:
+    """卡死 abort 记慢样本供静默换线学习（dt=已等待秒数，
+    dur=EXTINF，未知为 0 走参考片长口径）。"""
+    try:
+        if not allow or not picked or not picked.get("line") or dt <= 0:
+            return
+        _dur = _seg_dur_for(request, src_url)
+        linepredict.record_seg(
+            picked.get("online_guid", ""),
+            int(picked.get("index", 0) or 0),
+            picked["line"], dt, dur=_dur)
+    except (AttributeError, TypeError, ValueError, ZeroDivisionError):
+        _log.debug("stall sample record failed", exc_info=True)
 
 
 def _err_response(body: str, status: int, code: str,
@@ -94,10 +151,26 @@ async def _try_stream_segment(request: Request, src_url: str, fwd: dict,
     # 首块失败已回退整段路径 tries=4 带退避重试，流式内再重试只会
     # 重复回源并延迟坏线记忆，首字节前也无收益。
     it = rs.aiter_raw(chunk_size=16 * 1024)
+    _first_t0 = time.monotonic()
     try:
-        first = await it.__anext__()
+        first = await asyncio.wait_for(
+            it.__anext__(),
+            timeout=_seg_stall_budget(picked, _SEG_FIRST_BYTE_TIMEOUT))
     except StopAsyncIteration:
         first = b""
+    except TimeoutError:
+        # 首字节截止：记慢样本后回退整段路径（正常慢源首字节远
+        # 低于阈值，不受影响；假死源不再干等 90s read 超时）。
+        _dt = time.monotonic() - _first_t0
+        _log.info("seg first-byte stall abort: line=%s host=%s dt=%.1fs",
+                  (picked or {}).get("line"),
+                  urllib.parse.urlsplit(src_url).netloc, _dt)
+        _record_stall_sample(
+            request, picked, src_url, _dt,
+            allow=not (picked and picked.get("line")
+                       and _is_pansou_line_name(picked["line"])))
+        await rs.aclose()
+        return None
     except Exception:  # noqa: BLE001
         _log.debug("_try_stream_segment failed", exc_info=True)
         await rs.aclose()
@@ -155,6 +228,8 @@ async def _try_stream_segment(request: Request, src_url: str, fwd: dict,
         t0 = time.time()
         _pump_t0[0] = t0
         completed = False
+        stalled = False
+        _stall_budget = _seg_stall_budget(picked, _SEG_STALL_TIMEOUT)
         try:
             if first:
                 nbytes += len(first)
@@ -162,7 +237,24 @@ async def _try_stream_segment(request: Request, src_url: str, fwd: dict,
                     _tee_buf += first
                 _maybe_kick(nbytes, _total_len)
                 yield first
-            async for chunk in it:
+            while True:
+                try:
+                    chunk = await asyncio.wait_for(
+                        it.__anext__(), timeout=_stall_budget)
+                except StopAsyncIteration:
+                    break
+                except TimeoutError:
+                    # 无进展 abort：截断本片响应，播放器重试/换线；
+                    # 慢样本在 finally 记录。正常慢源块间隔远低于
+                    # 预算（见 _seg_stall_budget），成功路径不变。
+                    stalled = True
+                    _log.info(
+                        "seg stall abort: line=%s host=%s bytes=%s "
+                        "dt=%.1fs budget=%.1fs",
+                        (picked or {}).get("line"),
+                        urllib.parse.urlsplit(src_url).netloc,
+                        nbytes, time.time() - t0, _stall_budget)
+                    break
                 nbytes += len(chunk)
                 if _tee_buf is not None:
                     if len(_tee_buf) + len(chunk) <= 8 * 1024 * 1024:
@@ -171,8 +263,9 @@ async def _try_stream_segment(request: Request, src_url: str, fwd: dict,
                         _tee_buf = None  # 超大片放弃入缓存
                 _maybe_kick(nbytes, _total_len)
                 yield chunk
-            completed = True
-            _maybe_kick(nbytes, _total_len, force=True)
+            completed = not stalled
+            if completed:
+                _maybe_kick(nbytes, _total_len, force=True)
         finally:
             # 边下边播的同时把这条线的真实吞吐记下来（零额外流量）
             try:
@@ -204,21 +297,29 @@ async def _try_stream_segment(request: Request, src_url: str, fwd: dict,
                         _br2 = nbytes / 1024.0 / _dur2 if _dur2 > 0 else 0.0
                         _log.info("seg slow: line=%s host=%s bytes=%s "
                                   "dt=%.1fs KB/s=%.0f dur=%.1fs "
-                                  "bitrateKB/s=%.0f ratio=%.2f",
+                                  "bitrateKB/s=%.0f ratio=%.2f "
+                                  "ratio_dt_dur=%.2f",
                                   (picked or {}).get("line"),
                                   urllib.parse.urlsplit(src_url).netloc,
                                   nbytes, dt, _sp2, _dur2, _br2,
-                                  _sp2 / _br2 if _br2 > 0 else 0.0)
+                                  _sp2 / _br2 if _br2 > 0 else 0.0,
+                                  dt / _dur2 if _dur2 > 0 else 0.0)
                     # （抄上游 v1.1.0 app.py:7404：PanSou 手动线不计入线路测速统计。）
                     if picked and picked.get("line") and nbytes and dt > 0 \
                             and not _is_pansou_line_name(picked["line"]):
                         linepredict.record_seg(
                             picked.get("online_guid", ""),
                             int(picked.get("index", 0) or 0),
-                            picked["line"], dt)
+                            picked["line"], dt,
+                            dur=_seg_dur_for(request, src_url))
                 except Exception:
                     _log.debug("pump record_seg failed", exc_info=True)
                     pass
+            if stalled:
+                _record_stall_sample(
+                    request, picked, src_url, time.time() - t0,
+                    allow=not (picked and picked.get("line")
+                               and _is_pansou_line_name(picked["line"])))
             if _tee_mg:
                 try:
                     if completed and _tee_buf:
@@ -679,7 +780,8 @@ async def _hls_seg_inner(mg: str, request: Request):
             linepredict.record_seg(
                 picked.get("online_guid", ""),
                 int(picked.get("index", 0) or 0),
-                picked["line"], time.time() - _seg_t0)
+                picked["line"], time.time() - _seg_t0,
+                dur=_SEG_DUR.get((mg, src_url), 0.0))
     except Exception:
         _log.debug("hls_seg record_seg failed", exc_info=True)
         pass

@@ -58,17 +58,15 @@ class PanError(RuntimeError):
 
 # --------------------------------------------------------------- 持久化
 def _load() -> dict:
-    try:
-        with open(_STATE_PATH, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        _log.debug("_load failed", exc_info=True)
-        return {}
+    # 登录态凭据：损坏隔离 + 回退 .bak（批D-9a）
+    data = statejson.read_json(_STATE_PATH, {}, backup_fallback=True,
+                               want_dict=True)
+    return data if isinstance(data, dict) else {}
 
 
 def _save(st: dict) -> None:
     # 含网盘凭据：0600 写前定权（此前 replace 后 chmod 有竞态窗口）
-    statejson.atomic_write_json(_STATE_PATH, st)
+    statejson.atomic_write_json(_STATE_PATH, st, backup=True)
 
 
 def qr_png(text: str, scale: int = 9) -> bytes:

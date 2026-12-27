@@ -306,10 +306,8 @@ def _save(force: bool = False) -> None:
 def _load_disk() -> bool:
     global _cache, _disk_loaded
     _disk_loaded = True
-    try:
-        j = json.loads(STATE.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        _log.debug("_load_disk failed", exc_info=True)
+    j = statejson.read_json(STATE, None, want_dict=True)
+    if j is None:
         return False
     if not isinstance(j, dict) or not isinstance(j.get("items"), dict):
         return False

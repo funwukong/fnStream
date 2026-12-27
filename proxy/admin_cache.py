@@ -126,10 +126,18 @@ async def ext_cache_status(request: Request):
 
 
 def _memory_cache_status() -> dict:
-    """四类内存缓存的实时占用/预算（管理页「内存缓存」卡）。"""
+    """九类内存缓存的实时占用/预算（管理页「内存缓存」卡）。
+
+    批C（优化6）：budgets_mb/usage 扩展 item_list/seg_tee/
+    chartbind/seg_prefetch/mediadb_list 五项（原四项字段不变，
+    向后兼容加字段）；profile 为配置原值，resolved_profile 为
+    auto 解析后的实际档位，pool_limits 为当前档位新建池池宽。"""
     out = {"profile": str(cfgmod.config.read("cache_budget_profile", "standard")
                           or "standard"),
-           "budgets_mb": {}, "usage": {}}
+           "resolved_profile": cfgmod.cache_budget_profile(),
+           "budgets_mb": {}, "usage": {},
+           "pool_limits": {name: cfgmod.pool_limits(name)
+                           for name in ("ext", "source", "poster")}}
     for k in cfgmod.CACHE_BUDGET_KEYS:
         out["budgets_mb"][k] = cfgmod.cache_budget_mb(k)
     try:
@@ -144,6 +152,29 @@ def _memory_cache_status() -> dict:
         import poster_proxy as _pp_bytes
         out["usage"]["poster_cache_mb"] = round(
             _pp_bytes._POSTER_OK_BYTES / (1024 * 1024), 2)
+        # 新五项占用：只读已加载模块（未加载即无缓存，不为展示
+        # 去导入拉起依赖链），单项失败不拖垮整卡。
+        import sys as _sys
+        _ir = _sys.modules.get("item_routes")
+        if _ir is not None:
+            out["usage"]["item_list_cache_mb"] = round(
+                _ir._item_list_cache_bytes() / (1024 * 1024), 2)
+        _probe = _sys.modules.get("probe")
+        if _probe is not None:
+            out["usage"]["seg_tee_cache_mb"] = round(
+                _probe._SEG_TEE_TOTAL_BYTES / (1024 * 1024), 2)
+        _cb = _sys.modules.get("chartbind")
+        if _cb is not None:
+            out["usage"]["chartbind_cache_mb"] = round(
+                _cb.bind_store.status()["bytes"] / (1024 * 1024), 2)
+        _sp = _sys.modules.get("segprefetch")
+        if _sp is not None:
+            out["usage"]["seg_prefetch_cache_mb"] = round(
+                _sp.info()["cached_bytes"] / (1024 * 1024), 2)
+        _ml = _sys.modules.get("mediadb_list")
+        if _ml is not None:
+            out["usage"]["mediadb_list_cache_mb"] = round(
+                _ml._mediadb_list_cache_bytes() / (1024 * 1024), 2)
     except Exception:
         _log.debug("_memory_cache_status failed", exc_info=True)
     # 进程 RSS（Linux）：给用户一个"整机现在吃了多少"的参照

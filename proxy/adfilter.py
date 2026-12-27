@@ -440,14 +440,8 @@ _LOCAL_RULES_CACHE: tuple | None = None
 
 def _load_rules_uncached() -> list[dict]:
     """从磁盘读本地规则（不做缓存）；异常语义与旧实现一致。"""
-    try:
-        if _RULES_FILE.exists():
-            r = json.loads(_RULES_FILE.read_text(encoding="utf-8"))
-            return r if isinstance(r, list) else []
-    except (OSError, ValueError):
-        _log.debug("_load_rules failed", exc_info=True)
-        pass
-    return []
+    r = statejson.read_json(_RULES_FILE, [])
+    return r if isinstance(r, list) else []
 
 
 def _load_rules() -> list[dict]:

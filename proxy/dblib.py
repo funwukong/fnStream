@@ -7,7 +7,9 @@
 浏览/分类/搜索直接查本地 SQLite（只读连接），条目映射成
 ``providers.OnlineTitle``，guid 走既有约定
 ``md5("on_<provider>_<vodid>")``（provider=源 id），播放线路是
-m3u8/mp4 直链 Episode，走既有 preset/代理/去广告链路，不直连。
+m3u8/mp4 直链 Episode，默认走既有 preset/代理/去广告链路；
+管理台勾「直连」（源行 direct_play）后播放地址直给客户端，
+绕过代理/去广告/竞速，开关播放时动态判定、即时生效。
 
 同名重传覆盖：源 id 由库名派生（``db-<md5(name)[:12]>``），同名
 重传命中同一源 id、原子替换文件，vod_id 不变的条目 guid 稳定，
@@ -35,6 +37,7 @@ import zipfile
 from pathlib import Path
 
 import poster_placeholder
+import statejson
 import providers
 from fnlog import get_logger
 
@@ -86,6 +89,45 @@ class DbLibError(ValueError):
 
 def is_dblib(src: dict | None) -> bool:
     return isinstance(src, dict) and str(src.get("kind") or "") == KIND
+
+
+def is_direct_play(src: dict | None) -> bool:
+    """该 .db 库是否勾了「直连」（默认关，存量源行无字段即关）。"""
+    return is_dblib(src) and bool(src.get("direct_play"))
+
+
+def apply_direct_play(target: dict | None, sources, *,
+                      brief: dict | None = None,
+                      provider: str = "") -> bool:
+    """播放时动态判定 .db 直连：命中则给 target 打 client_direct。
+
+    target 只带 dblib 集标记、不带源 id，源身份依次认：聚合线路名
+    前缀（<sid>::<线名>）、brief locator.source_id、标题 provider。
+    线路名命中某 dblib 源时以它为准（同名多库合并也不串开关）。
+    只认 http(s) 原始地址；未勾选/非 dblib 时不改 target。
+    Episode.direct 是「直链地址」语义，与本开关无关。
+    """
+    if not isinstance(target, dict) or not target.get("dblib"):
+        return False
+    url = str(target.get("url") or "")
+    if not url.startswith(("http://", "https://")):
+        return False
+    by_id = {str(s.get("id") or ""): s for s in sources or []
+             if is_dblib(s)}
+    if not by_id:
+        return False
+    line = str(target.get("line") or "")
+    prefix = line.split("::", 1)[0] if "::" in line else ""
+    src = by_id.get(prefix)
+    if src is None:
+        loc = (brief or {}).get("locator") or {}
+        sid = str(loc.get("source_id") or "") \
+            if loc.get("kind") == KIND else ""
+        src = by_id.get(sid) or by_id.get(str(provider or ""))
+    if src is None or not is_direct_play(src):
+        return False
+    target["client_direct"] = True
+    return True
 
 
 def state_dir() -> Path:
@@ -467,6 +509,32 @@ def invalidate(source_id: str) -> None:
         _INDEX_CACHE.pop(str(source_id or ""), None)
 
 
+def trim_memory(level: int = 1) -> dict:
+    """memguard 回调（批C 优化6）：全库索引常驻此前未注册裁剪，
+    大 .db 索引（entries+members）在小内存机上无压力释放路径。
+    level1 丢最旧一半索引（单库时丢该库，ceil 口径）、level2
+    索引+meta 全清；只摘缓存表不碰文件/config，下次访问经
+    _entries/_meta 按文件 stat 键懒重建，功能不变。海报补图
+    缓存是落盘写穿的小表，不在此裁（避免丢未落盘成功的补图）。"""
+    with _LOCK:
+        n = len(_INDEX_CACHE) if level >= 2 \
+            else (len(_INDEX_CACHE) + 1) // 2
+        dropped_entries = 0
+        dropped_libs = 0
+        for sid in list(_INDEX_CACHE)[:n]:
+            hit = _INDEX_CACHE.pop(sid, None)
+            if hit is not None:
+                dropped_libs += 1
+                dropped_entries += len(hit[1] or [])
+        dropped_meta = 0
+        if level >= 2:
+            dropped_meta = len(_META_CACHE)
+            _META_CACHE.clear()
+        return {"dblib_libs_dropped": dropped_libs,
+                "dblib_entries_dropped": dropped_entries,
+                "dblib_meta_dropped": dropped_meta}
+
+
 # ------------------------------------------------ TMDB 补图缓存
 # 无海报条目 TMDB 补到的真海报落 state/dblib_posters.json：
 # 浏览每次 remember_merged 都用 .db 空海报重写 brief，只写 brief
@@ -492,11 +560,8 @@ def _load_poster_cache() -> dict:
     if _POSTER_CACHE is not None and _POSTER_CACHE_PATH == str(path):
         return _POSTER_CACHE
     _POSTER_CACHE_PATH = str(path)
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        _POSTER_CACHE = data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        _POSTER_CACHE = {}
+    data = statejson.read_json(path, {}, want_dict=True)
+    _POSTER_CACHE = data if isinstance(data, dict) else {}
     return _POSTER_CACHE
 
 
@@ -952,6 +1017,8 @@ def _entries(src: dict) -> list[dict]:
     with _LOCK:
         hit = _INDEX_CACHE.get(sid)
         if hit and hit[0] == key:
+            # LRU 触碰：trim 先丢久未打开的库索引。
+            _INDEX_CACHE[sid] = _INDEX_CACHE.pop(sid)
             return hit[1]
     try:
         con = _connect(path)
@@ -1222,7 +1289,7 @@ def posters(src: dict, limit: int = 8) -> list[str]:
 def install(tmp_db: Path, *, name: str, adult: bool, config) -> dict:
     """校验并落盘一份 .db，注册/覆盖 config.sources 行。返回摘要。
 
-    同名覆盖：保留已有 enabled 与 adult 开关；新库 enabled=True、
+    同名覆盖：保留已有 enabled、adult 与 direct_play 开关；新库 enabled=True、
     adult=False（导入处不再勾选，adult 参数仅兼容旧调用并忽略，
     改开关走管理台已导入库列表「启用成人库显示」）。
     """
@@ -1259,6 +1326,8 @@ def install(tmp_db: Path, *, name: str, adult: bool, config) -> dict:
             if existing else True,
             # 导入默认不勾；重传保留列表开关状态不重置。
             "adult": bool(existing.get("adult")) if existing else False,
+            "direct_play": bool(existing.get("direct_play"))
+            if existing else False,
             "db_table": meta["table"], "db_fields": meta["fields"],
             "db_columns": meta["columns"],
             "db_has_rowid": bool(meta.get("has_rowid", True)),
@@ -1284,6 +1353,7 @@ def install(tmp_db: Path, *, name: str, adult: bool, config) -> dict:
             sources.append(row)
         config.set_sources(sources)
     return {"id": sid, "name": name, "adult": row["adult"],
+            "direct_play": row["direct_play"],
             "enabled": row["enabled"], "count": meta["count"],
             "total_rows": meta["total_rows"], "skipped": meta["skipped"],
             "categories": meta["categories"], "table": meta["table"],
@@ -1323,6 +1393,7 @@ def list_libs(config) -> list[dict]:
             "id": src.get("id"), "name": src.get("name"),
             "enabled": bool(src.get("enabled", True)),
             "adult": bool(src.get("adult")),
+            "direct_play": bool(src.get("direct_play")),
             "count": count(src) if path.is_file() else 0,
             "categories": [list(c) for c in categories(src)]
             if path.is_file() else [],

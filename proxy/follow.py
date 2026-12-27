@@ -47,7 +47,8 @@ class FollowList:
 
     def _load(self):
         try:
-            j = json.loads(self._path.read_text(encoding="utf-8"))
+            j = statejson.read_json(self._path, {}, backup_fallback=True,
+                                    want_dict=True)
             raw = j.get("items", {}) if isinstance(j, dict) else {}
             # 脏条目（非 dict/缺 guid）不进内存：否则超 _MAX 时
             # _persist_locked 的 r.get/r["guid"] 冒泡成管理接口 500，
@@ -68,7 +69,8 @@ class FollowList:
                               reverse=True)[:_MAX]
                 items = {r["guid"]: r for r in keep}
                 self._items = items
-            statejson.atomic_write_json(self._path, {"items": items})
+            statejson.atomic_write_json(self._path, {"items": items},
+                                        backup=True)
         except (OSError, TypeError, ValueError, AttributeError, KeyError):
             _log.warning("follow persist failed", exc_info=True)
             pass

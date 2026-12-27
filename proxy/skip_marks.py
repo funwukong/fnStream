@@ -53,20 +53,19 @@ def _load() -> dict:
     if _CACHE["key"] == key:
         return _CACHE["users"]
     users: dict = {}
-    try:
-        if key[1] is not None:
-            data = json.loads(_STATE.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                users = data.get("users") or {}
-    except (OSError, ValueError):  # fork: 上游此处为 bare except，收窄
-        users = {}  # （读盘/解析失败一律按空标记处理；宽捕获基线不许再涨）
-    _CACHE["key"] = key
+    if key[1] is not None:
+        data = statejson.read_json(_STATE, {}, backup_fallback=True,
+                                   want_dict=True)
+        if isinstance(data, dict):
+            users = data.get("users") or {}
+    _CACHE["key"] = _stat_key()  # 损坏隔离后文件已改名，键须按现状
     _CACHE["users"] = users
     return users
 
 
 def _save(users: dict) -> None:
-    statejson.atomic_write_json(_STATE, {"users": users}, indent=1)
+    statejson.atomic_write_json(_STATE, {"users": users}, indent=1,
+                                backup=True)
     # 写穿：落盘成功才更新缓存（失败抛错、缓存保持旧值与磁盘一致）。
     _CACHE["users"] = users
     _CACHE["key"] = _stat_key()

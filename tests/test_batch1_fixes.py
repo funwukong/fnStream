@@ -58,7 +58,7 @@ def test_cache_budget_auto_profile(monkeypatch):
         lambda key, default=None: "auto" if key == "cache_budget_profile"
         else default)
     assert config_mod.cache_budget_mb("agg_cache_mb") == \
-        config_mod.CACHE_BUDGET_PROFILES["low"]["agg_cache_mb"]
+        config_mod.CACHE_BUDGET_PROFILES["tiny"]["agg_cache_mb"]  # 批C：auto ≤1100MB 现为 tiny 档
     monkeypatch.setattr(config_mod, "_TOTAL_RAM_MB", 8192)
     assert config_mod.cache_budget_mb("agg_cache_mb") == \
         config_mod.CACHE_BUDGET_PROFILES["standard"]["agg_cache_mb"]

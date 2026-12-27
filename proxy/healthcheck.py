@@ -24,6 +24,7 @@ from collections import Counter
 from pathlib import Path
 
 import httpx
+import netutil
 import statejson
 
 from fnlog import get_logger
@@ -364,27 +365,43 @@ async def _check_posters(urls: list[str], budget: int,
         return 0, 0, 0
     sem = asyncio.Semaphore(CONCURRENCY)
     ok = 0
-    done = 0
+    done = 0        # 已判定数（DNS 失败 inconclusive 不计入分母）
+    processed = 0
 
-    async def one(url: str, client) -> bool:
-        nonlocal ok, done
+    async def one(url: str, client):
+        nonlocal ok, done, processed
         async with sem:
             try:
                 if fetch is not None:
                     good = bool(await fetch(url))
                 else:
-                    resp = await client.get(
-                        url, headers={"Range": "bytes=0-1023"})
-                    good = resp.status_code < 400
+                    # 批D-7：逐跳 SSRF 校验 + 流式限长（此前
+                    # follow_redirects 直跟、全量读体无上限）
+                    req = client.build_request(
+                        "GET", url, headers={"Range": "bytes=0-1023"})
+                    resp = await netutil.safe_send(
+                        client, req, stream=True, proxied=False)
+                    try:
+                        await netutil.read_limited(resp, 256 * 1024)
+                        good = resp.status_code < 400
+                    finally:
+                        await resp.aclose()
+            except netutil.DnsResolveError as exc:
+                # DNS 失败是瞬时问题：不记不可达、不拉低评分（批D-7）
+                _log.debug("poster check dns inconclusive %s: %s",
+                           url[:80], exc)
+                good = None
             except (httpx.HTTPError, httpx.InvalidURL, OSError,
                     ValueError, RuntimeError) as exc:
                 # 抽查失败即记不可达；取消异常不在此列，正常上抛
                 _log.debug("poster check failed %s: %s", url[:80], exc)
                 good = False
-            done += 1
-            progress["done"] = done
-            if good:
-                ok += 1
+            processed += 1
+            progress["done"] = processed
+            if good is not None:
+                done += 1
+                if good:
+                    ok += 1
             return good
 
     if fetch is not None:
@@ -392,9 +409,9 @@ async def _check_posters(urls: list[str], budget: int,
     else:
         timeout = httpx.Timeout(POSTER_TIMEOUT)
         async with httpx.AsyncClient(timeout=timeout,
-                                     follow_redirects=True) as client:
+                                     trust_env=False) as client:
             await asyncio.gather(*(one(u, client) for u in todo))
-    return ok, len(todo), len(todo)
+    return ok, done, len(todo)
 
 
 # ---------------------------------------------------------------- 报告
@@ -480,8 +497,7 @@ def _safe_ts(value) -> float:
 
 def _load_history() -> list[dict]:
     try:
-        with open(_STATE_PATH, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        data = statejson.read_json(_STATE_PATH, {}, want_dict=True)
         hist = data.get("history") if isinstance(data, dict) else None
         if not isinstance(hist, list):
             return []

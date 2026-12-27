@@ -20,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "proxy"))
 
 import app as appmod  # noqa: E402
 import line_state  # noqa: E402
+import netutil  # noqa: E402
 import probe as probemod  # noqa: E402
 import sourcehealth  # noqa: E402
 
@@ -193,6 +194,11 @@ class _FakeResp:
     async def aread(self):
         return self._body
 
+    async def aiter_bytes(self, chunk_size=65536):
+        yield self._body
+
+    extensions = {}
+
     async def aclose(self):
         return None
 
@@ -204,7 +210,7 @@ class _FakeClient:
     def build_request(self, method, url, headers=None):
         return SimpleNamespace(url=url)
 
-    async def send(self, req, follow_redirects=True):
+    async def send(self, req, **kw):
         if self.exc is not None:
             raise self.exc
         return self.resp
@@ -213,6 +219,10 @@ class _FakeClient:
 def _probe_env(monkeypatch, client):
     async def _noop(cand, request):
         return None
+    async def _allow(url, **kw):
+        return url
+    # x.test 无真实 DNS：批D 起 probe 走 safe_send 逐跳校验，测试放行校验层
+    monkeypatch.setattr(netutil, "validate_public_http_url_async", _allow)
     monkeypatch.setattr(appmod, "_resolve_if_needed", _noop)
     monkeypatch.setattr(appmod, "ext_client", lambda r=None: client)
     return SimpleNamespace(state=SimpleNamespace(_play_mg=""))

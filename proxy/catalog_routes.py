@@ -638,7 +638,7 @@ class RouteRefreshMixin:
             if (not ROUTE_STATE.exists()
                     or time.time() - ROUTE_STATE.stat().st_mtime > ROUTE_STATE_TTL):
                 return None
-            raw = json.loads(ROUTE_STATE.read_text(encoding="utf-8"))
+            raw = statejson.read_json(ROUTE_STATE, None, want_dict=True)
             return raw if isinstance(raw, dict) else None
         except (OSError, ValueError, TypeError):
             _log.debug("catalog route state file read failed", exc_info=True)

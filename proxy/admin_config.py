@@ -282,7 +282,9 @@ async def ext_reset_subscriptions(request: Request):
 # 管理页回显用的配置键（只读标量，不含令牌/来源等敏感项）
 _CONFIG_ECHO_KEYS = (
     "cache_budget_profile", "agg_cache_mb", "playlist_cache_mb",
-    "hls_reg_cache_mb", "poster_cache_mb", "poster_disk_cache_mb",
+    "hls_reg_cache_mb", "poster_cache_mb", "item_list_cache_mb",
+    "seg_tee_cache_mb", "chartbind_cache_mb", "seg_prefetch_cache_mb",
+    "mediadb_list_cache_mb", "poster_disk_cache_mb",
     "allow_private_sources", "private_source_hosts",
 )
 
@@ -332,9 +334,12 @@ async def ext_set_config(request: Request):
         "pansou_src", "pansou_timeout", "pansou_limit",
         "update_proxy",
         "updater_include_prerelease",
-        # 内存缓存预算（v1.2.6）：档位 + 四个 MB 键，改后实时生效
+        # 内存缓存预算：档位 + 九个 MB 键（批C 统一账），改后实时生效
         "cache_budget_profile", "agg_cache_mb", "playlist_cache_mb",
-        "hls_reg_cache_mb", "poster_cache_mb", "poster_disk_cache_mb",
+        "hls_reg_cache_mb", "poster_cache_mb", "item_list_cache_mb",
+        "seg_tee_cache_mb", "chartbind_cache_mb",
+        "seg_prefetch_cache_mb", "mediadb_list_cache_mb",
+        "poster_disk_cache_mb",
         "poster_mirror_hosts",  # 海报防盗链镜像对
         "source_sort_mode",  # 源排序模式 auto/user
         "playlist_ttl_vod", "playlist_ttl_live",  # 播放清单缓存 TTL（秒）
@@ -518,7 +523,7 @@ async def ext_set_config(request: Request):
                 _hosts.append(_h[:120])
         patch["private_source_hosts"] = _hosts[:64]
     if "cache_budget_profile" in patch:
-        # 只允许三档；非法值回落 standard（保持旧版容量，不会突然缩水）
+        # 只允许预置档位/custom/auto；非法值回落 standard（不突然缩水）
         _profile = str(patch["cache_budget_profile"] or "").strip().lower()
         patch["cache_budget_profile"] = (
             _profile if _profile in cfgmod.CACHE_BUDGET_PROFILES

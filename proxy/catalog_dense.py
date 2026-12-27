@@ -662,7 +662,14 @@ class DenseWindowMixin:
     def _load_dense(self) -> None:
         try:
             with open(self._dense_path(), "rb") as f:
-                data = fastjson.loads(f.read())
+                _raw = f.read()
+            try:
+                data = fastjson.loads(_raw)
+            except ValueError:
+                if _raw.strip():
+                    statejson.quarantine_corrupt(
+                        self._dense_path(), "dense 快照损坏")
+                raise
             if data.get("schema") != CATALOG_SCHEMA_VERSION:
                 return
             dense = data.get("dense") or {}

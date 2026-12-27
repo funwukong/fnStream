@@ -32,6 +32,7 @@ import config as configmod
 import dblib
 import history as histmod
 import item_routes
+import playback_target
 import providers
 import standalone_libs
 import store as storemod
@@ -808,6 +809,113 @@ class DbLibE2ETests(unittest.IsolatedAsyncioTestCase):
             await _asyncio.sleep(0.05)
             self.assertEqual(lookup.await_count, calls_before)
             self.assertTrue(detail2["posters"].startswith("/online/"))
+
+
+    async def test_direct_play_checkbox(self):
+        # 默认关：list 返回 direct_play=False，播放走 preset 代理链。
+        rows = [
+            {"vod_id": "d1", "title": "直连测试片", "type_name": "剧情",
+             "vod_pic": "https://img.example/d.jpg",
+             "play_url": f"{self.media.base}/media/list.m3u8"},
+            {"vod_id": "d2", "title": "直连电影", "type_name": "剧情",
+             "vod_pic": "https://img.example/e.jpg",
+             "play_url": "https://cdn.example/movie.mp4"},
+        ]
+        r = await self._upload(self._synthetic(rows), "直连库.db")
+        self.assertEqual(r.status_code, 200, r.text[:300])
+        data = r.json()["data"]
+        sid = data["id"]
+        self.assertFalse(data["direct_play"])
+        libs = (await self.client.get(
+            "/v/api/ext/dblib/list")).json()["data"]["libs"]
+        self.assertFalse(libs[0]["direct_play"])
+        browse = await self._browse(sid)
+        guid = next(g for g in self._guids(browse)
+                    if (self.store.get_title_by_guid(g) or {})
+                    .get("title") == "直连测试片")
+        mg = storemod.media_guid(guid)
+        raw = f"{self.media.base}/media/list.m3u8"
+        play = (await self.client.post("/v/api/v1/play/play", json={
+            "media_guid": mg,
+            "video_guid": storemod.video_guid(guid)})).json()["data"]
+        self.assertIn("preset.m3u8", play["play_link"])
+        # 管理台有直连勾选与说明
+        admin_html = (Path(__file__).resolve().parents[1]
+                      / "proxy/assets/admin.html").read_text(
+                          encoding="utf-8")
+        self.assertIn("directDblib", admin_html)
+        self.assertIn("不经代理/去广告/竞速", admin_html)
+        # 勾直连：持久化 + list 返回，切换即时生效（不重启不重浏览）
+        r = await post_admin(self.client, "/v/api/ext/dblib/update",
+                             json={"id": sid, "direct_play": True})
+        self.assertTrue(r.json()["data"]["direct_play"])
+        src = next(s for s in self.config.all_sources()
+                   if s["id"] == sid)
+        self.assertTrue(src["direct_play"])
+        libs = (await self.client.get(
+            "/v/api/ext/dblib/list")).json()["data"]["libs"]
+        self.assertTrue(libs[0]["direct_play"])
+        # play/play 直给原始地址，未改写
+        play = (await self.client.post("/v/api/v1/play/play", json={
+            "media_guid": mg,
+            "video_guid": storemod.video_guid(guid)})).json()["data"]
+        self.assertEqual(play["play_link"], raw)
+        self.assertEqual(play["wrapper"], "HLS")
+        # 旧 preset/main/direct/media-range 链接一律 302 原始地址
+        for path in (f"/v/media/online/{mg}/preset.m3u8",
+                     f"/v/media/online/{mg}/main.m3u8",
+                     f"/v/media/online/{mg}/direct",
+                     f"/v/api/v1/media/range/{mg}"):
+            resp = await self.client.get(path)
+            self.assertEqual(resp.status_code, 302, path)
+            self.assertEqual(resp.headers["location"], raw, path)
+        # mp4 同样直给原始地址
+        guid2 = next(g for g in self._guids(browse)
+                     if (self.store.get_title_by_guid(g) or {})
+                     .get("title") == "直连电影")
+        play2 = (await self.client.post("/v/api/v1/play/play", json={
+            "media_guid": storemod.media_guid(guid2),
+            "video_guid": storemod.video_guid(guid2)})).json()["data"]
+        self.assertEqual(play2["play_link"],
+                         "https://cdn.example/movie.mp4")
+        self.assertEqual(play2["wrapper"], "MP4")
+        # 同名重传保留直连开关
+        r = await self._upload(self._synthetic(rows), "直连库.db")
+        self.assertTrue(r.json()["data"]["direct_play"])
+        # 取消勾选即时恢复旧路径
+        await post_admin(self.client, "/v/api/ext/dblib/update",
+                         json={"id": sid, "direct_play": False})
+        await self._browse(sid)  # 重传清 brief 后浏览重建（既有行为）
+        play = (await self.client.post("/v/api/v1/play/play", json={
+            "media_guid": mg,
+            "video_guid": storemod.video_guid(guid)})).json()["data"]
+        self.assertIn("preset.m3u8", play["play_link"])
+        # playback_target 优先级：client_direct 胜 dblib 代理判定
+        self.assertEqual(playback_target.mode(
+            {"dblib": True, "client_direct": True, "m3u8": True}),
+            "client_direct")
+        self.assertEqual(playback_target.mode(
+            {"dblib": True, "m3u8": True}), "hls")
+        self.assertEqual(playback_target.mode(
+            {"dblib": True, "m3u8": False}), "direct")
+        # helper：线路名前缀认源、多库不串开关、非 http 不直连
+        sources = [
+            {"id": "db-a", "kind": "dblib", "direct_play": True},
+            {"id": "db-b", "kind": "dblib", "direct_play": False},
+        ]
+        t = {"dblib": True, "line": "db-b::本地库",
+             "url": "https://cdn.example/a.m3u8"}
+        self.assertFalse(dblib.apply_direct_play(
+            t, sources, provider="db-a"))
+        self.assertNotIn("client_direct", t)
+        t = {"dblib": True, "line": "db-a::本地库",
+             "url": "https://cdn.example/a.m3u8"}
+        self.assertTrue(dblib.apply_direct_play(t, sources))
+        self.assertTrue(t["client_direct"])
+        t = {"dblib": True, "line": "本地库",
+             "url": "ftp://cdn.example/a.m3u8"}
+        self.assertFalse(dblib.apply_direct_play(
+            t, sources, provider="db-a"))
 
     async def test_oversize_rejected(self):
         with patch.object(dblib, "MAX_BYTES", 1024):

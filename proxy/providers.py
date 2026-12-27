@@ -306,8 +306,9 @@ class Episode:
     # zhibo 直播：url 为直出流（m3u8/flv/mp4），走现有 HLS/直链代理；
     # 标记用于不记续播进度与播放模式判定。
     zhibo: bool = False
-    # dblib 本地 .db 独立库：url 为库内 m3u8/mp4 直链，走现有
-    # preset/HLS 代理与去广告链路（不直连）；标记供播放模式判定。
+    # dblib 本地 .db 独立库：url 为库内 m3u8/mp4 直链，默认走
+    # preset/HLS 代理与去广告链路；库勾「直连」时播放层动态打
+    # client_direct 直给客户端。标记供播放模式判定。
     dblib: bool = False
 
 

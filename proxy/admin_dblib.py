@@ -155,7 +155,7 @@ async def ext_dblib_remove(request: Request):
 
 @router.post("/v/api/ext/dblib/update")
 async def ext_dblib_update(request: Request):
-    """改名 / 改成人标记（id 不变，guid 与进度不受影响）。"""
+    """改名 / 改成人标记 / 改直连开关（id 不变，guid 与进度不受影响）。"""
     from app import config
     try:
         body = await request.json()
@@ -180,6 +180,10 @@ async def ext_dblib_update(request: Request):
             adult_changed = bool(body.get("adult")) != bool(
                 row.get("adult"))
             row["adult"] = bool(body.get("adult"))
+        if "direct_play" in body:
+            # 直连播放时动态读源行判定，切换即时生效、无需 purge
+            # brief 或重启（与成人标记的隔离口径不同）。
+            row["direct_play"] = bool(body.get("direct_play"))
     await asyncio.to_thread(config.set_sources, sources)
     # 只有成人标记变化才 purge brief（隔离口径变了）；单纯改名
     # purge 会把已入库条目全清、进度关联短暂断链。
@@ -187,7 +191,8 @@ async def ext_dblib_update(request: Request):
     updated = _find(config, str(src["id"])) or {}
     return {"code": 0, "msg": "", "data": {
         "id": src["id"], "name": updated.get("name"),
-        "adult": bool(updated.get("adult"))}}
+        "adult": bool(updated.get("adult")),
+        "direct_play": bool(updated.get("direct_play"))}}
 
 
 @router.get("/v/api/ext/dblib/browse")
