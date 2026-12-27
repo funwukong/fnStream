@@ -143,3 +143,35 @@ def _isolate_foreground_gate():
     _reset()
     yield
     _reset()
+
+
+@pytest.fixture(autouse=True)
+def _isolate_ssrf_dns(monkeypatch):
+    """批D-7 起 DNS 解析失败默认拒绝：用例里的 .test/.example 等
+    假域名在 CI 干净环境解析不了会被 SSRF 拦成 403/302（本地
+    有 wildcard DNS 时不暴露，2026-12-27 CI 实测 19 例）。假域名
+    一律解析到公网 IP；真域名走真实解析。SSRF 专项用例自己
+    monkeypatch getaddrinfo/resolver 覆盖本桩，不受影响。"""
+    import socket as _socket
+    real_gai = _socket.getaddrinfo
+
+    def fake_gai(host, *args, **kwargs):
+        h = str(host or "").lower().rstrip(".")
+        if (h.endswith((".test", ".example", ".invalid"))
+                or h in ("example.com", "example.org", "example.net")
+                or h.endswith((".example.com", ".example.org",
+                               ".example.net"))):
+            return [(_socket.AF_INET, _socket.SOCK_STREAM,
+                     _socket.IPPROTO_TCP, "",
+                     ("93.184.216.34", 0))]
+        return real_gai(host, *args, **kwargs)
+
+    monkeypatch.setattr(_socket, "getaddrinfo", fake_gai)
+    try:
+        import netutil as _nu
+        _nu.clear_dns_cache()
+    except Exception:  # noqa: BLE001
+        _nu = None
+    yield
+    if _nu is not None:
+        _nu.clear_dns_cache()
