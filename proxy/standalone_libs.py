@@ -142,7 +142,7 @@ def standalone_source_of(lib_guid: str, _ctx=None) -> str | None:
         for s in config.all_sources():
             if standalone_lib_guid(s["id"]) == lib_guid:
                 return s["id"]
-    except Exception:  # noqa: BLE001
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         # 源配置读取失败（文件损坏/权限）不能让列表接口 500；按非独立库处理，
         # 后续虚拟库分支仍可正常出数。
         _log.debug("standalone_source_of failed: guid=%s", lib_guid,
