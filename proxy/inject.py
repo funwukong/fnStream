@@ -42,6 +42,9 @@ def _poster(url: str, candidates=None) -> str:
     if not url:
         return ""
     url = str(url).strip()
+    if url.startswith("fnstream-blobposter://"):
+        tok = _b64.urlsafe_b64encode(url.encode()).decode().rstrip("=")
+        return _IMG_PREFIX + tok + ".jpg"
     if _placeholder.is_placeholder_ref(url):
         # 本地占位海报引用同样签成 /online token，服务端现生成图片
         tok = _b64.urlsafe_b64encode(url.encode()).decode().rstrip("=")

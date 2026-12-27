@@ -373,8 +373,11 @@ async def _check_posters(urls: list[str], budget: int,
                 if fetch is not None:
                     good = bool(await fetch(url))
                 else:
+                    from poster_proxy import _poster_fetch_headers
                     resp = await client.get(
-                        url, headers={"Range": "bytes=0-1023"})
+                        url, headers={**_poster_fetch_headers(url),
+                                      "Range": "bytes=0-1023"},
+                        timeout=POSTER_TIMEOUT)
                     good = resp.status_code < 400
             except (httpx.HTTPError, httpx.InvalidURL, OSError,
                     ValueError, RuntimeError) as exc:
@@ -390,10 +393,14 @@ async def _check_posters(urls: list[str], budget: int,
     if fetch is not None:
         await asyncio.gather(*(one(u, None) for u in todo))
     else:
-        timeout = httpx.Timeout(POSTER_TIMEOUT)
-        async with httpx.AsyncClient(timeout=timeout,
-                                     follow_redirects=True) as client:
+        # 与海报 serve 同口径：PosterClient 尊重资源站代理模式
+        # （旧抽查直连+无 UA，代理才能通/防盗链图床会误报不可达）。
+        from poster_proxy import make_poster_client
+        client = make_poster_client()
+        try:
             await asyncio.gather(*(one(u, client) for u in todo))
+        finally:
+            await client.aclose()
     return ok, len(todo), len(todo)
 
 

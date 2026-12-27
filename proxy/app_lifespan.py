@@ -546,6 +546,13 @@ async def lifespan(app: FastAPI):
         _hcmod.daily_loop(app.state.stop_healthcheck),
         name="library-healthcheck")
 
+    # 源池定时快检/每日快照（新增模块，设置默认关；只读源池设置）。
+    import sourcepool as _poolmod
+    app.state.stop_sourcepool = asyncio.Event()
+    app.state.sourcepool_task = _managed_task(
+        _poolmod.periodic_loop(config, app.state.stop_sourcepool),
+        name="sourcepool-periodic")
+
 
     # 后台只读检查 GitHub 更新（仅提示，绝不自动安装）
     app.state.stop_update = asyncio.Event()
@@ -637,6 +644,12 @@ async def lifespan(app: FastAPI):
             app.state.stop_healthcheck.set()
             app.state.healthcheck_task.cancel()
             await app.state.healthcheck_task
+        except (asyncio.CancelledError, Exception):
+            pass
+        try:
+            app.state.stop_sourcepool.set()
+            app.state.sourcepool_task.cancel()
+            await app.state.sourcepool_task
         except (asyncio.CancelledError, Exception):
             pass
         try:

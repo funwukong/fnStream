@@ -1153,7 +1153,7 @@ class Store:
                     if e.get("headers"):
                         one["headers"] = e["headers"]
                     for flag in ("resolve", "redirect", "idj",
-                                 "zhibo", "dblib",
+                                 "zhibo", "dblib", "client_direct",
                                  # >>> PRIVATE:CATVOD
                                  "catvod",
                                  # <<< PRIVATE:CATVOD
@@ -1297,6 +1297,7 @@ class Store:
             "xsrc": one.get("xsrc", False),
             "idj": bool(one.get("idj")), "zhibo": bool(one.get("zhibo")),
             "dblib": bool(one.get("dblib")),
+            "client_direct": bool(one.get("client_direct")),
             "series_id": one.get("series_id", ""),
             # >>> PRIVATE:CATVOD
             "catvod": bool(one.get("catvod")),
@@ -1441,6 +1442,7 @@ class Store:
                         "play_from": eps[idx].get("play_from", ""),
                         "zhibo": bool(eps[idx].get("zhibo")),
                         "dblib": bool(eps[idx].get("dblib")),
+                        "client_direct": bool(eps[idx].get("client_direct")),
                         "online_guid": og, "index": idx,
                         "headers": eps[idx].get("headers", {})})
         return out
@@ -1852,6 +1854,54 @@ class Store:
                 self._schedule_flush(set(changed))
             return len(keys)
 
+    def refresh_dblib_direct(self, source_id: str, direct: bool) -> int:
+        """原地翻 .db 线直连标记（修 bug「直连切换后续播/收藏
+        仍走旧标记」）：含跨源合并 brief 里的 .db 线；不删 brief，
+        续播/收藏身份不断。返回触及的 brief 数。"""
+        sid = str(source_id or "")
+        if not sid:
+            return 0
+        self._ensure_loaded()
+        touched: list[str] = []
+        with self._lock:
+            for g, b in list(self._titles.items()):
+                loc = b.get("locator") or {}
+                own = str(loc.get("source_id") or "") == sid
+                lines = b.get("lines") or {}
+                new_lines = {}
+                hit = False
+                for name, eps in lines.items():
+                    provider = str(name).split("::", 1)[0] \
+                        if "::" in str(name) else ""
+                    new_eps = []
+                    for e in eps or []:
+                        if isinstance(e, dict) and e.get("dblib") and (
+                                own or provider == sid or str(
+                                    e.get("play_from") or "").split(
+                                        ":", 1)[0] == sid):
+                            if bool(e.get("client_direct")) != bool(direct):
+                                e = dict(e, client_direct=bool(direct))
+                                hit = True
+                        new_eps.append(e)
+                    new_lines[name] = new_eps
+                if own and bool(loc.get("direct_play")) != bool(direct):
+                    hit = True
+                if not hit:
+                    continue
+                self._drop_title_index_locked(g)
+                nb = dict(b, lines=new_lines)
+                if loc:
+                    nb["locator"] = dict(loc, direct_play=bool(direct)) \
+                        if own else loc
+                self._titles[g] = nb
+                self._index_title_locked(nb)
+                touched.append(g)
+            if touched:
+                self._dirty_keys.update(touched)
+                self._titles_version += 1
+                self._schedule_flush(set(touched))
+        return len(touched)
+
     def remember_titles(self, titles: list[providers.OnlineTitle]) -> list[dict]:
         self._ensure_loaded()
         import inject
@@ -2236,6 +2286,7 @@ class Store:
                 "xsrc": bool(ep.get("xsrc") or ep.get("dduo")),
                 "idj": bool(ep.get("idj")), "zhibo": bool(ep.get("zhibo")),
                 "dblib": bool(ep.get("dblib")),
+                "client_direct": bool(ep.get("client_direct")),
                 "series_id": ep.get("series_id", ""),
                 # >>> PRIVATE:CATVOD
                 "catvod": bool(ep.get("catvod")),

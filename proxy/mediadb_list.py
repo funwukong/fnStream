@@ -26,6 +26,17 @@ from viewer_acl import (_viewer_can_open_lib,                         _MEDIADB_C
 _log = get_logger("app")
 
 
+def _pool_catalog_counts() -> dict:
+    """源池分流到现有虚拟库卡的条数 {catalog大类: n}。"""
+    try:
+        import sourcepool as _pool
+        return _pool.catalog_pool_counts()
+    except (ImportError, AttributeError, TypeError, ValueError,
+            OSError, RuntimeError):
+        _log.debug("pool catalog counts failed", exc_info=True)
+        return {}
+
+
 class _AppProxy:
     """经 app 模块全局解析（测试 patch app.config 等仍生效）。"""
 
@@ -571,6 +582,10 @@ def _sync_card_posters_batch(jobs: list) -> list:
             elif str(src.get("kind") or "") == "dblib":
                 import dblib as _dblib
                 out.append(list(_dblib.posters(src, 8)))
+            elif str(src.get("kind") or "") == "poolcat":
+                import sourcepool as _pool
+                _items, _n = _pool.cat_lib_window(src, 0, 8)
+                out.append([t.poster for t in _items if t.poster])
             else:  # zhibo 混合卡
                 if zhibo_ps is None:
                     zhibo_ps = [b["poster"] for b in _zhibo_briefs()
@@ -684,10 +699,12 @@ async def _build_mediadb_virtual_cards_inner(request: Request, viewer: dict,
     # 2) 海量分类片库（资源站深翻）；仅在已建立分类路由时展示。
     # 海报并行取、统一预算：缓存命中秒回，冷类有界预热、超时空卡
     # 后台补，绝不让某个慢源拖住整页（TV/App 对该接口超时敏感）。
-    if catalog_enabled() and any(catalog.available(c)
-                                 for c, _, _ in catalogmod.CATALOG_CATEGORIES):
+    _pool_counts = await asyncio.to_thread(_pool_catalog_counts)
+    if catalog_enabled() and any(
+            catalog.available(c) or _pool_counts.get(c)
+            for c, _, _ in catalogmod.CATALOG_CATEGORIES):
         for cat, _t, _c in catalogmod.CATALOG_CATEGORIES:
-            if not catalog.available(cat):
+            if not catalog.available(cat) and not _pool_counts.get(cat):
                 continue
             card = _card(CATALOG_LIB_GUIDS[cat],
                          catalogmod.catalog_title(cat),
@@ -698,8 +715,8 @@ async def _build_mediadb_virtual_cards_inner(request: Request, viewer: dict,
     # 福利卡库仅在总开关打开时显示，与普通分类共用同一并行预算。
     if catalogmod._welfare_on():
         for _cat, _title, _mdb in catalogmod.visible_categories():
-            if _cat not in catalogmod.WELFARE_CATS \
-                    or not catalog.available(_cat):
+            if _cat not in catalogmod.WELFARE_CATS or not (
+                    catalog.available(_cat) or _pool_counts.get(_cat)):
                 continue
             card = _card(CATALOG_LIB_GUIDS[_cat], _title, _mdb)
             poster_jobs.append((card, _catalog_card_posters(
@@ -1113,6 +1130,24 @@ async def mdb_detail_impl(guid: str, request: Request):
                 "prefer_local_nfo": 0, "refresh_disabled": True,
             }
             return JSONResponse({"code": 0, "msg": "", "data": payload})
+        if str(src.get("kind") or "") == "poolcat":
+            import sourcepool as _pool
+            _items, _n = await asyncio.to_thread(
+                _pool.cat_lib_window, src, 0, 8)
+            posters = [inj._poster(t.poster) for t in _items
+                       if t.poster][:8]
+            payload = {
+                "guid": guid, "name": standalone_lib_name(src),
+                "category": "Mix", "dir_list": [], "lan": "zh-CN",
+                "auto_scrap_subtitle": 0, "include_adult": False,
+                "subtitle_lan": "zh-CN",
+                "poster": posters[0] if posters else "",
+                "poster_type": 0, "posters": posters, "view_type": 0,
+                "last_update_time": 0, "sort_num": 0,
+                "auto_progress_thumb": 0, "skip_filesize": 0,
+                "prefer_local_nfo": 0, "refresh_disabled": True,
+            }
+            return JSONResponse({"code": 0, "msg": "", "data": payload})
         if _is_script_lib(src):
             try:
                 if _is_drpy_lib(src):
@@ -1238,16 +1273,23 @@ def _sum_counts_sync(standalone, charts_on, catalog_on, welfare_on,
         for cat, _t, _c in chartmod.CHART_CATEGORIES:
             _add(CHART_LIB_GUIDS[cat], len(chart_cache.items(cat)),
                  vlibsmod.make_key(vlibsmod.K_CHART, cat))
+    _pool_counts = _pool_catalog_counts()
     if catalog_on:
         for cat, _t, _c in catalogmod.CATALOG_CATEGORIES:
-            if catalog.available(cat):
-                _add(CATALOG_LIB_GUIDS[cat], catalog.total(cat),
+            if catalog.available(cat) or _pool_counts.get(cat):
+                _add(CATALOG_LIB_GUIDS[cat],
+                     (catalog.total(cat) if catalog.available(cat) else 0)
+                     + _pool_counts.get(cat, 0),
                      vlibsmod.make_key(vlibsmod.K_CATALOG, cat))
-    # 扩展库独立开关自己的计数（独立于海量主开关）
+    # 扩展库独立开关自己的计数（独立于海量主开关）；源池成人
+    # 只在福利开关开时并入成人虚拟库（counts 已门控）。
     if welfare_on:
         for _wcat in catalogmod.WELFARE_CATS:
-            if catalog.available(_wcat):
-                _add(CATALOG_LIB_GUIDS[_wcat], catalog.total(_wcat),
+            if catalog.available(_wcat) or _pool_counts.get(_wcat):
+                _add(CATALOG_LIB_GUIDS[_wcat],
+                     (catalog.total(_wcat)
+                      if catalog.available(_wcat) else 0)
+                     + _pool_counts.get(_wcat, 0),
                      vlibsmod.make_key(vlibsmod.K_CATALOG, _wcat))
     cat_plan, _cat_dropped = _standalone_libs.standalone_cat_plan(
         standalone)
@@ -1274,6 +1316,10 @@ def _sum_counts_sync(standalone, charts_on, catalog_on, welfare_on,
         if str(s.get("kind") or "") == "zhibo":
             import zhibo as _zb
             _add(standalone_lib_guid(scope), _zb.total(), key)
+            continue
+        if str(s.get("kind") or "") == "poolcat":
+            import sourcepool as _pool
+            _add(standalone_lib_guid(scope), _pool.cat_lib_count(s), key)
             continue
         if _is_script_lib(s):
             # idj/drpy 独立库计数走 home 缓存：此前只认 catalog

@@ -1387,6 +1387,12 @@ async def media_range(mg: str, request: Request):
         if _raw:
             return RedirectResponse(_raw, status_code=302,
                                     headers={"Cache-Control": "no-store"})
+    # .db 直连播放：原地址直接 302 给客户端，不经代理转发/重写。
+    if target.get("dblib") and target.get("client_direct") \
+            and str(target.get("url") or "").startswith(
+                ("http://", "https://")):
+        return RedirectResponse(target["url"], status_code=302,
+                                headers={"Cache-Control": "no-store"})
     # 同样【不在此同步解析】（会卡 App 起播、像点了没反应）：先瞬时 302 到对应代理，
     # 由 preset/main、direct 内部在播放加载阶段解析，并有双向 302 兜底。
     _wrapper, is_hls = _guess_wrapper(target)
@@ -1627,6 +1633,12 @@ async def play_play(request: Request):
     if target.get("zhibo"):
         import zhibo as _zb
         _zhibo_raw = _zb.direct_play_url(target)
+    # .db 直连播放：播放地址直接给原地址，不经代理、不预热。
+    if not _zhibo_raw and target.get("dblib") \
+            and target.get("client_direct") \
+            and str(target.get("url") or "").startswith(
+                ("http://", "https://")):
+        _zhibo_raw = target["url"]
     if _zhibo_raw:
         play_link = _zhibo_raw
         wrapper = "HLS" if re.search(r"\.m3u8(\?|$)", _zhibo_raw, re.I) \
@@ -1718,6 +1730,12 @@ async def direct_proxy(mg: str, request: Request):
     # P0-3：已知在线标题但打不开任一归属库时直接 -6（403）。
     if _online_target_viewable(request, target, mg, _ctx=_viewer_ctx(request)) is False:
         return _denied_lib_response(status_code=403)
+    # .db 直连播放：原地址 302 给客户端（旧 direct 链接也直连）。
+    if target.get("dblib") and target.get("client_direct") \
+            and str(target.get("url") or "").startswith(
+                ("http://", "https://")):
+        return RedirectResponse(target["url"], status_code=302,
+                                headers={"Cache-Control": "no-store"})
     # 线路健康探测 + 自动换线（直链/小雅等非 HLS 线路）
     request.state._play_mg = mg
     if _autofail_on():

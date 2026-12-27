@@ -7,3 +7,10 @@ def post_admin(client, path, **kwargs):
     assert path.startswith("/v/api/ext/")
     return client.post(path, headers={"x-fnmedia-admin-token": app.config.read("admin_token")},
                        **kwargs)
+
+def get_admin(client, path, **kwargs):
+    import app
+
+    assert path.startswith("/v/api/ext/")
+    return client.get(path, headers={"x-fnmedia-admin-token": app.config.read("admin_token")},
+                      **kwargs)

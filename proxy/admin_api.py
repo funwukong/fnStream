@@ -86,6 +86,7 @@ import admin_misc as _admin_misc_mod
 import admin_pan as _admin_pan_mod
 import admin_health as _admin_health_mod
 import admin_dblib as _admin_dblib_mod
+import admin_sourcepool as _admin_sourcepool_mod
 from admin_misc import (_admin_page_assets, admin_page, linepredict_config,
                         linepredict_reset, linepredict_status, source_health,
                         source_health_reset)
@@ -397,3 +398,5 @@ admin_router.include_router(_admin_pan_mod.router)
 admin_router.include_router(_admin_health_mod.router)
 # 本地 .db 独立库域（admin_dblib）：上传/启停/删除/改名/浏览。
 admin_router.include_router(_admin_dblib_mod.router)
+# 源池域（admin_sourcepool，新增模块）：统一源表/体检/聚合/双池/导出。
+admin_router.include_router(_admin_sourcepool_mod.router)

@@ -188,6 +188,7 @@ def test_bottom_nav_all_pages():
     nav = re.search(r'id="bottomNav".*?</nav>', src, re.S)
     assert nav
     pages = re.findall(r'data-page="(\w+)"', nav.group(0))
+    # 源池已合并进资源站页内页签，底栏只留「资源站」
     assert pages == ["overview", "library", "sources", "importsub",
                      "scanlogin", "xiaoya", "search", "about"]
     css = _layout_css(src)
@@ -225,3 +226,122 @@ def test_layout_css_uses_theme_vars_only():
                 "var(--muted)", "var(--accent)", "var(--accent-soft)",
                 "var(--err)", "var(--err-soft)"):
         assert var in css, var
+
+
+# ---------------- 10 源池控制台对齐 AiniBox 截图 ----------------
+
+def test_sourcepool_console_alignment():
+    src = _src()
+    # 四页签 + 顶部操作栏 + 状态行
+    for tab in ("health", "aggregate", "import", "export"):
+        assert f'id="poolTab-{tab}"' in src
+        assert f'id="poolPanel-{tab}"' in src
+    for label in ("源池控制台", "复制局域网地址", "刷新列表", "导出优质源订阅",
+                  "源健康池", "片库聚合", "导入资源", "策略与导出",
+                  "全量快速体检", "全量深度体检", "一键导入 fnStream 现有源",
+                  "启用聚合片库独立订阅", "仅加入订阅管理", "打开订阅管理",
+                  "轻载保护中", "当前片库"):
+        assert label in src, label
+    # 统计卡对齐截图口径 + 任务进度卡
+    for label in ("最近存活源", "py / CMS / 其它", "池内聚合影片",
+                  "片-源关联数", "体检样本总数", "poolTaskCard",
+                  "pool-taskbar", "实测"):
+        assert label in src, label
+    # 聚合分类 chips + 海报占位首字 + 源数/分数徽标
+    assert "POOL_CATS" in src and "poolCatChip" in src
+    assert "pool-poster" in src and 'class="badge"' in src
+    assert "暂无影片" in src
+
+
+# ---------------- 11 源管理合并：源池并入资源站页签 ----------------
+
+def test_sourcepool_merged_into_sources_page():
+    src = _src()
+    # 导航只留「资源站」：侧栏+底栏均无源池导航项，无独立源池页
+    assert 'data-page="sourcepool"' not in src
+    assert 'id="page-sourcepool"' not in src
+    sidebar = re.search(r'id="nav".*?</nav>', src, re.S)
+    assert sidebar
+    assert re.findall(r'data-page="(\w+)"', sidebar.group(0)) == [
+        "overview", "library", "sources", "importsub",
+        "scanlogin", "xiaoya", "search", "about"]
+    # 资源站页内页签「源列表 / 源池」，源池四页签内容在资源站页内
+    page = src[src.index('id="page-sources"'):src.index('id="page-importsub"')]
+    for token in ('id="srcTab-list"', 'id="srcTab-pool"', ">源列表<",
+                  'id="srcPanel-pool"', 'id="title-sourcepool"',
+                  'id="poolTab-health"', 'id="poolTab-aggregate"',
+                  'id="poolTab-import"', 'id="poolTab-export"',
+                  'id="poolPanel-health"', 'id="poolPanel-aggregate"',
+                  'id="poolPanel-import"', 'id="poolPanel-export"',
+                  'id="srcRows"', 'id="healthRows"'):
+        assert token in page, token
+    # 页签顺序：源列表/源池页签在源列表卡之前，源池区在健康画像之后
+    assert page.index('id="srcTab-list"') < page.index('id="srcRows"')
+    assert page.index('id="healthRows"') < page.index('id="srcPanel-pool"')
+    # 源池模式靠 CSS 隐藏源列表卡/分组头/锚点目录，卡片仍直属页面
+    assert "#srcPanel-pool{display:none}" in src
+    assert "#page-sources.src-pool-mode #srcPanel-pool{display:block}" in src
+    assert "#page-sources.src-pool-mode>.card" in src
+    # 旧 data-page=sourcepool 跳转兼容：switchPage 映射到资源站+源池页签
+    assert 'const toPool=page==="sourcepool"' in src
+    assert 'if(toPool)page="sources"' in src
+    assert 'srcTab(toPool?"pool":SRC_TAB)' in src
+    assert "function srcTab(t)" in src
+
+
+def test_probe_entries_converge_to_sourcepool():
+    src = _src()
+    # 全部测速轻量保留；批量/复活/选中走源池快检，CMS 批量走源池深检
+    assert 'onclick="testAll()"' in src and "全部测速" in src
+    assert "批量探活（源池快检）" in src
+    assert "复活探测（源池快检）" in src
+    assert "选中测活（源池快检）" in src
+    assert "CMS 批量体检（源池深检）" in src
+    assert "测活统一走源池体检" in src
+    # 委托实现：本地池 + 源池 check 接口 + 跳源池健康页签
+    assert "async function srcPoolCheck(mode,ids,label)" in src
+    assert 'jpost("/v/api/ext/sourcepool/check",body)' in src
+    assert 'srcPoolCheck("fast",null,"批量探活")' in src
+    assert 'srcPoolCheck("fast",rowIds' in src
+    assert 'srcPoolCheck("deep",null,"CMS 批量体检")' in src
+    assert 'poolTab("health");srcTab("pool")' in src
+    # 旧探活实现与后端接口保留（不删接口），UI 入口不再调用
+    assert "async function sourceProbeStartLegacy(scope,ids)" in src
+    assert "async function cmsHealthCheckLegacy()" in src
+    assert '"/v/api/ext/source/probe/start"' in src
+    assert '"/v/api/ext/source/health-check"' in src
+
+
+def test_health_score_unified_with_sourcepool():
+    src = _src()
+    # 徽章优先源池健康分（同一分数），无数据回退原画像并明示
+    assert "POOL_Q[src.id]" in src
+    assert "健康分 ${esc(p.score)}" in src
+    assert "与源池页签同一分数" in src
+    assert "无源池数据·原画像" in src
+    assert "源池未测·原画像" in src
+    # 本地池健康分按 ext_key=配置源 id 拉取，只读不弹登录
+    assert "async function loadPoolHealth(force)" in src
+    assert 'fetch("/v/api/ext/sourcepool/overview?pool=local"' in src
+    assert "if(x.ext_key)map[x.ext_key]=x" in src
+    # 健康画像表同分列 + 回退明示
+    assert "健康分（源池）" in src
+    assert "POOL_Q[s.key]" in src
+    assert "健康分优先显示源池健康分（同一分数）" in src
+
+
+def test_poolcat_lib_window_wired_in_item_routes():
+    """源池数据分流进现有虚拟库卡：catalog 分支合并源池段，
+    不再出源池独立库卡；mediadb 计数并入虚拟库卡。"""
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1] / "proxy"
+    item = (root / "item_routes.py").read_text(encoding="utf-8")
+    assert "catalog_pool_window" in item and "merge_positions" in item
+    assert item.index("catalog_pool_count") > item.index(
+        "海量分类片库")
+    media = (root / "mediadb_list.py").read_text(encoding="utf-8")
+    assert "_pool_catalog_counts" in media
+    assert '("dblib", "zhibo", "poolcat")' not in media
+    standalone = (root / "standalone_libs.py").read_text(
+        encoding="utf-8")
+    assert '!= "poolcat"' in standalone

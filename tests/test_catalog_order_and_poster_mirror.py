@@ -46,7 +46,9 @@ def test_app_poster_fetch_applies_mirror_before_upstream():
     """app._poster_upstream_get 必须在抓取前替换镜像域（而不是 403 后补救）。"""
     src = (ROOT / "proxy" / "poster_serve.py").read_text(encoding="utf-8")
     i_upstream = src.index("async def _poster_upstream_get")
-    body = src[i_upstream:i_upstream + 8000]
+    body = src[i_upstream:src.index("async def _poster_get_retry",
+                                     i_upstream)]
     assert "mirror_poster_url" in body
-    # 镜像替换应在第一次 ext_get_retry 之前
-    assert body.index("mirror_poster_url") < body.index("ext_get_retry")
+    # 镜像替换应在真正回源（poster_queue().upstream）之前
+    assert body.index("mirror_poster_url") < \
+        body.index("poster_queue().upstream")

@@ -444,7 +444,10 @@ def test_poster_budget_and_cache_constants():
     assert poster_proxy._POSTER_QUEUE_WAIT_S == 1.2
     assert poster_proxy._POSTER_GLOBAL_LIMIT == 12
     assert poster_proxy._POSTER_HOST_LIMIT == 4
-    assert poster_proxy._POSTER_SLOW_S == 2.0
+    # 后台回填放宽预算（慢图床回填能成）；慢成功不熔断无慢阈值
+    assert poster_proxy._POSTER_BG_DEADLINE_S == 14.0
+    assert poster_proxy._POSTER_BG_PER_TRY_TIMEOUT_S == 8.0
+    assert not hasattr(poster_proxy, "_POSTER_SLOW_S")
     assert poster_proxy._POSTER_OK_MAX_ITEMS == 2048
     assert poster_proxy._POSTER_DISK_MAX_BYTES_DEFAULT == 512 * 1024 * 1024
     assert cfgmod.DEFAULTS["poster_disk_cache_mb"] == 512
@@ -536,11 +539,10 @@ def test_poster_queue_wait_over_limit_returns_placeholder(monkeypatch):
     asyncio.run(run())
 
 
-def test_poster_slow_response_counts_toward_circuit(monkeypatch):
-    """慢响应（>阈值）哪怕 200 也计熔断；连续 3 次后直接占位。
-    慢+5xx 只计一次，不双计。"""
+def test_poster_slow_success_does_not_circuit(monkeypatch):
+    """修 bug「.db海报蓝墙」：慢但成功的 200 不计熔断且清零计数；
+    只有真失败（5xx 等）才熔断，慢+5xx 只计一次。"""
     import poster_proxy
-    monkeypatch.setattr(poster_proxy, "_POSTER_SLOW_S", 0.01)
 
     async def run():
         queue = poster_proxy.PosterQueue()
@@ -551,25 +553,29 @@ def test_poster_slow_response_counts_toward_circuit(monkeypatch):
             await asyncio.sleep(0.02)
             return _Resp()
 
-        for _ in range(3):
-            assert (await queue.upstream("slow.test", slow_ok)).status_code == 200
-        assert queue.failures["slow.test"][0] == 3
-        assert await queue.upstream("slow.test", slow_ok) is None
-        assert len(calls) == 3  # 熔断后不再回源（冷却 15s）
+        # 连续慢成功永不熔断（旧口径 3 次慢成功就熔断整墙蓝）
+        for _ in range(5):
+            assert (await queue.upstream(
+                "slow.test", slow_ok)).status_code == 200
+        assert "slow.test" not in queue.failures
+        assert len(calls) == 5
 
         async def slow_err():
             await asyncio.sleep(0.02)
             return _Resp(status=500, content=b"e", ctype="text/html")
 
         await queue.upstream("err.test", slow_err)
-        assert queue.failures["err.test"][0] == 1
+        assert queue.failures["err.test"][0] == 1  # 慢+5xx 只计一次
 
-        async def fast_ok():
-            return _Resp()
-
-        # 快速 200 清零慢计数
-        await queue.upstream("err.test", fast_ok)
+        # 慢成功同样清零已有失败计数
+        await queue.upstream("err.test", slow_ok)
         assert "err.test" not in queue.failures
+
+        # 真失败连续 3 次仍熔断
+        for _ in range(3):
+            await queue.upstream("bad.test", slow_err)
+        assert queue.circuit_remaining("bad.test") > 0
+        assert await queue.upstream("bad.test", slow_ok) is None
 
     asyncio.run(run())
 

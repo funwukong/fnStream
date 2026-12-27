@@ -306,9 +306,12 @@ class Episode:
     # zhibo 直播：url 为直出流（m3u8/flv/mp4），走现有 HLS/直链代理；
     # 标记用于不记续播进度与播放模式判定。
     zhibo: bool = False
-    # dblib 本地 .db 独立库：url 为库内 m3u8/mp4 直链，走现有
-    # preset/HLS 代理与去广告链路（不直连）；标记供播放模式判定。
+    # dblib 本地 .db 独立库：url 为库内 m3u8/mp4 直链，默认走现有
+    # preset/HLS 代理与去广告链路；标记供播放模式判定。
     dblib: bool = False
+    # 客户端直连：播放地址直接下发原地址（302/play_link），不经代理
+    # 转发/重写（.db 库勾「直连播放」时置位，去广告/慢线随之失效）。
+    client_direct: bool = False
 
 
 @dataclass
@@ -993,6 +996,14 @@ async def probe_any_source(source: dict, timeout: float = 8.0,
                 "reason": f"本地 .db 可播 {n} 条" if n > 0
                 else "本地 .db 文件缺失或无可播条目",
                 "elapsed_ms": int((time.monotonic() - t0) * 1000)}
+    if kind == "poolcat":
+        import sourcepool as _pool
+        n = await asyncio.to_thread(_pool.cat_lib_count, src)
+        return {"ok": True, "alive": n > 0, "reachable": n > 0,
+                "status": 200 if n > 0 else 0, "count": n, "sample": "",
+                "hit": "", "tried": [], "error": "",
+                "reason": f"源池分流库 {n} 条" if n > 0 else "源池分流库为空",
+                "elapsed_ms": 0}
     if kind in ("", "cms", "t4"):
         return await probe_source_alive(src, timeout=timeout, keywords=keywords)
 
@@ -1059,7 +1070,7 @@ def _source_kind_of(src: dict) -> str:
     """
     k = str(src.get("kind") or "").strip().lower()
     if k in ("t4", "catvod", "drpy", "spider", "dduo", "idj", "zhibo",
-             "dblib"):
+             "dblib", "poolcat"):
         return k
     if src.get("spider_src"):
         return "spider"
@@ -3311,6 +3322,10 @@ async def fetch_title_detail(source: dict, vod_id: str,
     if kind == "dblib":
         import dblib as _dblib
         return await asyncio.to_thread(_dblib.detail, source, vod_id)
+    if kind == "poolcat":
+        import sourcepool as _pool
+        from config import config as _cfg
+        return await _pool.cat_lib_detail(_cfg, source, vod_id)
     if kind == "idj":
         import idj as _idjmod
         fut = netutil.spawn_blocking_source(
@@ -3498,7 +3513,8 @@ def _detail_candidates(brief: dict, sources) -> list[tuple[dict, str]]:
                 or src.get("drpy") or src.get("pansou") \
                 or src.get("xsrc"):
             continue
-        if not str(src.get("api") or "").startswith("http"):
+        if kind != "poolcat" and not str(
+                src.get("api") or "").startswith("http"):
             continue
         out.append((src, vid))
     return out[:3]
@@ -3937,6 +3953,11 @@ async def standalone_window_cat(source: dict, cat, offset: int,
         import dblib as _dblib
         return await asyncio.to_thread(
             _dblib.window, source, offset, limit, category=cat)
+    if kind == "poolcat":
+        # 源池聚合分流库：当前池该分类本地分页，不联网
+        import sourcepool as _pool
+        return await asyncio.to_thread(
+            _pool.cat_lib_window, source, offset, limit)
     if not cat:
         if kind == "idj":
             return await idj_standalone_window(source, offset, limit,
@@ -4521,6 +4542,10 @@ async def _dispatch_search(client, source, keyword,
         return await idj_search_source(client, source, keyword)
     if source.get("kind") == "zhibo":
         return []  # 隔离：直播不进全局搜索
+    if source.get("kind") == "poolcat":
+        # 源池分流库本地搜索（成人库 adult=True 已在聚合层隔离）
+        import sourcepool as _pool
+        return await asyncio.to_thread(_pool.cat_lib_search, source, keyword)
     if source.get("kind") == "dblib":
         # 本地 .db 标题搜索（成人库已在聚合层按 adult 源过滤隔离，
         # 这里只会被非成人库或库内搜索调用）。

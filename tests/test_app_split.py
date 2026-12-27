@@ -85,6 +85,7 @@ BASELINE_ROUTES = [
     (('POST',), '/v/api/ext/install-check/acceptance/clear'),
     (('GET',), '/v/api/ext/install-check/report'),
     (('GET',), '/v/api/ext/status'),
+    (('GET',), '/v/api/ext/poster-diagnostics'),
     (('GET',), '/v/api/ext/diag/resume'),
     (('GET',), '/v/api/ext/continue'),
     (('GET',), '/v/api/ext/follow'),
@@ -238,6 +239,24 @@ BASELINE_ROUTES = [
     (('POST',), '/v/api/ext/dblib/remove'),
     (('POST',), '/v/api/ext/dblib/update'),
     (('GET',), '/v/api/ext/dblib/browse'),
+    # 源池（admin_sourcepool，新增模块）：统一源表/体检/聚合/双池/导出
+    (('GET',), '/v/api/ext/sourcepool/overview'),
+    (('GET',), '/v/api/ext/sourcepool/source'),
+    (('POST',), '/v/api/ext/sourcepool/toggle'),
+    (('POST',), '/v/api/ext/sourcepool/recover'),
+    (('POST',), '/v/api/ext/sourcepool/check'),
+    (('POST',), '/v/api/ext/sourcepool/collect'),
+    (('POST',), '/v/api/ext/sourcepool/cancel'),
+    (('GET',), '/v/api/ext/sourcepool/browse'),
+    (('GET',), '/v/api/ext/sourcepool/video'),
+    (('POST',), '/v/api/ext/sourcepool/resolve'),
+    (('POST',), '/v/api/ext/sourcepool/reverse'),
+    (('POST',), '/v/api/ext/sourcepool/switch'),
+    (('POST',), '/v/api/ext/sourcepool/settings'),
+    (('POST',), '/v/api/ext/sourcepool/snapshot-url'),
+    (('POST',), '/v/api/ext/sourcepool/snapshot-upload'),
+    (('GET',), '/v/api/ext/sourcepool/export-info'),
+    (('GET',), '/v/api/ext/sourcepool/export.json'),
     # v1.2.28：Web 版虚拟库 user/getData 本地拦截（必须在 catch_all 之前）
     (('POST',), '/v/api/v1/user/getData'),
     (('DELETE', 'GET', 'HEAD', 'OPTIONS', 'PATCH', 'POST', 'PUT'), '/{full_path:path}'),
@@ -274,7 +293,7 @@ def test_split_modules_import_standalone():
         return sum(_count(r.original_router.routes)
                    if getattr(r, "original_router", None) is not None else 1
                    for r in rs)
-    assert _count(admin_api.admin_router.routes) == 171  # 上游139 +7 zhibo 直播 +1 自定义令牌 +7 guoapp +1 订阅批量 +5 片库健康检查 +1 单脚本URL导入 +2 资源站清理/重复检测 +6 本地.db独立库（Python 站源 7 路由已下线）
+    assert _count(admin_api.admin_router.routes) == 189  # +17 源池； +1 海报诊断； 上游139 +7 zhibo 直播 +1 自定义令牌 +7 guoapp +1 订阅批量 +5 片库健康检查 +1 单脚本URL导入 +2 资源站清理/重复检测 +6 本地.db独立库（Python 站源 7 路由已下线）
     assert panmatch._pan_match is appmod._pan_match
     assert lib_inject._all_virtual_lib_guids is appmod._all_virtual_lib_guids
     assert hls_race._ensure_playable is appmod._ensure_playable

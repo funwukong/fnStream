@@ -629,7 +629,11 @@ async def _ensure_idj_folder_detail(parent: str) -> dict | None:
     等待有界（detail 预算 12s，含池排队）：超时后台单飞继续，
     下次打开命中。旧 6s 在多源深翻池繁忙时必超时，线路卡以
     Movie/占位集返回，选集墙不出现、播放走占位 token。
-    非 idj 条目返回 None，调用方走原绑定链路。
+    非 idj 条目返回 None，调用方走原绑定链路。.db 条目例外：
+    本地库 brief 本身即完整详情（线路/选集齐全、无需懒加载），
+    冷重建后直接返回——旧实现重建落 store 后被 kind 门丢弃
+    返回 None，冷态详情/线路墙/播放全断（修 bug「.db没播放
+    详情页-冷重建被丢弃」）。
     """
     brief = store.get_title_by_guid(parent)
     if not brief:
@@ -639,6 +643,10 @@ async def _ensure_idj_folder_detail(parent: str) -> dict | None:
             import dblib as _dblib
             _t = await asyncio.to_thread(
                 _dblib.find_by_guid, parent, config.all_sources())
+            if _t is None:
+                _t = await asyncio.to_thread(
+                    _dblib.find_by_derived_guid, parent,
+                    config.all_sources())
             if _t is not None:
                 await asyncio.to_thread(store.remember_titles, [_t])
                 # 剧集卡成员行旧 guid 直达时 brief 落在整剧 guid 下
@@ -653,7 +661,11 @@ async def _ensure_idj_folder_detail(parent: str) -> dict | None:
             await asyncio.to_thread(
                 store.remember_merged, [dict(cb, guid=parent)])
             brief = store.get_title_by_guid(parent)
-    if not brief or (brief.get("locator") or {}).get("kind") not in ("idj", "drpy"):
+    if not brief:
+        return None
+    if (brief.get("locator") or {}).get("kind") == "dblib":
+        return brief
+    if (brief.get("locator") or {}).get("kind") not in ("idj", "drpy"):
         return None
     if not (brief.get("locator") or {}).get("loaded_at"):
         try:
@@ -680,6 +692,8 @@ async def _ensure_title_detail(guid: str) -> dict | None:
     if not brief:
         return None
     kind = str((brief.get("locator") or {}).get("kind") or "")
+    if kind == "dblib":
+        return brief  # 本地库详情完整，不走 CMS 补 detail
     if kind in ("idj", "drpy"):
         if not (brief.get("locator") or {}).get("loaded_at"):
             await _app_name("_load_idj_detail")(guid)
@@ -792,7 +806,9 @@ async def _ensure_playable_detail(guid: str) -> dict | None:
     target = store.resolve_media_guid(guid)
     if target:
         return store.get_title_by_guid(target.get("online_guid", ""))
-    return None
+    # 冷标题 guid（重启/淘汰/历史直达）：.db 本地反查重建，
+    # 否则 play/info、stream/list 冷态恒 404 没播放详情页。
+    return await _ensure_title_detail(guid)
 
 
 def _pending_chart_put(mg: str, guid: str) -> None:
@@ -1971,7 +1987,14 @@ async def _item_list_impl_inner(request: Request):
                 row["ancestor_category"] = mdb_cat
                 row["video_guid"] = video_guid(b["guid"])
                 _apply_marks(row)
-                rows.append(_vod_directory_card(row))
+                if (b.get("locator") or {}).get("kind") == "dblib":
+                    # .db 分类子库同口径直达播放详情页（见独立库分支）
+                    row["can_play"] = 1
+                    row["play_item_guid"] = b["guid"]
+                    row["play_error"] = ""
+                    rows.append(row)
+                else:
+                    rows.append(_vod_directory_card(row))
             rows = clientmod.normalize_cards(rows, client)
             _schedule_browse_probe(rows, request)
             _schedule_dblib_tmdb_fill(briefs)
@@ -1986,6 +2009,45 @@ async def _item_list_impl_inner(request: Request):
             any(s["id"] == sscope for s in standalone_sources_active()):
         src = next((s for s in config.all_sources() if s["id"] == sscope), {})
         lib_name = standalone_lib_name(src)
+        if str(src.get("kind") or "") == "poolcat":
+            # 源池聚合分流库：当前池该分类本地分页（零网络）。
+            # 此前漏接本分支，落到 catalog 独立库空墙（库卡在、0条）。
+            import sourcepool as _pool
+            page = max(1, int(body.get("page")
+                              or body.get("page_index") or 1))
+            page_size = max(1, min(int(body.get("page_size") or 22), 100))
+            offset = int(body["offset"]) if body.get("offset") is not None \
+                else (page - 1) * page_size
+            _kw = str(body.get("keyword") or body.get("q")
+                      or body.get("title") or "").strip()
+            titles, total = await asyncio.to_thread(
+                _pool.cat_lib_window, src, max(0, offset), page_size,
+                keyword=_kw)
+            briefs = await asyncio.to_thread(
+                store.remember_merged,
+                [inj.brief_of(t) for t in titles])
+            rows = []
+            for b in briefs:
+                row = inj.search_item(b)
+                row["title"] = (b.get("title") or "") + (
+                    f" ·{b['remarks']}" if b.get("remarks") else "")
+                row["genres"] = [b.get("type_name")] \
+                    if b.get("type_name") else []
+                row["ancestor_guid"] = aguid
+                row["ancestor_name"] = lib_name
+                row["ancestor_category"] = "Mix"
+                row["video_guid"] = video_guid(b["guid"])
+                _apply_marks(row)
+                row["can_play"] = 1
+                row["play_item_guid"] = b["guid"]
+                row["play_error"] = ""
+                rows.append(row)
+            rows = clientmod.normalize_cards(rows, client)
+            _schedule_browse_probe(rows, request)
+            return JSONResponse({"code": 0, "msg": "", "data": {
+                "mdb_name": lib_name, "mdb_category": "Mix", "top_dir": "",
+                "dir": "", "total": total, "list": rows,
+                "jump_list": None}})
         if str(src.get("kind") or "") == "dblib":
             # 本地 .db 独立库：按 type_name 分类筛选 + 标题搜索 +
             # 分页，全部在本地 SQLite 内完成（零网络）。
@@ -2022,10 +2084,29 @@ async def _item_list_impl_inner(request: Request):
                 row["ancestor_category"] = "Mix"
                 row["video_guid"] = video_guid(b["guid"])
                 _apply_marks(row)
-                rows.append(_vod_directory_card(row))
+                # 修 bug「.db没播放详情页」：.db 是单源库，卡片不再
+                # 包 Directory 线路文件夹（点开只有线路墙、详情
+                # can_play=0 无播放页）；裸 guid Movie/TV 卡点开
+                # 直达播放详情页（选集/线路菜单在详情与播放页内），
+                # 与直播频道卡同口径。旧文件夹 guid 仍兼容解析。
+                row["can_play"] = 1
+                row["play_item_guid"] = b["guid"]
+                row["play_error"] = ""
+                rows.append(row)
             rows = clientmod.normalize_cards(rows, client)
             _schedule_browse_probe(rows, request)
             _schedule_dblib_tmdb_fill(briefs)
+            # 修 bug「.db海报蓝墙-开库才现抓」：列表一出就把本页海报
+            # 排后台回填，客户端随后请求海报时抢先入正缓存；节流去重
+            # 在 schedule_poster_prewarm 内，翻页重复打开不重复打图床。
+            try:
+                import poster_serve as _poster_serve
+                _poster_serve.schedule_poster_prewarm(
+                    request, [t.poster for t in titles])
+            except (ImportError, AttributeError, RuntimeError,
+                    ValueError, TypeError):  # 预热不拖列表
+                _log.debug("dblib list poster prewarm failed",
+                           exc_info=True)
             return JSONResponse({"code": 0, "msg": "", "data": {
                 "mdb_name": lib_name, "mdb_category": "Mix", "top_dir": "",
                 "dir": "", "total": total, "list": rows,
@@ -2181,11 +2262,18 @@ async def _item_list_impl_inner(request: Request):
     if ccat is not None:
         mdb_name = catalogmod.catalog_title(ccat)
         mdb_cat = catalogmod.catalog_mdb(ccat)
+        # 源池数据分流进现有虚拟库卡（不再出源池独立库卡）：
+        # 成人段只在福利开关开时计数/出条目（catalog_pool_* 已门控）。
+        import sourcepool as _pool
+        _pool_total = await asyncio.to_thread(
+            _pool.catalog_pool_count, ccat)
         # 扩展库走独立开关（不受海量主开关影响）；其余分类随海量主开关。
         if ccat in catalogmod.WELFARE_CATS:
-            _cat_gate = catalogmod._welfare_on() and catalog.available(ccat)
+            _cat_gate = catalogmod._welfare_on() and (
+                catalog.available(ccat) or _pool_total > 0)
         else:
-            _cat_gate = catalog_enabled() and catalog.available(ccat)
+            _cat_gate = catalog_enabled() and (
+                catalog.available(ccat) or _pool_total > 0)
         if not _cat_gate:
             return JSONResponse({"code": 0, "msg": "", "data": {
                 "mdb_name": mdb_name, "mdb_category": mdb_cat, "top_dir": "",
@@ -2216,8 +2304,25 @@ async def _item_list_impl_inner(request: Request):
         page_size = max(1, min(page_size, 100))
         offset = int(body["offset"]) if body.get("offset") is not None \
             else (page - 1) * page_size
-        total = catalog.total(ccat)
+        _cat_total = catalog.total(ccat) if catalog.available(ccat) else 0
+        _kw = str(body.get("keyword") or body.get("q")
+                  or body.get("title") or "").strip()
+        if _kw and _pool_total:
+            _pt, _pool_total = await asyncio.to_thread(
+                lambda: (None, _pool.catalog_pool_window(
+                    ccat, 0, 1, keyword=_kw)[1]))
+        total = _cat_total + _pool_total
         offset = max(0, min(offset, total))
+        _positions = _pool.merge_positions(
+            offset, page_size, _cat_total, _pool_total)
+        if not _positions and catalog.available(ccat):
+            # catalog 总数未物化报 0 时仍须深翻取窗（原行为），
+            # 否则首屏永远冷启动翻不出数据。
+            _positions = [("c", offset + i) for i in range(page_size)]
+        _cat_idx = [i for s, i in _positions if s == "c"]
+        _pool_idx = [i for s, i in _positions if s == "p"]
+        _cat_offset = _cat_idx[0] if _cat_idx else 0
+        _cat_limit = len(_cat_idx)
         # 分类深翻首次进入要顺序跨源抓页，慢源多时 10~20s；网页端网关等不到
         # 就统一回“网络异常”（TV/App 有更长的加载态与重试）。给首屏一个有界
         # 等待，超时先回同构空墙并让后台继续翻页，下次刷新/滚动即命中缓存。
@@ -2225,7 +2330,8 @@ async def _item_list_impl_inner(request: Request):
         # cancel get_window，把它内部已经拉到的页缓存/游标一起取消掉，
         # 空墙后客户端再刷还是冷启动，等于永远翻不出数据。
         _window_task = asyncio.ensure_future(
-            catalog.get_window(ccat, offset, page_size))
+            catalog.get_window(ccat, _cat_offset, _cat_limit)
+            if _cat_limit else asyncio.sleep(0, result=[]))
         _keep_window_task(_window_task)
         try:
             briefs = await asyncio.wait_for(
@@ -2235,7 +2341,8 @@ async def _item_list_impl_inner(request: Request):
             # 超时降级出已物化条目（缓存首屏），不再回空墙让用户
             # 以为库里没数据；后台翻页继续，下次打开补齐。
             briefs = catalog.cached_dense(
-                ccat, offset + page_size)[offset:offset + page_size]
+                ccat, _cat_offset + _cat_limit)[
+                _cat_offset:_cat_offset + _cat_limit]
         except asyncio.CancelledError:
             # 客户端断开：翻页任务继续跑完，把页缓存/游标留给用户重新打开。
             if not _window_task.done():
@@ -2247,10 +2354,30 @@ async def _item_list_impl_inner(request: Request):
             _log.warning("catalog window failed: cat=%s offset=%s",
                          ccat, offset, exc_info=True)
             briefs = catalog.cached_dense(
-                ccat, offset + page_size)[offset:offset + page_size]
+                ccat, _cat_offset + _cat_limit)[
+                _cat_offset:_cat_offset + _cat_limit]
         # 派生 4K 的总数在翻页后才准（total() 在此场景下返回实际找到的数）；
         # 先按旧总数翻、再按找到的数报，前端才不会对着空库一直翻页。
-        total = catalog.total(ccat)
+        total = (catalog.total(ccat) if catalog.available(ccat)
+                 else 0) + _pool_total
+        # 源池段按合并序插入：本地分页零网络，条目落 store 后
+        # 点开走 poolcat locator 回源详情（与原分流库同链）。
+        if _pool_idx:
+            _titles, _pt2 = await asyncio.to_thread(
+                _pool.catalog_pool_window, ccat, _pool_idx[0],
+                len(_pool_idx), keyword=_kw)
+            _pool_briefs = await asyncio.to_thread(
+                store.remember_merged,
+                [inj.brief_of(t) for t in _titles])
+        else:
+            _pool_briefs = []
+        _merged, _ci, _pi = [], 0, 0
+        for _side, _idx in _positions:
+            if _side == "c" and _ci < len(briefs):
+                _merged.append(briefs[_ci]); _ci += 1
+            elif _side == "p" and _pi < len(_pool_briefs):
+                _merged.append(_pool_briefs[_pi]); _pi += 1
+        briefs = _merged
         rows = _catalog_filter([_catalog_card(b, ccat) for b in briefs], body)
         rows = clientmod.normalize_cards(rows, client)
         _schedule_browse_probe(rows, request)
@@ -2622,6 +2749,11 @@ async def item_detail_impl(guid: str, request: Request):
         if _folder_og and not store.get_title_by_guid(_folder_og):
             prefetch_folder_binding(_folder_og)
         folder_detail = _vod_folder_detail(guid, _client_of(request))
+        if folder_detail is None and _folder_og:
+            # 冷文件夹卡（旧收藏/历史/缓存）：.db 本地反查重建后
+            # 再出详情，旧实现直接透传官方 404（没详情页）。
+            await _ensure_idj_folder_detail(_folder_og)
+            folder_detail = _vod_folder_detail(guid, _client_of(request))
         if folder_detail is not None:
             return folder_detail
     if guid == T4_LIB_GUID or t4_browser.node(guid):
@@ -3196,6 +3328,13 @@ async def episode_list_impl(guid: str, request: Request):
     tv = season["online_guid"] if season else None
     if not tv and store.get_title_by_guid(guid):
         tv = guid
+    if not tv:
+        # 冷剧集 guid：.db 本地反查重建 brief 后再出选集墙，
+        # 旧实现直接透传官方 404（详情页没选集）。
+        _cold = await _ensure_idj_folder_detail(guid)
+        if _cold is not None:
+            tv = _cold.get("guid") or guid
+            season = store.get_season(guid) or season
     if not tv:
         return await forward_upstream(request)
     _brief = store.get_title_by_guid(tv)

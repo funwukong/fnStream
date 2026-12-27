@@ -366,6 +366,26 @@ async def ext_status(request: Request, catalog_only: bool = False):
                      "engine": hongguo_engine.status()}}
 
 
+@router.get("/v/api/ext/poster-diagnostics")
+async def ext_poster_diagnostics():
+    """海报诊断（只读 GET）：计数器/最近失败 host·原因·状态码/
+    代理模式与是否配代理/熔断中 host，管理台卡片截图回传用。
+    不含代理地址与完整海报 URL。"""
+    import poster_proxy
+    import poster_serve
+    data = poster_proxy.poster_diagnostics()
+    try:
+        import dblib as _dblib
+        from app import config as _cfg
+        data["dblib_libs"] = _dblib.poster_diag_libs(_cfg)
+    except (ImportError, AttributeError, RuntimeError, ValueError):
+        data["dblib_libs"] = []
+    data["refill"] = {"pending": len(poster_serve._POSTER_REFILLING),
+                      "concurrency": poster_serve._POSTER_REFILL_CONCURRENCY,
+                      "budget_s": poster_serve._POSTER_REFILL_BUDGET_S}
+    return {"code": 0, "msg": "", "data": data}
+
+
 @router.get("/v/api/ext/diag/resume")
 async def ext_diag_resume(request: Request, guid: str = ""):
     """续播诊断（只读，内存）：最近 20 条续播事件 + 指定 guid 在各分区里的记录。

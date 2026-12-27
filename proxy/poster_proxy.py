@@ -19,6 +19,7 @@ import json
 import re
 import threading
 import time
+from time import time as _epoch_time
 import urllib.parse
 import weakref
 from collections import OrderedDict
@@ -76,15 +77,15 @@ def _poster_fallback() -> Response:
 
     旧版返回 SVG；浏览器能渲染，但 App/TV 原生图片加载器解不了 SVG，
     失败时 App 端直接显示空白。JPEG 各端都能解，至少能看到占位图。
-    占位图只给 60 秒缓存（之前是 3600 秒）：首屏并发打垮图床时失败
-    占位图会被 App 缓存一小时、第一页一直蓝着；60 秒后重进就能重试。
+    占位图 no-cache（此前 20 秒）：客户端不自动重刷海报，后台回填
+    成功后重进必须立即拿到真图，不能再被占位缓存钉住。
     """
     try:
         import base64 as _b64
         data = _b64.b64decode(_POSTER_FALLBACK_JPEG_B64)
         if data[:2] == b"\xff\xd8":
             return Response(data, media_type="image/jpeg",
-                            headers={"Cache-Control": "max-age=20"})
+                            headers={"Cache-Control": "no-cache, max-age=0, must-revalidate"})
     except (ValueError, TypeError):
         _log.debug("_poster_fallback failed", exc_info=True)
         pass
@@ -96,12 +97,22 @@ def _poster_fallback() -> Response:
     font-size="26" font-weight="700">在线影视</text>
 </svg>"""
     return Response(svg, media_type="image/svg+xml; charset=utf-8",
-                    headers={"Cache-Control": "max-age=20"})
+                    headers={"Cache-Control": "no-cache, max-age=0, must-revalidate"})
+
+
+# 修 bug「.db海报蓝墙-裸UA被图床403」：样本图床无 UA 403、裸
+# Mozilla/5.0 虽可过但不少图床按完整浏览器指纹放行；统一完整
+# Chrome UA + 图片 Accept，403 时 serve 侧再带本站 Referer 重试。
+_POSTER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+              "AppleWebKit/537.36 (KHTML, like Gecko) "
+              "Chrome/122.0.0.0 Safari/537.36")
+_POSTER_ACCEPT = "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"
 
 
 def _poster_fetch_headers(url: str) -> dict:
-    """海报上游抓取请求头：UA + 豆瓣 Referer（其余图床不带 Referer）。"""
-    headers = {"User-Agent": "Mozilla/5.0"}
+    """海报上游抓取请求头：完整浏览器 UA + 图片 Accept + 豆瓣 Referer。"""
+    headers = {"User-Agent": _POSTER_UA, "Accept": _POSTER_ACCEPT,
+               "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"}
     host = urllib.parse.urlsplit(url).netloc.lower()
     # 豆瓣图床需要带豆瓣 Referer，否则可能 403
     if host.endswith("doubanio.com") or host.endswith("douban.com") or \
@@ -167,18 +178,23 @@ _POSTER_OK_TTL = 6 * 3600
 # 8MB 覆盖高清海报/backdrop，超限拒绝入缓存并按抓取失败占位。
 POSTER_MAX_BYTES = 8 * 1024 * 1024
 
-# 海报回源预算（单张）：排队+抓取（含全部重试）总墙钟 4s 封顶，单次
-# GET 超时 3s；信号量只留一层——全局 12 + 单 host 4，排队超 2s 直接
-# 占位（不再叠加 load 层全局门）。响应慢于 3s（哪怕最终 200）也计入
-# 熔断计数：慢图床与坏图床对海报墙的伤害相同。
-_POSTER_DEADLINE_S = 3.0  # 载入慢优化：慢图床更快占位+后台回填，不拖海报墙
+# 海报回源预算（单张，前台）：排队+抓取（含全部重试）总墙钟封顶，
+# 单次 GET 超时 3s；信号量只留一层——全局 12 + 单 host 4，排队超 1.2s
+# 直接占位（不再叠加 load 层全局门）。
+# 修 bug「.db海报蓝墙」：慢但成功的 200 不再计熔断（旧口径慢成功也
+# 计失败，慢图床连续 3 张成功就熔断整墙蓝）；只有真失败才熔断。
+_POSTER_DEADLINE_S = 3.0  # 1.7.3 载入慢优化：慢图床更快占位+后台回填
 _POSTER_PER_TRY_TIMEOUT_S = 3.0
 _POSTER_QUEUE_WAIT_S = 1.2
 _POSTER_GLOBAL_LIMIT = 12
 _POSTER_HOST_LIMIT = 4
-_POSTER_SLOW_S = 2.0  # 慢成功不再熔断（见 _record），仅保留阈值常量
 _POSTER_CIRCUIT_THRESHOLD = 3
-_POSTER_CIRCUIT_COOLDOWN_S = 15.0  # 真机海报墙全占位：60s 太长，15s+half-open 快恢复
+_POSTER_CIRCUIT_COOLDOWN_S = 15.0  # 1.7.3：15s+half-open 快恢复
+# 后台回填预算（单张）：不挡用户请求，单次超时与总预算放宽，让慢图床
+# （直连超时后切代理、单张数秒）也能回填成功；排队等待也放宽。
+_POSTER_BG_DEADLINE_S = 14.0
+_POSTER_BG_PER_TRY_TIMEOUT_S = 8.0
+_POSTER_BG_QUEUE_WAIT_S = 6.0
 
 # 海报专用连接池（借鉴上游 poster_http）：与播放/预热/建库共用的 ext 池
 # 隔离，预热/建库高峰耗尽 ext 连接时海报墙不被抢连接；keepalive 同宽
@@ -190,14 +206,148 @@ _POSTER_POOL_MAX_KEEPALIVE = 32
 _POSTER_POOL_KEEPALIVE_EXPIRY_S = 300.0
 
 
-def make_poster_client() -> httpx.AsyncClient:
-    """海报专用 AsyncClient（独立连接池，见上方常量说明）。"""
-    return httpx.AsyncClient(
-        timeout=httpx.Timeout(30), trust_env=False, follow_redirects=True,
-        limits=httpx.Limits(
-            max_connections=_POSTER_POOL_MAX_CONNECTIONS,
-            max_keepalive_connections=_POSTER_POOL_MAX_KEEPALIVE,
-            keepalive_expiry=_POSTER_POOL_KEEPALIVE_EXPIRY_S))
+# 当前海报抓取的总预算截止（loop.time() 绝对戳）：_poster_get_retry
+# 设置，PosterClient auto 模式据此把剩余预算分给直连/代理两次尝试，
+# 避免直连耗满单次超时后代理重试超出总预算被外层取消。
+_POSTER_DEADLINE_CTX: contextvars.ContextVar[float | None] = \
+    contextvars.ContextVar("poster_deadline", default=None)
+
+
+def set_poster_deadline(deadline: float | None):
+    return _POSTER_DEADLINE_CTX.set(deadline)
+
+
+def reset_poster_deadline(token) -> None:
+    _POSTER_DEADLINE_CTX.reset(token)
+
+
+# auto 模式直连出现这些连接级失败时学习该 host 并切代理重试
+# （与 netutil 资源站口径一致；HTTP 4xx/5xx 能连上，换代理无意义）。
+_POSTER_CONN_ERRORS = (
+    httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout,
+    httpx.PoolTimeout, httpx.WriteTimeout, httpx.RemoteProtocolError,
+    httpx.LocalProtocolError,
+)
+
+
+class PosterClient:
+    """海报专用客户端：独立连接池 + 尊重资源站代理模式。
+
+    修 bug「.db海报蓝墙」：此前专用池 trust_env=False 且不读
+    source_proxy，等于 NAS 直连图床——用户配了资源站代理（on/auto）
+    海报也不走，图床直连不通/极慢时整墙蓝。现按模式选路，池隔离与
+    keepalive 不变（直连/代理各一个海报专用池，32 连接/300s）：
+      * off 或未配代理：直连；
+      * on：全走代理；
+      * auto：默认直连，直连连接级失败时学习该 host（与资源站共用
+        netutil 学习表）并切代理重试同一次请求，后续同 host 直走
+        代理，30 分钟后复检直连（netutil 既有口径）。
+    模式/代理地址每次请求现读配置，管理台改代理立即生效（代理地址
+    变了就换新代理池、关旧池），不用重启。
+    """
+
+    def __init__(self):
+        self._direct: httpx.AsyncClient | None = None
+        self._proxied: httpx.AsyncClient | None = None
+        self._proxied_url = ""
+        self._closed = False
+
+    @property
+    def is_closed(self) -> bool:
+        return self._closed
+
+    @staticmethod
+    def _new_client(proxy: str = "") -> httpx.AsyncClient:
+        kwargs = dict(
+            timeout=httpx.Timeout(30), trust_env=False,
+            follow_redirects=True,
+            limits=httpx.Limits(
+                max_connections=_POSTER_POOL_MAX_CONNECTIONS,
+                max_keepalive_connections=_POSTER_POOL_MAX_KEEPALIVE,
+                keepalive_expiry=_POSTER_POOL_KEEPALIVE_EXPIRY_S))
+        if proxy:
+            kwargs["proxy"] = proxy
+        return httpx.AsyncClient(**kwargs)
+
+    def _ensure_direct(self) -> httpx.AsyncClient:
+        if self._direct is None or self._direct.is_closed:
+            self._direct = self._new_client()
+        return self._direct
+
+    async def _ensure_proxied(self, proxy: str) -> httpx.AsyncClient | None:
+        if self._proxied is not None and (
+                self._proxied_url != proxy or self._proxied.is_closed):
+            old, self._proxied = self._proxied, None
+            await old.aclose()
+        if self._proxied is None:
+            try:
+                self._proxied = self._new_client(proxy)
+                self._proxied_url = proxy
+            except (ValueError, ImportError, httpx.InvalidURL):
+                # 代理地址非法/缺 socks 依赖：不让海报整墙陪葬，
+                # 回退直连并明示日志（配置入口已校验，属兜底）。
+                _log.warning("海报代理池构造失败，回退直连", exc_info=True)
+                return None
+        return self._proxied
+
+    async def get(self, url, headers=None, timeout=None, **kwargs):
+        import netutil
+        mode = netutil.proxy_mode()
+        proxy = netutil.source_proxy() if mode != "off" else ""
+        host = (urllib.parse.urlsplit(str(url)).hostname or "").lower()
+        budget = 30.0 if timeout is None else float(timeout)
+        deadline = _POSTER_DEADLINE_CTX.get()
+        remain = None
+        if deadline is not None:
+            try:
+                remain = deadline - asyncio.get_running_loop().time()
+            except RuntimeError:
+                _log.debug("poster client deadline without loop",
+                           exc_info=True)
+                remain = budget
+            budget = min(budget, max(0.1, remain))
+        if not proxy or mode == "off":
+            return await self._ensure_direct().get(
+                url, headers=headers, timeout=budget, **kwargs)
+        if mode == "on" or (host and netutil.host_needs_proxy(host)):
+            proxied = await self._ensure_proxied(proxy)
+            client = proxied or self._ensure_direct()
+            return await client.get(url, headers=headers,
+                                    timeout=budget, **kwargs)
+        # auto 且未学习：先直连。两次尝试按总预算分（前台 4s 而非
+        # 单次 3s：直连约 45%、代理留 55%，样本图床代理单张
+        # 1.5-1.7s 才够），慢直连不把代理机会耗光。
+        total = remain if remain is not None else budget
+        total = max(0.6, total)
+        started = time.monotonic()
+        direct_budget = max(0.3, total * 0.45)
+        try:
+            return await self._ensure_direct().get(
+                url, headers=headers, timeout=direct_budget, **kwargs)
+        except _POSTER_CONN_ERRORS:
+            netutil.mark_host_proxy(host)
+            _log.info("海报直连失败切代理 host=%s", host)
+            proxied = await self._ensure_proxied(proxy)
+            if proxied is None:
+                raise
+            left = total - (time.monotonic() - started)
+            if deadline is not None:
+                left = min(left, deadline
+                           - asyncio.get_running_loop().time())
+            return await proxied.get(
+                url, headers=headers, timeout=max(0.3, left), **kwargs)
+
+    async def aclose(self) -> None:
+        self._closed = True
+        for client in (self._direct, self._proxied):
+            if client is not None:
+                await client.aclose()
+        self._direct = self._proxied = None
+
+
+def make_poster_client() -> PosterClient:
+    """海报专用客户端（独立连接池 + 代理模式，见 PosterClient）。"""
+    return PosterClient()
 
 
 # ---- 海报失败分级 + 计数器（全面分析第一批⑤）----
@@ -230,6 +380,58 @@ def _count(name: str) -> None:
     _POSTER_COUNTERS[name] = _POSTER_COUNTERS.get(name, 0) + 1
 
 
+# 修 bug「.db海报蓝墙-无诊断只能猜」：最近失败环形记录（host/原因/
+# 状态码/代理模式/是否配代理），管理台诊断卡可截图回传。只记 host
+# 不记完整 URL/代理地址，避免截图泄露凭证类信息。
+_POSTER_RECENT_FAILURES: list[dict] = []
+_POSTER_RECENT_MAX = 30
+
+
+def _proxy_diag() -> tuple[str, bool]:
+    try:
+        import netutil
+        return str(netutil.proxy_mode() or "auto"), bool(
+            netutil.source_proxy())
+    except (ImportError, AttributeError, RuntimeError, ValueError):
+        _log.debug("poster proxy diag failed", exc_info=True)
+        return "unknown", False
+
+
+def record_poster_failure(host: str, reason: str, status: int = 0) -> None:
+    mode, configured = _proxy_diag()
+    _POSTER_RECENT_FAILURES.append({
+        "host": str(host or ""), "reason": str(reason or ""),
+        "status": int(status or 0), "proxy_mode": mode,
+        "proxy_configured": configured, "ts": int(_epoch_time())})
+    del _POSTER_RECENT_FAILURES[:-_POSTER_RECENT_MAX]
+
+
+def poster_diagnostics() -> dict:
+    """海报诊断快照（只读）：计数器+最近失败+熔断 host+代理模式。"""
+    mode, configured = _proxy_diag()
+    circuits = []
+    for queue in list(_queues.values()):
+        for host, (count, until) in list(queue.failures.items()):
+            remain = until - time.monotonic()
+            if count >= _POSTER_CIRCUIT_THRESHOLD and remain > 0:
+                circuits.append({"host": host, "failures": count,
+                                 "cooldown_s": round(remain, 1)})
+    return {
+        "counters": poster_counters(),
+        "recent_failures": list(reversed(_POSTER_RECENT_FAILURES)),
+        "circuits": circuits,
+        "proxy_mode": mode, "proxy_configured": configured,
+        "ok_cached": len(_POSTER_OK_CACHE),
+        "limits": {"host": _POSTER_HOST_LIMIT,
+                   "global": _POSTER_GLOBAL_LIMIT,
+                   "foreground_deadline_s": _POSTER_DEADLINE_S,
+                   "queue_wait_s": _POSTER_QUEUE_WAIT_S,
+                   "neg_ttl_s": _POSTER_NEG_TTL,
+                   "circuit_threshold": _POSTER_CIRCUIT_THRESHOLD,
+                   "circuit_cooldown_s": _POSTER_CIRCUIT_COOLDOWN_S},
+    }
+
+
 def poster_counters() -> dict:
     """海报计数器快照（status 用）+ 当前负缓存条数。"""
     return {**_POSTER_COUNTERS, "neg_cached": len(_POSTER_NEG_CACHE)}
@@ -238,6 +440,7 @@ def poster_counters() -> dict:
 def reset_poster_counters() -> None:
     for key in _POSTER_COUNTERS:
         _POSTER_COUNTERS[key] = 0
+    _POSTER_RECENT_FAILURES.clear()
 
 
 def set_last_reason(reason: str) -> None:
@@ -289,27 +492,32 @@ class PosterQueue:
         count, until = self.failures.get(host, (0, 0))
         return count >= _POSTER_CIRCUIT_THRESHOLD and time.monotonic() < until
 
-    def _record(self, host, status: int, elapsed: float) -> None:
-        """回源结果记账：0/403/429/5xx 计失败（连续 3 次熔断 60s）。
+    def circuit_remaining(self, host) -> float:
+        """熔断剩余秒数（未熔断为 0）：后台回填跨冷却等待用，
+        睡到冷却结束再试，而不是在熔断期内反复齐射。"""
+        count, until = self.failures.get(host, (0, 0))
+        if count < _POSTER_CIRCUIT_THRESHOLD:
+            return 0.0
+        return max(0.0, until - time.monotonic())
 
-        真机日志/截图：慢成功计失败+60s 熔断使海报墙全占位。
-        现冷却缩到 15s 且到期 half-open 单探针、后台回填 17s
-        后补图；404 是单图缺失不熔断整 host；快速 200 清零。"""
-        if status == 404:
+    def _record(self, host, status: int, elapsed: float) -> None:
+        """回源结果记账：200 真图无论快慢清零（慢成功不熔断，修 bug
+        「.db海报蓝墙」）；404 是单图缺失不熔断整 host（1.7.3）；
+        0/403/429/5xx 计失败，连续 3 次熔断 15s、到期 half-open。"""
+        if status == 200:
+            self.failures.pop(host, None)
+        elif status == 404:
             return
-        if (status == 0 or status in (403, 429) or status >= 500
-                or elapsed > _POSTER_SLOW_S):
+        elif status == 0 or status in (403, 429) or status >= 500:
             now = time.monotonic()
             count, until = self.failures.pop(host, (0, 0))
             count = count + 1 if now < until else 1
             if count == _POSTER_CIRCUIT_THRESHOLD:
-                _log.warning("海报图床连续失败/过慢，暂停回源 15 秒 host=%s",
+                _log.warning("海报图床连续失败，暂停回源 15 秒 host=%s",
                              host)
             self.failures[host] = (count, now + _POSTER_CIRCUIT_COOLDOWN_S)
             if len(self.failures) > 256:
                 self.failures.popitem(last=False)
-        elif status == 200:
-            self.failures.pop(host, None)
 
     async def load(self, key, fetch, register):
         # 同 key 去重（pending 单飞）：并发点同一张图只回源一次；
@@ -321,22 +529,31 @@ class PosterQueue:
             task.add_done_callback(lambda done: self.pending.pop(key, None))
         return await asyncio.shield(task)
 
-    async def upstream(self, host, fetch):
-        response, _reason = await self.upstream_reasoned(host, fetch)
+    async def upstream(self, host, fetch, *, queue_wait_s=None,
+                       deadline_s=None):
+        response, _reason = await self.upstream_reasoned(
+            host, fetch, queue_wait_s=queue_wait_s, deadline_s=deadline_s)
         return response
 
-    async def upstream_reasoned(self, host, fetch):
+    async def upstream_reasoned(self, host, fetch, *, queue_wait_s=None,
+                                deadline_s=None):
         """回源并返回 (response|None, reason)。
 
         reason 分级（⑤）：ok / queue（排队超限，瞬时）/ circuit
         （熔断，瞬时）/ fetch_fail（真失败）。瞬时占位不入负缓存，
         由调用方按 POSTER_TRANSIENT_REASONS 判定；计数器同步记账。
+        queue_wait_s/deadline_s 缺省前台口径（1.2s/4s）；后台回填
+        传放宽口径（6s/14s），慢图床也能回填成功。
         """
+        queue_wait = _POSTER_QUEUE_WAIT_S if queue_wait_s is None \
+            else queue_wait_s
+        deadline = _POSTER_DEADLINE_S if deadline_s is None else deadline_s
         # 熔断先行：已熔断的图床直接占位，不进队列排队（旧实现先拿
         # 信号量再查熔断，队列里堆满等 20s+ 的请求，海报 69s 才回）。
         if self._circuit_open(host):
             _count("circuit")
             set_last_reason("circuit")
+            record_poster_failure(host, "circuit", 0)
             return None, "circuit"
         # half-open：冷却到期后只放一个探针，其余仍占位，
         # 探针成功清零、失败重新熔断，避免到期瞬间整墙涌入。
@@ -350,14 +567,14 @@ class PosterQueue:
             self._probing.add(host)
             _is_probe = True
         try:
-            return await self._upstream_inner(host, fetch)
+            return await self._upstream_inner(host, fetch, queue_wait, deadline)
         finally:
             if _is_probe:
                 self._probing.discard(host)
 
-    async def _upstream_inner(self, host, fetch):
+    async def _upstream_inner(self, host, fetch, queue_wait, deadline):
         started = time.monotonic()
-        queue_deadline = started + _POSTER_QUEUE_WAIT_S
+        queue_deadline = started + queue_wait
         # 先单 host 后全局：等 host 名额时不占全局名额，免得一个慢图床
         # 的排队者把全局 12 个名额全占住、饿死其它图床。
         host_sem = self._limit(host, _POSTER_HOST_LIMIT)
@@ -369,6 +586,7 @@ class PosterQueue:
         except asyncio.TimeoutError:
             _count("queue")
             set_last_reason("queue")
+            record_poster_failure(host, "queue", 0)
             return None, "queue"
         try:
             try:
@@ -378,6 +596,7 @@ class PosterQueue:
             except asyncio.TimeoutError:
                 _count("queue")
                 set_last_reason("queue")
+                record_poster_failure(host, "queue", 0)
                 return None, "queue"
             try:
                 if self._circuit_open(host):
@@ -385,12 +604,14 @@ class PosterQueue:
                     set_last_reason("circuit")
                     return None, "circuit"
                 fetch_started = time.monotonic()
-                remain = _POSTER_DEADLINE_S - (fetch_started - started)
+                remain = deadline - (fetch_started - started)
                 if remain <= 0:
-                    self._record(host, 0, fetch_started - started)
-                    _count("fetch_fail")
-                    set_last_reason("fetch_fail")
-                    return None, "fetch_fail"
+                    # 排队耗尽总预算是本地拥堵、不是图床真失败：
+                    # 按 queue 瞬时占位，不计熔断、不入负缓存。
+                    _count("queue")
+                    set_last_reason("queue")
+                    record_poster_failure(host, "queue", 0)
+                    return None, "queue"
                 try:
                     response = await asyncio.wait_for(fetch(), timeout=remain)
                 except asyncio.TimeoutError:
@@ -398,6 +619,7 @@ class PosterQueue:
                     self._record(host, 0, time.monotonic() - fetch_started)
                     _count("fetch_fail")
                     set_last_reason("fetch_fail")
+                    record_poster_failure(host, "timeout", 0)
                     return None, "fetch_fail"
                 elapsed = time.monotonic() - fetch_started
             finally:
@@ -421,6 +643,7 @@ class PosterQueue:
         # response 原样返回，调用方仍按状态码处理并出占位。
         _count("fetch_fail")
         set_last_reason("fetch_fail")
+        record_poster_failure(host, "fetch_fail", status)
         return response, "fetch_fail"
 
 
@@ -724,6 +947,15 @@ def _sniff_image(head: bytes) -> str:
         return "image/jpeg"
     if head[:6] in (b"GIF87a", b"GIF89a"):
         return "image/gif"
+    if head[4:12] in (b"ftypavif", b"ftypavis", b"ftypheic",
+                      b"ftypheix", b"ftypmif1"):
+        return "image/avif"
+    if head[:2] == b"BM":
+        return "image/bmp"
+    if head[:4] == b"\x00\x00\x01\x00":
+        return "image/x-icon"
+    if head[:4] in (b"II*\x00", b"MM\x00*"):
+        return "image/tiff"
     return ""
 
 

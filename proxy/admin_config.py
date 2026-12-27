@@ -590,6 +590,7 @@ async def ext_set_config(request: Request):
         patch["skip_outro_seconds"] = cfgmod.clamp_skip_seconds(
             patch["skip_outro_seconds"])
     sources_changed = False
+    _dblib_purge_ids = set()
     if "sources" in body and isinstance(body["sources"], list):
         cur = {s["id"]: s for s in config.all_sources()}
         for ch in body["sources"]:
@@ -606,13 +607,30 @@ async def ext_set_config(request: Request):
                 if isinstance(ch.get("loose_filter"), bool):
                     cur[sid]["loose_filter"] = ch["loose_filter"]
                 if isinstance(ch.get("adult"), bool):
-                    cur[sid]["adult"] = ch["adult"] and bool(cur[sid].get("standalone"))
+                    _new_adult = ch["adult"] and bool(cur[sid].get("standalone"))
+                    if str(cur[sid].get("kind") or "") == "dblib" and \
+                            bool(cur[sid].get("adult")) != _new_adult:
+                        _dblib_purge_ids.add(str(sid))
+                    cur[sid]["adult"] = _new_adult
+                # 修 bug「资源站页停用 .db 不清存量 brief」：批量
+                # 保存停用后旧 brief/直连仍可播；成人标记变化同理。
+                if str(cur[sid].get("kind") or "") == "dblib" and \
+                        isinstance(ch.get("enabled"), bool) and \
+                        ch["enabled"] is False:
+                    _dblib_purge_ids.add(str(sid))
         patch["sources"] = list(cur.values())
     # 回显被忽略的键（P1-B5）：不在 allowed 集里的 body 键、非法 hot_*
     # 被剔除的键、save() 丢弃的未知键，避免“保存成功但不生效”的假象。
     _ignored = sorted({k for k in body.keys() if k not in allowed and k != "sources"}
                       | set(_dropped))
     _save_result = await config.save_async(patch)
+    if _dblib_purge_ids:
+        try:
+            from store import store as _store
+            await asyncio.to_thread(
+                _store.forget_providers, _dblib_purge_ids)
+        except (ImportError, AttributeError, RuntimeError, ValueError):
+            _log.debug("config dblib purge brief failed", exc_info=True)
     if sources_changed:
         # 资源站页启停 idj/guoapp 已装源：同步 registry 启用位与
         # 「新」标记，避免与订阅安装列表状态分叉（两处管理同一批源）。
@@ -671,6 +689,15 @@ async def ext_set_config(request: Request):
         # 扩展库独立开关切换 → 立即重建分类路由（开=补建 ADULT 池，关=清掉），
         # 否则打开开关后扩展库卡要等下次路由过期才出现。
         _schedule_routes_refresh()
+    if "welfare_library_enabled" in patch:
+        # 源池成人分流库随福利开关即时启用/停用（关=不分流不显示），
+        # 不等 60 秒周期同步；失败只记日志，周期同步仍会兜底。
+        try:
+            import sourcepool as _pool
+            await asyncio.to_thread(_pool.sync_category_libs, config)
+        except (ImportError, AttributeError, OSError, RuntimeError,
+                TypeError, ValueError):
+            _log.debug("poolcat adult lib sync failed", exc_info=True)
     return {"code": 0, "msg": "saved", "ignored_keys": _ignored}
 
 

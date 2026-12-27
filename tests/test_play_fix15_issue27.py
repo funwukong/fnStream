@@ -172,7 +172,8 @@ def test_item_list_cache_byte_cap_and_waiters():
 def test_poster_refill_circuit_delay_aligned():
     import poster_serve
     src = Path(poster_serve.__file__).read_text(encoding="utf-8")
-    assert 'delay = 17.0 if reason == "circuit"' in src
+    # 合并口径：回填跨熔断冷却等待（circuit_remaining）而非固定 17s
+    assert "circuit_remaining(host)" in src
 
 
 def test_foreground_lag_rate_limited():

@@ -21,7 +21,7 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 
 import dblib
-from admin_common import _require_admin_write
+from admin_common import _require_admin, _require_admin_write
 from fnlog import get_logger
 
 _log = get_logger("app")
@@ -46,10 +46,46 @@ def _find(config, source_id: str) -> dict | None:
                  and dblib.is_dblib(s)), None)
 
 
+async def _prewarm_dblib_posters(request, config,
+                                 source_id: str = "") -> None:
+    """后台预热 .db 首屏海报进正缓存（修 bug「.db海报蓝墙」）。
+
+    导入后只预热该库、管理台库列表预热全部启用库，各取首屏 48 张；
+    节流/去重/并发在 poster_serve.schedule_poster_prewarm 内，
+    失败只记日志不影响导入/列表结果。"""
+    try:
+        import poster_serve
+        srcs = [s for s in config.all_sources() if dblib.is_dblib(s)
+                and s.get("enabled", True)
+                and (not source_id
+                     or str(s.get("id") or "") == source_id)]
+        for src in srcs:
+            titles, _total = await asyncio.to_thread(
+                dblib.window, src, 0, 48)
+            poster_serve.schedule_poster_prewarm(
+                request, [t.poster for t in titles])
+    except (ImportError, AttributeError, RuntimeError, ValueError,
+            TypeError, OSError):  # 预热失败不拖主链路
+        _log.debug("dblib poster prewarm failed", exc_info=True)
+
+
+def _schedule_dblib_prewarm(request, config, source_id: str = "") -> None:
+    try:
+        from app import _managed_task
+        _managed_task(_prewarm_dblib_posters(request, config, source_id),
+                      name="dblib-poster-prewarm")
+    except (ImportError, RuntimeError):
+        _log.debug("dblib poster prewarm schedule failed", exc_info=True)
+
+
 @router.get("/v/api/ext/dblib/list")
-async def ext_dblib_list():
+async def ext_dblib_list(request: Request):
+    # 修 bug「.db浏览接口无令牌」：库列表含成人库名/分类，
+    # 读接口同样须管理令牌/会话（写门对 GET 放行，故显式校验）。
+    await _require_admin(request)
     from app import config
     libs = await asyncio.to_thread(dblib.list_libs, config)
+    _schedule_dblib_prewarm(request, config)
     return {"code": 0, "msg": "", "data": {"libs": libs,
                                            "max_mb": dblib.MAX_BYTES // (1024 * 1024)}}
 
@@ -109,6 +145,7 @@ async def ext_dblib_upload(request: Request):
                     _log.debug("dblib tmp cleanup failed: %s", path,
                                exc_info=True)
     _clear_caches(result["id"], purge=result["overwritten"])
+    _schedule_dblib_prewarm(request, config, str(result["id"]))
     return {"code": 0, "msg": "", "data": result}
 
 
@@ -155,7 +192,7 @@ async def ext_dblib_remove(request: Request):
 
 @router.post("/v/api/ext/dblib/update")
 async def ext_dblib_update(request: Request):
-    """改名 / 改成人标记（id 不变，guid 与进度不受影响）。"""
+    """改名 / 改成人标记 / 直连播放开关（id 不变，guid 与进度不受影响）。"""
     from app import config
     try:
         body = await request.json()
@@ -180,19 +217,36 @@ async def ext_dblib_update(request: Request):
             adult_changed = bool(body.get("adult")) != bool(
                 row.get("adult"))
             row["adult"] = bool(body.get("adult"))
+        if "direct_play" in body:
+            row["db_direct_play"] = bool(body.get("direct_play"))
     await asyncio.to_thread(config.set_sources, sources)
+    if "direct_play" in body:
+        # 直连开关原地翻存量 brief 标记（含合并 brief 的 .db 线），
+        # 续播/收藏不重进库也立即按新口径播/恢复代理。
+        try:
+            from app import store as _store
+            await asyncio.to_thread(
+                _store.refresh_dblib_direct, str(src["id"]),
+                bool(body.get("direct_play")))
+        except (ImportError, AttributeError, RuntimeError, ValueError):
+            _log.debug("dblib direct refresh failed", exc_info=True)
     # 只有成人标记变化才 purge brief（隔离口径变了）；单纯改名
-    # purge 会把已入库条目全清、进度关联短暂断链。
+    # purge 会把已入库条目全清、进度关联短暂断链。purge 后冷
+    # 详情/播放经 .db 本地反查重建，续播不断链。
     _clear_caches(str(src["id"]), purge=adult_changed)
     updated = _find(config, str(src["id"])) or {}
     return {"code": 0, "msg": "", "data": {
         "id": src["id"], "name": updated.get("name"),
-        "adult": bool(updated.get("adult"))}}
+        "adult": bool(updated.get("adult")),
+        "direct_play": bool(updated.get("db_direct_play"))}}
 
 
 @router.get("/v/api/ext/dblib/browse")
 async def ext_dblib_browse(request: Request):
-    """库内浏览预览：分类筛选 + 标题搜索 + 分页（管理台核对用）。"""
+    """库内浏览预览：分类筛选 + 标题搜索 + 分页（管理台核对用）。
+
+    含成人库全部标题/海报，须管理令牌/会话（同 list 口径）。"""
+    await _require_admin(request)
     from app import config
     src = _find(config, str(request.query_params.get("id") or ""))
     if src is None:

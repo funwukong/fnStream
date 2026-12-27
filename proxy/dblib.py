@@ -7,7 +7,9 @@
 浏览/分类/搜索直接查本地 SQLite（只读连接），条目映射成
 ``providers.OnlineTitle``，guid 走既有约定
 ``md5("on_<provider>_<vodid>")``（provider=源 id），播放线路是
-m3u8/mp4 直链 Episode，走既有 preset/代理/去广告链路，不直连。
+m3u8/mp4 直链 Episode，默认走既有 preset/代理/去广告链路；
+库列表勾「直连播放」（源行 ``db_direct_play``）后客户端直接播
+原地址，取消恢复代理，重传保留开关。
 
 同名重传覆盖：源 id 由库名派生（``db-<md5(name)[:12]>``），同名
 重传命中同一源 id、原子替换文件，vod_id 不变的条目 guid 稳定，
@@ -53,7 +55,21 @@ _ALIASES: dict[str, tuple[str, ...]] = {
     "poster": ("vod_pic", "pic", "poster", "cover", "image", "img",
                "vod_poster", "poster_url", "thumb", "vod_pic_url",
                "pic_url", "cover_url", "thumbnail", "img_url",
-               "poster_path", "vod_thumb", "image_url"),
+               "poster_path", "vod_thumb", "image_url",
+               # 修 bug「.db海报列名没认出来整墙蓝」：另一份 .db 海报列
+               # 可能是这些名字（生成器/采集器口径不一），全认；
+               # backdrop/fanart 排最后，只作无竖版海报时兜底。
+               "cover_image", "poster_image", "vod_image", "image_path",
+               "pic_path", "img_path", "cover_path", "thumb_url",
+               "thumbnail_url", "vod_poster_url", "picurl", "imgurl",
+               "vod_pic_thumb", "pic_thumb", "vod_pic_slide",
+               "pic_slide", "haibao", "fengmian", "海报", "封面",
+               "图片", "海报地址", "封面图", "海报图",
+               "backdrop", "vod_backdrop", "fanart", "banner",
+               "vod_banner"),
+    # 相对海报路径的拼接基准（采集库常带站点域名列）
+    "base_url": ("base_url", "site_url", "site_domain", "domain",
+                 "vod_site", "pic_domain", "image_domain", "img_domain"),
     "play_url": ("play_url", "url", "video_url", "m3u8", "stream_url",
                  "link", "playurl", "media_url", "vod_url", "play_link",
                  "stream", "hls", "m3u8_url", "episode_url",
@@ -75,6 +91,11 @@ _ALIASES: dict[str, tuple[str, ...]] = {
     "episode": ("vod_episode", "episode", "episode_no", "ep_no", "vod_ep"),
 }
 _REQUIRED = ("title",)  # 另需 play_url / vod_play_url 至少其一
+# 字段映射版本：别名表扩充后存量库 config 行里的旧映射必须刷新，
+# 否则新认的海报列对已导入库不生效、还得重传（修 bug 同上）。
+DB_META_VERSION = 2
+BLOB_POSTER_PREFIX = "fnstream-blobposter://"
+_BLOB_POSTER_MAX = 3 * 1024 * 1024
 _PREFERRED_TABLES = ("videos", "vod", "video", "movies", "movie", "list",
                      "items", "data")
 _SQLITE_MAGIC = b"SQLite format 3\x00"
@@ -191,31 +212,152 @@ def _extract_urls(value: str) -> list[str]:
     return out
 
 
-def _normalize_poster(value: str) -> str:
-    urls = _poster_urls(value)
+def _blob_poster_ref(value) -> str:
+    """海报列是图片 BLOB 字节 -> 落盘 state 并返回 blob 引用。
+
+    离线 .db 常把封面图直接存 BLOB；此前 str(bytes) 变成 repr
+    垃圾、判定无海报。按内容哈希落盘（同图一份），引用只带哈希，
+    serve 侧按哈希读文件，路径不由外部输入拼。"""
+    if not isinstance(value, (bytes, bytearray, memoryview)):
+        return ""
+    data = bytes(value)
+    if not data or len(data) > _BLOB_POSTER_MAX:
+        return ""
+    head = data[:16]
+    ext = ""
+    if head[:3] == b"\xff\xd8\xff":
+        ext = "jpg"
+    elif head[:8] == b"\x89PNG\r\n\x1a\n":
+        ext = "png"
+    elif head[:6] in (b"GIF87a", b"GIF89a"):
+        ext = "gif"
+    elif head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        ext = "webp"
+    elif head[4:12] in (b"ftypavif", b"ftypavis"):
+        ext = "avif"
+    if not ext:
+        return ""
+    digest = hashlib.md5(data).hexdigest()
+    try:
+        folder = state_dir() / "poster_blob"
+        folder.mkdir(parents=True, exist_ok=True)
+        dest = folder / f"{digest}.{ext}"
+        if not dest.is_file():
+            tmp = folder / f".{digest}.tmp"
+            tmp.write_bytes(data)
+            os.replace(tmp, dest)
+    except OSError:
+        _log.debug("dblib blob poster write failed", exc_info=True)
+        return ""
+    return f"{BLOB_POSTER_PREFIX}{digest}.{ext}"
+
+
+def blob_poster_path(ref: str) -> Path | None:
+    """blob 海报引用 -> 落盘路径（只认哈希名，防路径穿越）。"""
+    name = str(ref or "")[len(BLOB_POSTER_PREFIX):]
+    if not re.fullmatch(r"[0-9a-f]{32}\.(jpg|png|gif|webp|avif)", name):
+        return None
+    path = state_dir() / "poster_blob" / name
+    return path if path.is_file() else None
+
+
+_BARE_DOMAIN_RE = re.compile(
+    r"(?<![\w@/.-])((?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}"
+    r"(?::\d+)?/[^\s\"'<>\\]+"
+    r"|(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?/[^\s\"'<>\\]+"
+    r"|localhost(?::\d+)?/[^\s\"'<>\\]+)")
+
+
+def _quote_url(url: str) -> str:
+    """URL 里空格/中文等未编码字符 -> 百分号编码（图床路径常见）。"""
+    import urllib.parse as _up
+    parts = _up.urlsplit(url)
+    return _up.urlunsplit((
+        parts.scheme.lower(), parts.netloc,
+        _up.quote(parts.path, safe="/%:@!$&'()*+,;=~-._"),
+        _up.quote(parts.query, safe="=&%:@!$\'()*+,;/?~-._"),
+        parts.fragment))
+
+
+def _normalize_poster(value, base: str = "") -> str:
+    urls = _poster_urls(value, base)
     return urls[0] if urls else ""
 
 
-def _poster_urls(value) -> list[str]:
-    """海报字段值 -> 可用海报地址列表（相对/file/无 host 形态剔除）。"""
-    raw = str(value or "").strip().strip("\"'")
+def _poster_urls(value, base: str = "") -> list[str]:
+    """海报字段值 -> 可用海报地址列表。
+
+    修 bug「.db海报形态没认出来整墙蓝」：除 http/协议相对/JSON 外，
+    再认 BLOB 字节、转义斜杠 https:\\/\\/、整体 URL 编码、
+    裸域名 www.x.com/a.jpg、大写协议、单标签内网 host、
+    相对路径+base_url 列拼接。file/本地路径仍剔除走占位。"""
+    blob = _blob_poster_ref(value)
+    if blob:
+        return [blob]
+    raw = str(value or "").strip().strip("\ufeff").strip().strip("\"'")
     if raw.lower().startswith(("file:", "blob:")) or \
             re.match(r"^[A-Za-z]:[\\/]", raw):
         return []
-    out = []
-    for url in _extract_urls(value):
+    text = raw.replace("\\/", "/")
+    if "%3a%2f%2f" in text.lower():
+        import urllib.parse as _up
+        text = _up.unquote(text)
+    out: list[str] = []
+    for url in _extract_urls(text):
         host = url.split("://", 1)[-1].split("/", 1)[0].split(":")[0]
-        if ("." in host or host == "localhost") and url not in out:
-            out.append(url)
+        if host and url not in out:
+            out.append(_quote_url(url))
+    if not out:
+        for m in _BARE_DOMAIN_RE.finditer(text):
+            cand = m.group(1).split("$$$", 1)[0].rstrip(".,;)")
+            host = cand.split("/", 1)[0].split(":")[0].lower()
+            scheme = "http" if host == "localhost" or \
+                re.fullmatch(r"(\d{1,3}\.){3}\d{1,3}", host) else "https"
+            url = _quote_url(f"{scheme}://{cand}")
+            if url not in out:
+                out.append(url)
+    if not out and base:
+        rel = text.strip()
+        base_urls = _extract_urls(str(base).replace("\\/", "/"))
+        if rel.startswith(("/", "./", "../")) or \
+                re.match(r"^[\w.-]+/", rel):
+            import urllib.parse as _up
+            for b in base_urls:
+                joined = _up.urljoin(b.rstrip("/") + "/", rel.lstrip("/"))
+                if joined.startswith("http") and joined not in out:
+                    out.append(_quote_url(joined))
     if not out and raw.startswith(("/online/", "data:image/")):
         out.append(raw)
     return out
 
 
-def _poster_usable(value) -> bool:
-    """海报值是否可用：http(s)/协议相对/JSON 内地址，或 data/online。
-    相对路径、file://、本地路径、全空都不可用（走占位/TMDB）。"""
-    return bool(_normalize_poster(str(value or "")))
+def _poster_usable(value, base: str = "") -> bool:
+    """海报值是否可用（形态见 _poster_urls；相对无 base 不可用）。"""
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bool(_blob_poster_ref(value))
+    return bool(_normalize_poster(str(value or ""), base))
+
+
+def _poster_form(value) -> str:
+    """海报值形态分类（诊断用）：blob/http/relative/empty/other。"""
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return "blob" if value else "empty"
+    raw = str(value or "").strip()
+    if not raw:
+        return "empty"
+    if _extract_urls(raw.replace("\\/", "/")) or \
+            _BARE_DOMAIN_RE.search(raw):
+        return "http"
+    if raw.startswith(("/", "./", "../")) or \
+            re.match(r"^[\w.-]+/", raw):
+        return "relative"
+    return "other"
+
+
+def _poster_cols(columns) -> list[str]:
+    """表里全部海报别名列，按别名优先序排（竖版优先于 backdrop）。"""
+    lower = {str(c).lower(): c for c in (columns or [])}
+    return [lower[a] for a in _ALIASES["poster"] if a in lower]
 
 
 def _playable_predicate(fields: dict[str, str]) -> str:
@@ -318,8 +460,7 @@ def inspect_db(path: Path) -> dict:
         categories = [[c, n] for c, n in sorted(
             cat_counts.items(), key=lambda kv: (-kv[1], kv[0]))]
         posters: list[str] = []
-        poster_cols = [c for c in cols
-                       if c.lower() in _ALIASES["poster"]]
+        poster_cols = _poster_cols(cols)
         if poster_cols:
             sel = ", ".join(_qident(c) for c in poster_cols)
             order = " ORDER BY rowid" if has_rowid else ""
@@ -329,7 +470,7 @@ def inspect_db(path: Path) -> dict:
             seen = set()
             for r in rows:
                 for v in r:
-                    url = _normalize_poster(str(v or ""))
+                    url = _normalize_poster(v)
                     if url and url not in seen:
                         seen.add(url)
                         posters.append(url)
@@ -424,6 +565,7 @@ def _meta(src: dict) -> dict | None:
     fields = src.get("db_fields")
     if table and isinstance(fields, dict) and fields.get("title") \
             and (fields.get("play_url") or fields.get("vod_play_url")) \
+            and int(src.get("db_meta_version") or 0) >= DB_META_VERSION \
             and (src.get("db_poster_checked")
                  or ("poster" in fields and src.get("db_posters"))):
         # db_poster_checked：导入时已统计海报可用性，无海报库的
@@ -814,14 +956,13 @@ def _scan_rows(con, meta: dict) -> list[dict]:
     pred = _playable_predicate(fields)
     cols = {}
     for f in ("vod_id", "title", "type_name", "year", "season",
-              "episode"):
+              "episode", "base_url"):
         if fields.get(f):
             cols[f] = _qident(fields[f])
     sel = ", ".join(f"{q} AS _{f}" for f, q in cols.items())
     # 海报可用性随扫描带出（全部海报别名列任一可用即算），供导入
     # 统计「无海报列/无可用海报」与占位判定，不另查一遍全表。
-    poster_cols = [c for c in (meta.get("columns") or [])
-                   if str(c).lower() in _ALIASES["poster"]]
+    poster_cols = _poster_cols(meta.get("columns") or [])
     if not poster_cols and fields.get("poster"):
         poster_cols = [fields["poster"]]
     if poster_cols:
@@ -856,7 +997,8 @@ def _scan_rows(con, meta: dict) -> list[dict]:
             "season_hint": str(d.get("_season") or "").strip(),
             "episode_hint": str(d.get("_episode") or "").strip(),
             "poster_ok": any(
-                _poster_usable(d.get(f"_poster_{i}"))
+                _poster_usable(d.get(f"_poster_{i}"),
+                               str(d.get("_base_url") or ""))
                 for i in range(len(poster_cols))),
         })
     return [r for r in out if r["title"] and r["vod_id"]]
@@ -1038,6 +1180,11 @@ def _title_from_entry(src: dict, meta: dict,
     lines = _finalize_lines(lines)
     if not lines:
         return None
+    if src.get("db_direct_play"):
+        # 直连播放：每集打 client_direct，播放层直接下发原地址。
+        for eps in lines.values():
+            for e in eps:
+                e.client_direct = True
     ep_count = max(len(v) for v in lines.values())
 
     def row_ep_no(data):
@@ -1049,11 +1196,24 @@ def _title_from_entry(src: dict, meta: dict,
     base = rows_sorted[0]
     poster_urls: list[str] = []
     for data in rows_sorted:
-        for col, v in data.items():
-            if str(col).lower() in _ALIASES["poster"]:
-                for url in _poster_urls(v):
-                    if url not in poster_urls:
-                        poster_urls.append(url)
+        pic_base = val(data, "base_url")
+        lower = {str(c).lower(): c for c in data}
+        for alias in _ALIASES["poster"]:
+            col = lower.get(alias)
+            if col is None:
+                continue
+            for url in _poster_urls(data.get(col), pic_base):
+                if url not in poster_urls:
+                    poster_urls.append(url)
+    if poster_urls and poster_urls[0].startswith("http"):
+        # 协议互翻候选：图床 https 握手坏（wrong version）或 http
+        # 被拦时，serve 多候选依次试翻转协议，不必整墙蓝。
+        main = poster_urls[0]
+        flipped = ("http://" + main[len("https://"):]
+                   if main.startswith("https://")
+                   else "https://" + main[len("http://"):])
+        if flipped not in poster_urls:
+            poster_urls.append(flipped)
     overview = max((val(d, "overview") for d in rows),
                    key=len, default="")
     remarks = val(base, "remarks")
@@ -1090,6 +1250,7 @@ def _title_from_entry(src: dict, meta: dict,
         locator={"kind": KIND, "source_id": sid,
                  "source_name": str(src.get("name") or sid),
                  "adult": bool(src.get("adult")),
+                 "direct_play": bool(src.get("db_direct_play")),
                  "episodes": ep_count,
                  "series": ep_count > 1 or len(entry["members"]) > 1},
     )
@@ -1169,6 +1330,36 @@ def find_by_guid(guid: str, sources) -> providers.OnlineTitle | None:
                                        for m in entry["members"]]
             if any(hashlib.md5(f"on_{sid}_{vid}".encode()).hexdigest()
                    == guid for vid in ids if vid):
+                return detail(src, entry["vod_id"])
+    return None
+
+
+def find_by_derived_guid(guid: str, sources) -> providers.OnlineTitle | None:
+    """冷派生 guid 反查本地库（media/video/season guid）。
+
+    客户端缓存/继续观看可能拿 play/info 给的 media_guid 或季
+    guid 直达 play/play、episode/list，store 淘汰后 hash 不可逆
+    推标题、旧实现透传官方 404（没播放详情页/播放地址）。
+    .db 条目本地可枚举：逐卡算标题 guid 及其派生 guid 比对，
+    命中重建整卡 brief。集 guid 需集数不在此列（详情→季列表
+    重建后集索引即恢复）。"""
+    guid = str(guid or "")
+    if len(guid) != 32:
+        return None
+    for src in sources or []:
+        if not is_dblib(src) or not src.get("enabled", True):
+            continue
+        sid = str(src.get("id") or "")
+        for entry in _entries(src):
+            og = hashlib.md5(
+                f"on_{sid}_{entry['vod_id']}".encode()).hexdigest()
+            derived = (
+                og,
+                hashlib.md5(f"media:{og}".encode()).hexdigest(),
+                hashlib.md5(f"video:{og}".encode()).hexdigest(),
+                hashlib.md5(f"season1:{og}".encode()).hexdigest(),
+            )
+            if guid in derived:
                 return detail(src, entry["vod_id"])
     return None
 
@@ -1259,6 +1450,8 @@ def install(tmp_db: Path, *, name: str, adult: bool, config) -> dict:
             if existing else True,
             # 导入默认不勾；重传保留列表开关状态不重置。
             "adult": bool(existing.get("adult")) if existing else False,
+            "db_direct_play": bool(existing.get("db_direct_play"))
+            if existing else False,
             "db_table": meta["table"], "db_fields": meta["fields"],
             "db_columns": meta["columns"],
             "db_has_rowid": bool(meta.get("has_rowid", True)),
@@ -1266,6 +1459,7 @@ def install(tmp_db: Path, *, name: str, adult: bool, config) -> dict:
             "db_categories": meta["categories"],
             "db_posters": meta["posters"],
             "db_poster_checked": True,
+            "db_meta_version": DB_META_VERSION,
             "db_poster_field": meta.get("poster_field") or "",
             "db_poster_usable": int(meta.get("poster_usable") or 0),
             "db_poster_missing": bool(meta.get("poster_missing")),
@@ -1284,6 +1478,7 @@ def install(tmp_db: Path, *, name: str, adult: bool, config) -> dict:
             sources.append(row)
         config.set_sources(sources)
     return {"id": sid, "name": name, "adult": row["adult"],
+            "direct_play": row["db_direct_play"],
             "enabled": row["enabled"], "count": meta["count"],
             "total_rows": meta["total_rows"], "skipped": meta["skipped"],
             "categories": meta["categories"], "table": meta["table"],
@@ -1323,13 +1518,76 @@ def list_libs(config) -> list[dict]:
             "id": src.get("id"), "name": src.get("name"),
             "enabled": bool(src.get("enabled", True)),
             "adult": bool(src.get("adult")),
+            "direct_play": bool(src.get("db_direct_play")),
             "count": count(src) if path.is_file() else 0,
             "categories": [list(c) for c in categories(src)]
             if path.is_file() else [],
             "size": int(src.get("db_size") or 0),
             "updated": int(src.get("db_updated") or 0),
             "file_ok": path.is_file(),
-            "poster_missing": bool(src.get("db_poster_missing")),
-            "poster_notice": src.get("db_poster_notice") or "",
+            "poster_missing": bool(
+                (_meta(src) or {}).get("poster_missing")
+                if path.is_file() else src.get("db_poster_missing")),
+            "poster_notice": ((_meta(src) or {}).get("poster_notice")
+                              if path.is_file() else None)
+                             or src.get("db_poster_notice") or "",
+        })
+    return out
+
+
+def poster_diag_libs(config) -> list[dict]:
+    """海报诊断的 .db 库明细（管理台截图定责用）。
+
+    每库：海报列名、可用/总数、样本海报 host 与形态计数。
+    只记 host 不记完整 URL；无海报列/相对路径这类「根本没发
+    请求」的失败此前诊断里一片空白、无从定责，现明示。"""
+    out = []
+    for src in config.all_sources():
+        if not is_dblib(src):
+            continue
+        sid = str(src.get("id") or "")
+        path = db_path(sid)
+        meta = _meta(src) if path.is_file() else None
+        hosts: dict[str, int] = {}
+        forms: dict[str, int] = {}
+        if meta is not None:
+            try:
+                con = _connect(path)
+                try:
+                    cols = _poster_cols(meta.get("columns") or [])
+                    if cols:
+                        sel = ", ".join(_qident(c) for c in cols)
+                        rows = con.execute(
+                            f"SELECT {sel} FROM {_qident(meta['table'])}"
+                            " LIMIT 200").fetchall()
+                        for r in rows:
+                            form = "empty"
+                            for v in r:
+                                form = _poster_form(v)
+                                if form != "empty":
+                                    for url in _poster_urls(v):
+                                        host = url.split("://", 1)[-1] \
+                                            .split("/", 1)[0]
+                                        if host:
+                                            hosts[host] = \
+                                                hosts.get(host, 0) + 1
+                                    break
+                            forms[form] = forms.get(form, 0) + 1
+                finally:
+                    con.close()
+            except sqlite3.Error:
+                _log.debug("dblib poster diag failed: %s", sid,
+                           exc_info=True)
+        out.append({
+            "name": str(src.get("name") or sid),
+            "enabled": bool(src.get("enabled", True)),
+            "file_ok": path.is_file(),
+            "poster_field": (meta or {}).get("poster_field") or "",
+            "poster_usable": int((meta or {}).get("poster_usable") or 0),
+            "count": int((meta or {}).get("count") or 0),
+            "poster_notice": (meta or {}).get("poster_notice") or "",
+            "hosts": sorted(hosts.items(), key=lambda kv: -kv[1])[:3],
+            "forms": forms,
+            "columns": list((meta or {}).get("columns") or [])[:20],
         })
     return out

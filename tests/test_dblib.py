@@ -35,7 +35,7 @@ import item_routes
 import providers
 import standalone_libs
 import store as storemod
-from admin_requests import post_admin
+from admin_requests import get_admin, post_admin
 
 SAMPLE_ZIP = Path(os.environ.get(
     "FNSTREAM_DBLIB_SAMPLE",
@@ -255,7 +255,7 @@ class DbLibE2ETests(unittest.IsolatedAsyncioTestCase):
 
     @staticmethod
     def _guids(browse) -> set:
-        # 独立库列表行是线路文件夹卡，guid 带 fnmedia-line-folder: 前缀
+        # 独立库列表行是直达详情卡（裸 guid）；旧文件夹前缀兼容剥离
         return {str(x["guid"]).removeprefix("fnmedia-line-folder:")
                 for x in browse["list"]}
 
@@ -417,7 +417,7 @@ class DbLibE2ETests(unittest.IsolatedAsyncioTestCase):
                              json={"id": sid})
         self.assertEqual(r.json()["code"], 0)
         self.assertFalse(dblib.db_path(sid).exists())
-        libs = (await self.client.get(
+        libs = (await get_admin(self.client,
             "/v/api/ext/dblib/list")).json()["data"]["libs"]
         self.assertEqual(libs, [])
 
@@ -477,6 +477,55 @@ class DbLibE2ETests(unittest.IsolatedAsyncioTestCase):
             params={"q": "本地测试片甲"})).json()["data"]
         self.assertTrue(any("本地测试片甲" in x["title"] for x in rows))
 
+    async def test_direct_play_switch_real_chain(self):
+        # 默认代理：play_link 走 preset；勾「直连播放」后各入口给原地址；
+        # 取消恢复代理；同名重传保留开关。
+        r = await self._upload(self._synthetic(), "直连测试.db")
+        data = r.json()["data"]
+        self.assertFalse(data["direct_play"])
+        sid = data["id"]
+        admin_html = (Path(__file__).resolve().parents[1]
+                      / "proxy/assets/admin.html").read_text(
+                          encoding="utf-8")
+        self.assertIn("直连播放", admin_html)
+        browse = await self._browse(sid, keyword="本地测试片甲")
+        guid = next(iter(self._guids(browse)))
+        mg = storemod.media_guid(guid)
+        origin = f"{self.media.base}/media/list.m3u8"
+
+        async def play_link():
+            play = (await self.client.post("/v/api/v1/play/play", json={
+                "media_guid": mg,
+                "video_guid": storemod.video_guid(guid)})).json()["data"]
+            return play["play_link"]
+
+        self.assertIn("preset.m3u8", await play_link())
+        # 勾直连
+        r = await post_admin(self.client, "/v/api/ext/dblib/update",
+                             json={"id": sid, "direct_play": True})
+        self.assertTrue(r.json()["data"]["direct_play"])
+        libs = (await get_admin(self.client,
+            "/v/api/ext/dblib/list")).json()["data"]["libs"]
+        self.assertTrue(libs[0]["direct_play"])
+        await self._browse(sid, keyword="本地测试片甲")
+        self.assertEqual(await play_link(), origin)
+        # media/range、preset、main、direct 旧链接一律 302 原地址
+        for path in (f"/v/api/v1/media/range/{mg}",
+                     f"/v/media/online/{mg}/preset.m3u8?index=0&line=本地库",
+                     f"/v/media/online/{mg}/main.m3u8?index=0&line=本地库",
+                     f"/v/media/online/{mg}/direct?index=0&line=本地库"):
+            resp = await self.client.get(path, follow_redirects=False)
+            self.assertEqual(resp.status_code, 302, path)
+            self.assertEqual(resp.headers["location"], origin, path)
+        # 同名重传保留直连开关
+        r = await self._upload(self._synthetic(), "直连测试.db")
+        self.assertTrue(r.json()["data"]["direct_play"])
+        # 取消恢复代理
+        await post_admin(self.client, "/v/api/ext/dblib/update",
+                         json={"id": sid, "direct_play": False})
+        await self._browse(sid, keyword="本地测试片甲")
+        self.assertIn("preset.m3u8", await play_link())
+
     async def test_poster_and_play_variants_real_chain(self):
         # 真机形态：协议相对海报、无扩展名/mov 播放、JSON 播放值、
         # 签名 URL 带 $。此前海报空白、播放集被可播过滤吃掉。
@@ -510,7 +559,7 @@ class DbLibE2ETests(unittest.IsolatedAsyncioTestCase):
             f"/v/api/v1/item/{lib_guid}")).json()["data"]
         self.assertTrue(root["poster"].startswith("/online/"))
         # 管理台浏览：海报 token + 播放线路摘要
-        admin = (await self.client.get(
+        admin = (await get_admin(self.client,
             "/v/api/ext/dblib/browse", params={"id": sid})).json()["data"]
         self.assertTrue(admin["list"][0]["poster"].startswith("/online/"))
         self.assertTrue(all(x["lines"] and x["lines"][0]["playable"]
@@ -525,8 +574,9 @@ class DbLibE2ETests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("sig=a$b", target["url"])
         self.assertTrue(self.store.target_lines(target))
         self.assertTrue(brief2["poster"].startswith("http"))
-        # TV 线路墙卡必须带 poster（此前只有 posters 被白名单剥掉）
-        folder = browse["list"][0]["guid"]
+        # TV 旧线路墙卡必须带 poster（此前只有 posters 被白名单剥掉）；
+        # 新卡直达详情，旧文件夹 guid 兼容路径仍验
+        folder = "fnmedia-line-folder:" + browse["list"][0]["guid"]
         tv = await self.client.post(
             "/v/api/v1/item/list",
             json={"ancestor_guid": folder, "page": 1, "page_size": 22},
@@ -717,8 +767,8 @@ class DbLibE2ETests(unittest.IsolatedAsyncioTestCase):
             f"/v/api/v1/item/{guid}")).json()["data"]
         self.assertTrue(detail["posters"].startswith("/online/"), detail)
         self.assertTrue(detail["backdrops"].startswith("/online/"))
-        # TV 线路墙卡海报不空白
-        folder = browse["list"][0]["guid"]
+        # TV 旧线路墙卡海报不空白（旧文件夹 guid 兼容）
+        folder = "fnmedia-line-folder:" + browse["list"][0]["guid"]
         tv = await self.client.post(
             "/v/api/v1/item/list",
             json={"ancestor_guid": folder, "page": 1, "page_size": 22},
@@ -738,7 +788,7 @@ class DbLibE2ETests(unittest.IsolatedAsyncioTestCase):
             + standalone_libs.standalone_lib_guid(sid))).json()["data"]
         self.assertTrue(root["poster"].startswith("/online/"), root)
         # 管理台浏览同样不空白，且明示原始海报缺失
-        admin = (await self.client.get(
+        admin = (await get_admin(self.client,
             "/v/api/ext/dblib/browse", params={"id": sid})).json()["data"]
         self.assertTrue(all(x["poster"].startswith("/online/")
                             for x in admin["list"]))
@@ -820,7 +870,7 @@ class DbLibE2ETests(unittest.IsolatedAsyncioTestCase):
         r2 = await self._upload(self._synthetic(), "库二.db")
         self.assertNotEqual(r1.json()["data"]["id"],
                             r2.json()["data"]["id"])
-        libs = (await self.client.get(
+        libs = (await get_admin(self.client,
             "/v/api/ext/dblib/list")).json()["data"]["libs"]
         self.assertEqual(len(libs), 2)
         for lib in libs:

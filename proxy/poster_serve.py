@@ -14,13 +14,17 @@ from fastapi.responses import Response
 import netutil as _netutil
 import poster_placeholder
 from fnlog import get_logger
-from poster_proxy import (POSTER_MAX_BYTES, _POSTER_NETWORK_ERRORS,
-                          _POSTER_PER_TRY_TIMEOUT_S,
+from poster_proxy import (POSTER_MAX_BYTES, _POSTER_BG_DEADLINE_S,
+                          _POSTER_BG_PER_TRY_TIMEOUT_S,
+                          _POSTER_BG_QUEUE_WAIT_S, _POSTER_NETWORK_ERRORS,
+                          _POSTER_PER_TRY_TIMEOUT_S, PosterClient,
                           _decode_poster_tok, _poster_disk_read,
                           _poster_disk_write, _poster_fallback,
                           _poster_fetch_headers, _poster_ok_get,
-                          _poster_ok_put, _sniff_image, _split_poster_suffix,
-                          poster_queue)
+                          _poster_ok_peek, _poster_ok_put, _sniff_image,
+                          _split_poster_suffix,
+                          poster_queue, reset_poster_deadline,
+                          set_poster_deadline)
 
 _log = get_logger("app")
 
@@ -125,7 +129,8 @@ netutil = _AppProxy("netutil")
 poster_client = _AppProxy("poster_client")
 
 async def _poster_upstream_get(request: Request, url: str,
-                               extra_headers: dict | None = None):
+                               extra_headers: dict | None = None,
+                               *, background: bool = False):
     """带重试抓一张上游海报；返回 httpx 响应，网络失败返回 None。
 
     extra_headers：海报地址 @ 后缀里解析出的请求头（如部分源规则的
@@ -162,10 +167,8 @@ async def _poster_upstream_get(request: Request, url: str,
             host = urllib.parse.urlsplit(url).netloc.lower()
     except Exception:  # noqa: BLE001
         _log.debug("poster mirror failed", exc_info=True)
-    # SSRF 私网拦截（第 10 项）：海报 token 未签名，任意内网地址
-    # 都可构造；回源前按单脚本导入口径校验（fake-ip 放行、局域网
-    # 自建源走白名单开关，见 netutil）。命中不进队列/不记熔断，
-    # 按真失败出占位并入负缓存。镜像改写后的地址同样校验。
+    # SSRF 私网拦截（1.7.3 第 10 项）：海报 token 未签名，任意内网地址
+    # 都可构造；回源前校验，命中不进队列/不记熔断，按真失败出占位。
     try:
         await _netutil.validate_public_http_url_async(url, timeout=0.8)
     except _netutil.BlockedUrlError:
@@ -174,15 +177,22 @@ async def _poster_upstream_get(request: Request, url: str,
         import poster_proxy as _pp_blocked
         _pp_blocked.set_last_reason("fetch_fail")
         return None
-    _deadline = asyncio.get_running_loop().time() + _POSTER_DEADLINE_S
+    # 前台总预算（用户在等图）；后台回填放宽到 14s/单次 8s/排队 6s。
+    _budget = _POSTER_BG_DEADLINE_S if background else _POSTER_DEADLINE_S
+    _deadline = asyncio.get_running_loop().time() + _budget
     return await poster_queue().upstream(
         urllib.parse.urlsplit(url).hostname or "",
-        lambda: _AppProxy("_poster_get_retry")(request, url, host, extra_headers,
-                                  deadline=_deadline))
+        lambda: _AppProxy("_poster_get_retry")(
+            request, url, host, extra_headers, deadline=_deadline,
+            per_try_s=(_POSTER_BG_PER_TRY_TIMEOUT_S if background
+                       else _POSTER_PER_TRY_TIMEOUT_S)),
+        queue_wait_s=_POSTER_BG_QUEUE_WAIT_S if background else None,
+        deadline_s=_budget)
 
 
 async def _poster_get_retry(request, url, host, extra_headers,
-                            deadline: float | None = None):
+                            deadline: float | None = None,
+                            per_try_s: float | None = None):
     """单张海报抓取+重试链：总预算 4s、单次超时 3s，含重试全在预算内。
 
     deadline 用 loop.time() 绝对戳传给 ext_get_retry（其内部每次尝试
@@ -194,6 +204,20 @@ async def _poster_get_retry(request, url, host, extra_headers,
     loop = asyncio.get_running_loop()
     if deadline is None:
         deadline = loop.time() + _POSTER_DEADLINE_S
+    if per_try_s is None:
+        per_try_s = _POSTER_PER_TRY_TIMEOUT_S
+    # 把总预算截止交给 PosterClient：auto 直连/代理两次尝试分预算。
+    _tok = set_poster_deadline(deadline)
+    try:
+        return await _poster_get_retry_inner(
+            request, url, host, extra_headers, deadline, per_try_s)
+    finally:
+        reset_poster_deadline(_tok)
+
+
+async def _poster_get_retry_inner(request, url, host, extra_headers,
+                                  deadline, per_try_s):
+    loop = asyncio.get_running_loop()
     # 海报走专用连接池，不与播放/预热/建库抢 ext 连接；request 为空
     # （单测直调）时传 None，ext_get_retry 回退 ext 池。
     _pclient = poster_client(request) if request is not None else None
@@ -204,10 +228,15 @@ async def _poster_get_retry(request, url, host, extra_headers,
     headers = {**_poster_fetch_headers(url), **(extra_headers or {})}
     try:
         r = await ext_get_retry(request, url, headers=headers, tries=1,
-                                timeout=_POSTER_PER_TRY_TIMEOUT_S,
+                                timeout=per_try_s,
                                 deadline=deadline, client=_pclient)
     except _POSTER_NETWORK_ERRORS as _exc:
         if _remain() <= 0:
+            return None
+        # 主路是 PosterClient 时已按代理模式选路（on 走代理/auto
+        # 直连失败切代理），不再经 netutil 资源站池重试（保池隔离、
+        # 不翻倍连接）；netutil 回退只留给无专用池的兜底路径。
+        if isinstance(_pclient, PosterClient):
             return None
         # 无代理时 netutil 新建 client 与主路同为直连，收益近零却
         # 翻倍连接（日志 137 次）；仅配了代理或池/协议错误才重试。
@@ -221,7 +250,7 @@ async def _poster_get_retry(request, url, host, extra_headers,
         _log.info("poster netutil retry host=%s", host)
         try:
             async with netutil.async_client(
-                    timeout=min(_POSTER_PER_TRY_TIMEOUT_S, _remain())) as cli:
+                    timeout=min(per_try_s, _remain())) as cli:
                 r = await cli.get(url, headers=headers)
         except Exception:  # noqa: BLE001
             _log.debug("_poster_upstream_get failed", exc_info=True)
@@ -236,7 +265,7 @@ async def _poster_get_retry(request, url, host, extra_headers,
             headers["Referer"] = f"{scheme}://{host}/"
         try:
             r = await ext_get_retry(request, url, headers=headers, tries=1,
-                                    timeout=_POSTER_PER_TRY_TIMEOUT_S,
+                                    timeout=per_try_s,
                                     deadline=deadline, client=_pclient)
         except asyncio.TimeoutError:
             _log.debug("poster 403 retry deadline exceeded host=%s", host)
@@ -257,7 +286,7 @@ async def _poster_get_retry(request, url, host, extra_headers,
                                     headers={**_poster_fetch_headers(url),
                                              **(extra_headers or {})},
                                     tries=1,
-                                    timeout=_POSTER_PER_TRY_TIMEOUT_S,
+                                    timeout=per_try_s,
                                     deadline=deadline, client=_pclient)
         except (_POSTER_NETWORK_ERRORS, asyncio.TimeoutError):
             _log.debug("_poster_upstream_get failed", exc_info=True)
@@ -265,7 +294,7 @@ async def _poster_get_retry(request, url, host, extra_headers,
     return r
 
 
-async def _load_poster_image(request, url, extra, key):
+async def _load_poster_image(request, url, extra, key, *, background=False):
     """返回 ((content, ctype)|None, reason)。
 
     reason 分级（⑤）：ok / queue / circuit 为瞬时占位（不入负缓存），
@@ -284,7 +313,11 @@ async def _load_poster_image(request, url, extra, key):
         _poster_ok_put(key, *disk)
         return disk, "ok"
     _pp_reason.set_last_reason("fetch_fail")
-    response = await _AppProxy("_poster_upstream_get")(request, url, extra)
+    if background:
+        response = await _AppProxy("_poster_upstream_get")(
+            request, url, extra, background=True)
+    else:
+        response = await _AppProxy("_poster_upstream_get")(request, url, extra)
     reason = _pp_reason.last_reason()
     if response is None:
         return None, reason
@@ -323,39 +356,95 @@ async def _load_poster_image(request, url, extra, key):
     return (response.content, ctype), "ok"
 
 
+# ---- 海报后台回填（修 bug「.db海报蓝墙」）----
+# 旧 refill：最多 64 个任务 2s 后齐射、3 轮约 15s 内耗尽，熔断 20s
+# 期间全军覆没且不再重试，慢图床整墙蓝。现改为有界队列口径：
+#   * 待回填上限 128（同 key 单飞去重），超限丢弃（下次进墙再排）；
+#   * 全局并发 4（信号量只在真抓图时持有，等待/退避不占名额）：
+#     样本图床单张 1.6s、首屏 24 张同 host，并发 2 回填要 ~19s
+#     客户端又不自动重刷；并发 4 约 10s 补齐。海报专用池与播放
+#     ext 池隔离、单 host 总上限仍 4 封顶图床压力，不抢播放连接；
+#   * 跨熔断冷却持续回填：circuit 时睡到冷却结束再试，queue 时
+#     错峰退避，fetch_fail 时指数退避（直连失败已学习切代理，
+#     下一轮走代理），直至成功或 90s 总上限；
+#   * 单张走后台放宽预算（总 14s/单次 8s/排队 6s），慢图床能成；
+#   * 回填单飞键与前台分开，前台请求不会被回填的长预算拖住。
+_POSTER_REFILL_BUDGET_S = 90.0
+_POSTER_REFILL_CONCURRENCY = 4
+_POSTER_REFILL_MAX_PENDING = 128
+_POSTER_REFILL_FETCH_FAIL_MAX = 4
 _POSTER_REFILLING: set = set()
 _PLACEHOLDER_SEM = asyncio.Semaphore(2)
 
 
+_POSTER_REFILL_SEMS: dict = {}
+
+
+def _refill_semaphore() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    sem = _POSTER_REFILL_SEMS.get(loop)
+    if sem is None:
+        # 清掉已关闭 loop 的信号量防无界增长（测试多 loop 场景）。
+        for dead in [k for k in _POSTER_REFILL_SEMS if k.is_closed()]:
+            _POSTER_REFILL_SEMS.pop(dead, None)
+        sem = _POSTER_REFILL_SEMS[loop] = asyncio.Semaphore(
+            _POSTER_REFILL_CONCURRENCY)
+    return sem
+
+
 async def _poster_refill(request, url, extra, key,
                          main_key=None) -> None:
-    """排队占位后台回填：同 host 冷缓存首屏 22 张只有前 4 张能回源，
-    其余排队超时出占位且不回填，重进每轮只补几张（.db 库 991/1000
-    海报同 host 时整墙占位）。后台错峰重试入正/磁盘缓存，下次进墙
-    直接命中；单 key 单飞，最多 3 轮。熔断（circuit）冷却 15s，
-    重试间隔须盖过冷却（17s），否则 3 轮全打在熔断期内白费。候选图成功
-    同时回填主 key，下次不先试已坏主图。"""
-    delay = 2.0
+    """后台错峰回填一张海报进正/磁盘缓存（见上方口径说明）。"""
+    loop = asyncio.get_running_loop()
+    budget_end = loop.time() + _POSTER_REFILL_BUDGET_S
+    jitter = (hash(key) % 100) / 100.0  # 0~1s 确定性错峰
+    host = urllib.parse.urlsplit(url).hostname or ""
+    fetch_fails = 0
+    attempts = 0
     try:
-        for attempt in range(3):
-            await asyncio.sleep(delay + attempt * 3.0
-                                + (hash(key) % 100) / 50.0)
-            hit = _poster_ok_get(key)
+        await asyncio.sleep(min(1.0 + jitter,
+                                max(0.0, budget_end - loop.time())))
+        while loop.time() < budget_end and attempts < 40:
+            _hit = _poster_ok_get(key)
+            if _hit is not None:
+                if main_key and main_key != key:
+                    _poster_ok_put(main_key, *_hit)
+                return
+            sem = _refill_semaphore()
+            try:
+                await asyncio.wait_for(
+                    sem.acquire(),
+                    timeout=max(0.0, budget_end - loop.time()))
+            except asyncio.TimeoutError:
+                return
+            try:
+                if _poster_ok_get(key) is not None:
+                    return
+                attempts += 1
+                hit, reason = await poster_queue().load(
+                    key + "\0refill",
+                    lambda: _load_poster_image(
+                        request, url, extra, key, background=True),
+                    _managed_task)
+            finally:
+                sem.release()
             if hit is not None:
                 if main_key and main_key != key:
                     _poster_ok_put(main_key, *hit)
                 return
-            hit, reason = await poster_queue().load(
-                key,
-                lambda: _load_poster_image(request, url, extra, key),
-                _managed_task)
-            if hit is not None:
-                if main_key and main_key != key:
-                    _poster_ok_put(main_key, *hit)
+            remain = budget_end - loop.time()
+            if remain <= 0:
                 return
-            if reason not in ("queue", "circuit"):
-                return
-            delay = 17.0 if reason == "circuit" else 2.0
+            if reason == "circuit":
+                wait = poster_queue().circuit_remaining(host) + 0.3 + jitter
+            elif reason == "queue":
+                wait = 2.0 + jitter
+            else:  # fetch_fail：退避重试（切代理/瞬时抖动下一轮可成）
+                fetch_fails += 1
+                if fetch_fails >= _POSTER_REFILL_FETCH_FAIL_MAX:
+                    return
+                wait = (4.0, 10.0, 20.0)[min(fetch_fails - 1, 2)] + jitter
+            await asyncio.sleep(min(wait, remain))
     except (OSError, RuntimeError, ValueError, TypeError, KeyError):
         _log.debug("poster refill failed", exc_info=True)
     finally:
@@ -364,11 +453,56 @@ async def _poster_refill(request, url, extra, key,
 
 def _schedule_poster_refill(request, url, extra, key,
                             main_key=None) -> None:
-    if key in _POSTER_REFILLING or len(_POSTER_REFILLING) >= 64:
+    if key in _POSTER_REFILLING or \
+            len(_POSTER_REFILLING) >= _POSTER_REFILL_MAX_PENDING:
         return
     _POSTER_REFILLING.add(key)
     _managed_task(_poster_refill(request, url, extra, key, main_key),
                   name="poster-refill")
+
+
+# ---- .db 首屏海报预热（修 bug「.db海报蓝墙-开库才现抓」）----
+# 导入后/管理台库列表/客户端开库列表时，把首屏（默认 48 张≈两屏）
+# 海报提前排进后台回填进正/磁盘缓存，用户打开时直接命中，不再
+# 冷墙现抓排队占位。节流：同 URL 120s 内只排一次（已缓存跳过），
+# 管理台反复刷列表不重复打图床；并发/退避沿用 refill 口径。
+_POSTER_PREWARM_LIMIT = 48
+_POSTER_PREWARM_THROTTLE_S = 120.0
+_POSTER_PREWARMED_AT: dict = {}
+
+
+def schedule_poster_prewarm(request, urls, *, limit=_POSTER_PREWARM_LIMIT):
+    """排一批海报后台预热，返回实际排入数（不抛错、不阻塞）。"""
+    now = time.monotonic()
+    scheduled = 0
+    seen = set()
+    for raw in urls or []:
+        if scheduled >= max(0, int(limit)):
+            break
+        url = str(raw or "").strip()
+        if url.startswith("//"):
+            url = "https:" + url
+        if not url.startswith("http") or url in seen:
+            continue
+        seen.add(url)
+        clean, extra = _split_poster_suffix(url)
+        key = clean
+        if extra:
+            payload = json.dumps([clean, extra], sort_keys=True).encode()
+            key = "headers:" + hashlib.sha256(payload).hexdigest()
+        if _poster_ok_peek(key) or key in _POSTER_REFILLING:
+            continue
+        if now - _POSTER_PREWARMED_AT.get(key, -1e9) \
+                < _POSTER_PREWARM_THROTTLE_S:
+            continue
+        _POSTER_PREWARMED_AT[key] = now
+        _schedule_poster_refill(request, clean, extra, key)
+        scheduled += 1
+    if len(_POSTER_PREWARMED_AT) > 4096:
+        cutoff = now - _POSTER_PREWARM_THROTTLE_S
+        for k in [k for k, v in _POSTER_PREWARMED_AT.items() if v < cutoff]:
+            _POSTER_PREWARMED_AT.pop(k, None)
+    return scheduled
 
 
 async def _serve_online_poster(tok_path: str, request: Request) -> Response:
@@ -405,6 +539,17 @@ async def _serve_online_poster(tok_path: str, request: Request) -> Response:
                     spec.get("year", ""), want_landscape)
         return Response(
             content=content, status_code=200, media_type=ctype,
+            headers={"Cache-Control": "max-age=86400",
+                     "Access-Control-Allow-Origin": "*"})
+    if u.startswith("fnstream-blobposter://"):
+        import dblib as _dblib
+        blob_path = _dblib.blob_poster_path(u)
+        if blob_path is None:
+            return _poster_fallback()
+        ext = blob_path.suffix.lstrip(".").replace("jpg", "jpeg")
+        return Response(
+            content=await asyncio.to_thread(blob_path.read_bytes),
+            status_code=200, media_type=f"image/{ext}",
             headers={"Cache-Control": "max-age=86400",
                      "Access-Control-Allow-Origin": "*"})
     if not u.startswith("http"):
@@ -481,7 +626,10 @@ async def _serve_online_poster(tok_path: str, request: Request) -> Response:
                 _managed_task)
             if hit is None and _reason not in _pp_neg.POSTER_TRANSIENT_REASONS:
                 _pp_neg._poster_neg_put(cand_key)
-            if hit is None and _reason in _pp_neg.POSTER_TRANSIENT_REASONS:
+            if hit is None:
+                # 排队/熔断/真失败都排后台回填：真失败可能是直连
+                # 超时（已学习切代理）或慢图床超前台预算，回填用
+                # 放宽预算+退避重试，成功后清负缓存（_poster_ok_put）。
                 _schedule_poster_refill(request, cand_clean, cand_extra,
                                         cand_key, main_key=key)
             if hit is not None:

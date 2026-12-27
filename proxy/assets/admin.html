@@ -494,6 +494,27 @@ label.btn:hover,label.btn-sm:hover{background:var(--accent-soft)}
 .stat{background:var(--inset);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
 .stat .n{font-size:clamp(23px,3vw,30px);font-weight:750;letter-spacing:-.035em;font-variant-numeric:tabular-nums}
 .stat .l{font-size:12px;color:var(--muted)}
+.pool-topbar{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}
+.pool-statusline{font-size:13px;color:var(--muted);word-break:break-all;margin:6px 0}
+.pool-statusline b{color:var(--ok,#16a34a)}
+.pool-tabs{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}
+.pool-tabs button{flex:1;min-width:110px;padding:10px;border-radius:10px;border:1px solid var(--line);background:var(--inset);color:var(--text);cursor:pointer;font-size:15px}
+.pool-tabs button.active{background:var(--accent);color:#fff;border-color:var(--accent);font-weight:700}
+#srcPanel-pool{display:none}
+#page-sources.src-pool-mode #srcPanel-pool{display:block}
+#page-sources.src-pool-mode>.card,#page-sources.src-pool-mode>.card-group-head,#page-sources.src-pool-mode>.card-nav{display:none!important}
+.pool-light{border:1px solid var(--line);border-radius:10px;padding:10px 14px;color:var(--ok,#16a34a);margin:10px 0;background:var(--inset)}
+.pool-task{border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin:10px 0;background:var(--inset)}
+.pool-taskbar{height:8px;border-radius:99px;background:var(--line);overflow:hidden;margin:8px 0}
+.pool-taskbar i{display:block;height:100%;background:var(--accent);border-radius:99px;transition:width .4s}
+.pool-chips{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}
+.pool-chips button{padding:7px 16px;border-radius:99px;border:1px solid var(--line);background:var(--inset);color:var(--text);cursor:pointer}
+.pool-chips button.active{background:var(--accent);color:#fff;border-color:var(--accent);font-weight:700}
+.pool-poster{position:relative;aspect-ratio:2/3;border-radius:10px;overflow:hidden;background:var(--inset);border:1px solid var(--line)}
+.pool-poster .ph{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:44px;color:var(--muted);font-weight:700}
+.pool-poster img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+.pool-poster .badge{position:absolute;left:6px;bottom:6px;background:rgba(0,0,0,.65);color:#7ee2a8;font-size:12px;padding:2px 8px;border-radius:6px}
+
 .lib-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,200px),1fr));gap:10px}
 .lib{display:flex;align-items:center;gap:10px;background:var(--inset);border:1px solid var(--line);
   border-radius:10px;padding:10px 12px}
@@ -751,7 +772,7 @@ body.has-savebar .main{padding-bottom:128px}
       <button type="button" class="nav-item active" data-page="overview" aria-controls="page-overview" aria-current="page"><span class="nav-icon" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/></svg></span>概览</button>
       <button type="button" class="nav-item" data-page="library" aria-controls="page-library"><span class="nav-icon" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 9h18M8 9v11"/></svg></span>虚拟媒体库</button>
       <button type="button" class="nav-item" data-page="sources" aria-controls="page-sources"><span class="nav-icon" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3"/></svg></span>资源站</button>
-      <button type="button" class="nav-item" data-page="importsub" aria-controls="page-importsub"><span class="nav-icon" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0l-5-5m5 5l5-5"/><path d="M4 21h16"/></svg></span>导入订阅</button>
+            <button type="button" class="nav-item" data-page="importsub" aria-controls="page-importsub"><span class="nav-icon" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0l-5-5m5 5l5-5"/><path d="M4 21h16"/></svg></span>导入订阅</button>
       <!-- >>> PRIVATE:SCANLOGIN -->
       <button type="button" class="nav-item" data-page="scanlogin" aria-controls="page-scanlogin"><span class="nav-icon" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 18a4 4 0 1 1 .6-7.96A5.5 5.5 0 0 1 17.3 12 3.5 3.5 0 0 1 17 18z"/></svg></span>网盘登录</button>
       <!-- <<< PRIVATE:SCANLOGIN -->
@@ -1064,16 +1085,20 @@ body.has-savebar .main{padding-bottom:128px}
     <section class="page" id="page-sources" aria-labelledby="title-sources">
       <header class="page-head">
   <h2 class="page-title" id="title-sources" tabindex="-1">资源站</h2>
-        <p class="page-desc">标准苹果 CMS 源与扩展源；启用后进入聚合搜索与海量片库。</p>
+        <p class="page-desc">标准苹果 CMS 源与扩展源；启用后进入聚合搜索与海量片库。源池体检 / 聚合 / 导出在「源池」页签，健康分与源池同一口径。</p>
       </header>
+      <div class="pool-tabs" id="srcMainTabs" role="tablist" aria-label="资源站页签">
+        <button type="button" id="srcTab-list" class="active" role="tab" aria-selected="true" onclick="srcTab('list')">源列表</button>
+        <button type="button" id="srcTab-pool" role="tab" aria-selected="false" onclick="srcTab('pool')">源池</button>
+      </div>
       <div class="card">
         <div class="card-title">资源站列表 <span class="badge" id="srcCount"></span>
           <button class="small primary" id="srcRefreshBtn" onclick="refreshSources()" title="重建分类路由、清空搜索缓存，把列表与运行时状态对齐到当前配置（不重启插件）">⟳ 刷新</button>
-          <button class="small" style="margin-left:auto" onclick="testAll()">全部测速</button>
-          <button class="small" id="srcProbeBtn" onclick="sourceProbeStart()">批量探活</button>
-          <button class="small" id="srcReviveBtn" onclick="sourceProbeStart('suspect')" title="只探「疑似失效」的源（从未成功且探过3次以上）；成功即恢复计分，失败继续退避，不删源">复活探测</button>
-          <button class="small ghost" id="srcProbeCancelBtn" style="display:none" onclick="sourceProbeCancel()">中止</button>
-          <button class="small" onclick="cmsHealthCheck()" title="用热门词批量检测纯 CMS 源是否有效，失效写入健康画像触发熔断">CMS 批量体检</button>
+          <button class="small" style="margin-left:auto" onclick="testAll()" title="轻量测速：只测连通延迟，不写健康分；体检打分统一走源池">全部测速</button>
+          <button class="small" id="srcProbeBtn" onclick="sourceProbeStart()" title="统一走源池全量快速体检（同一健康分），结果在源池页签查看">批量探活（源池快检）</button>
+          <button class="small" id="srcReviveBtn" onclick="sourceProbeStart('suspect')" title="只复测「疑似失效」的源（从未成功且探过3次以上），统一走源池快检；成功即恢复计分，不删源">复活探测（源池快检）</button>
+          <button class="small ghost" id="srcProbeCancelBtn" style="display:none" onclick="sourceProbeCancel()" title="中止正在运行的源池体检任务">中止</button>
+          <button class="small" onclick="cmsHealthCheck()" title="统一走源池全量深度体检（H/C/D/P 四段，同一健康分），结果在源池页签查看">CMS 批量体检（源池深检）</button>
           <button class="small" id="srcCleanupBtn" onclick="cleanupDeadSources()" title="按健康判定停用死源（只停用不删除，内置源隐藏后可恢复）；有勾选时只清理勾选中的死源">一键清理死源</button>
           <button class="small" id="srcDupBtn" onclick="checkDuplicateSources()" title="检测完全重复与同主机的源，可逐组一键合并（只停用不删除）">重复检测</button>
           <button class="small" onclick="restoreBuiltin()">恢复内置源</button>
@@ -1114,7 +1139,7 @@ body.has-savebar .main{padding-bottom:128px}
             <option value="type">按类型分组</option>
           </select>
           <span class="muted sm" id="srcSelCount">已选 0</span>
-          <button class="small" id="srcSelProbeBtn" onclick="sourceProbeSelected()" disabled title="只测活勾选的源，不删源">选中测活</button>
+          <button class="small" id="srcSelProbeBtn" onclick="sourceProbeSelected()" disabled title="只测活勾选的源，统一走源池快检（同一健康分），不删源">选中测活（源池快检）</button>
           <button class="small" id="srcDeadBtn" onclick="disableSuspectSources()" title="把「从未成功且探过3次以上」的源批量停用（可随时再启用）" style="display:none">停用疑似失效</button>
           <span class="muted sm" id="srcPageInfo"></span>
           <button class="small" id="srcExpandBtn" onclick="toggleSrcExpand()">展开全部</button>
@@ -1139,6 +1164,7 @@ body.has-savebar .main{padding-bottom:128px}
           「🔞」= 把该独立库标记为限制级（18+）：与主库隔离、不进全局搜索，开启需二次确认；
           <!-- <<< PRIVATE:ADULT -->
           删除内置源仅隐藏，可恢复。批量导入 TVBox 订阅请用左侧「导入订阅」。</div>
+        <div class="hint">测活统一走源池体检（快检 / 深检），健康分与源池页签同一分数；「全部测速」与单源「测试」只测连通延迟，不写健康分。</div>
         <div id="cmsHealthResult" class="muted sm" style="margin-top:8px"></div>
         <div id="srcProbeProgress" class="hint" style="display:none"></div>
         <div class="src-probe-bar-wrap" id="srcProbeBarWrap"><div class="src-probe-bar" id="srcProbeBar"></div></div>
@@ -1201,17 +1227,125 @@ body.has-savebar .main{padding-bottom:128px}
 
       <div class="card">
         <div class="card-title">源健康画像
-          <span class="hint" style="font-weight:400">按真实播放探测统计成功率/延迟，死源自动降权 3 分钟</span>
-          <button class="small" style="margin-left:auto" onclick="loadHealth()">刷新</button>
+          <span class="hint" style="font-weight:400">健康分优先显示源池健康分（同一分数）；无源池数据时回退原画像并明示。按真实播放探测统计成功率/延迟，死源自动降权 3 分钟</span>
+          <button class="small" style="margin-left:auto" onclick="loadPoolHealth(true).then(()=>loadHealth())">刷新</button>
         </div>
         <div class="table-scroll" tabindex="0" role="region" aria-label="资源站连通性列表">
         <table>
-          <thead><tr><th>源</th><th style="width:80px">样本</th>
+          <thead><tr><th>源</th><th style="width:110px">健康分（源池）</th><th style="width:80px">样本</th>
             <th style="width:110px">成功率</th><th style="width:100px">平均延迟</th>
             <th style="width:90px">状态</th><th style="width:70px">操作</th></tr></thead>
-          <tbody id="healthRows"><tr><td colspan="6" class="muted">播放几次后自动生成。</td></tr></tbody>
+          <tbody id="healthRows"><tr><td colspan="7" class="muted">播放几次后自动生成。</td></tr></tbody>
         </table>
         </div>
+      </div>
+      <!-- 源池（原独立页，现为资源站页内页签） -->
+      <div id="srcPanel-pool" aria-labelledby="title-sourcepool">
+      <header class="page-head">
+        <h3 class="page-title" id="title-sourcepool" tabindex="-1">源池控制台</h3>
+        <p class="page-desc">统一源表体检打分、本地聚合片库采集、本地/快照双池、导出健康订阅。py 源暂不支持播放（未做 py 运行时），可用反查本地源兜底；成人/听书不进聚合库。</p>
+      </header>
+      <div class="pool-topbar">
+        <button class="small" id="poolLocalBtnTop" onclick="poolSwitch('local')">本地池</button>
+        <button class="small" id="poolSnapBtnTop" onclick="poolSwitch('snapshot')">快照池</button>
+        <button class="small" onclick="poolCopyLan()">复制局域网地址</button>
+        <button class="small" onclick="loadSourcePool();poolBrowse(poolPage)">刷新列表</button>
+        <button class="small primary" onclick="poolTab('export');poolExportInfo()">导出优质源订阅</button>
+      </div>
+      <div class="pool-statusline" id="poolStatusLine">局域网浏览器访问：—</div>
+      <div class="pool-task" id="poolTaskCard" style="display:none;margin:8px 0"></div>
+      <div class="pool-tabs" role="tablist" aria-label="源池页签">
+        <button type="button" id="poolTab-health" class="active" onclick="poolTab('health')">源健康池</button>
+        <button type="button" id="poolTab-aggregate" onclick="poolTab('aggregate')">片库聚合</button>
+        <button type="button" id="poolTab-import" onclick="poolTab('import')">导入资源</button>
+        <button type="button" id="poolTab-export" onclick="poolTab('export')">策略与导出</button>
+      </div>
+
+      <div id="poolPanel-health">
+      <div class="card">
+        <div class="pool-light" id="poolLight">轻载保护中 · 播放避让开</div>
+        <div class="stat-grid" id="poolStats"></div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin:12px 0">
+          <button class="small primary" onclick="poolCheck('fast')" title="本地池全量快速体检完成后自动采集启用源片库，不用再手动点采集">⚡ 全量快速体检（后自动采集）</button>
+          <button class="small" onclick="poolCheck('deep')">🔍 全量深度体检（重）</button>
+          <button class="small" onclick="poolCancel()">■ 停止任务</button>
+          <button class="small" onclick="poolRecover()">恢复自动停用源</button>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin:10px 0">
+          <button class="small" onclick="poolImportExisting()">一键导入 fnStream 现有源</button>
+          <button class="small primary" onclick="poolTab('export');poolExportInfo()">启用聚合片库独立订阅</button>
+          <button class="small" onclick="poolToImportSub()">仅加入订阅管理</button>
+          <button class="small" onclick="switchPage('importsub')">打开订阅管理</button>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <input type="text" id="poolQ" placeholder="搜源名 / 地址 / 错误原因" style="flex:2;min-width:160px"/>
+          <select id="poolKind"><option value="">全部类型</option><option value="cms">CMS</option><option value="idj">idj</option><option value="guoapp">guoapp</option><option value="drpy">drpy</option><option value="t4">T4</option><option value="py">py</option><option value="dblib">本地.db</option></select>
+          <select id="poolStatus"><option value="">全部状态</option><option value="alive">存活</option><option value="dead">异常</option><option value="unknown">未测</option><option value="enabled">启用中</option><option value="disabled">已停用</option></select>
+          <select id="poolSort"><option value="score">健康分</option><option value="avail24">24h可用率</option><option value="latency">延迟低优先</option><option value="recent">最近检测</option><option value="videos">影片量</option><option value="name">名称</option></select>
+          <button class="small" onclick="loadSourcePool()">筛选</button>
+        </div>
+        <div id="poolSources" style="margin-top:10px"></div>
+        <div id="poolSourceDetail" style="margin-top:10px"></div>
+      </div>
+      </div>
+
+      <div id="poolPanel-aggregate" style="display:none">
+      <div class="card">
+        <div class="card-title">片库聚合 <span class="hint" id="poolAggHint"></span></div>
+        <div class="hint">当前片库以顶部状态为准；本地池采集或快照池同步后在此浏览，点卡看多线路、点播回源。听书/成人已过滤，不进聚合库。</div>
+        <div class="pool-chips" id="poolChips"></div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <input type="text" id="poolBrowseQ" placeholder="搜片名" style="flex:1;min-width:140px"/>
+          <select id="poolCat" style="display:none"><option value="">全部</option><option value="dy">电影</option><option value="ds">剧集</option><option value="dm">动漫</option><option value="zy">综艺</option><option value="dj">短剧</option><option value="jl">纪录片</option><option value="se">少儿</option><option value="other">其它</option></select>
+          <button class="small" onclick="poolBrowse(1)">搜索片库</button>
+        </div>
+        <div class="hint" id="poolBrowseHint"></div>
+        <div id="poolVideos" style="margin-top:10px"></div>
+        <div class="btn-row"><button class="small" onclick="poolBrowse(poolPage-1)">上一页</button><button class="small" onclick="poolBrowse(poolPage+1)">下一页</button></div>
+        <div id="poolVideoDetail" style="margin-top:10px"></div>
+      </div>
+      </div>
+
+      <div id="poolPanel-import" style="display:none">
+      <div class="card">
+        <div class="card-title">导入资源</div>
+        <p class="card-sub">本地池由 fnStream 现有源一键导入登记并采集；快照池填 .db/.db.gz 地址更新（校验表结构/meta/行数/quick_check，备份换库失败回滚，成功切到快照池），或直接上传。双池互不覆盖。</p>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin:10px 0">
+          <button class="small" id="poolLocalBtn" onclick="poolSwitch('local')">本地池</button>
+          <button class="small" id="poolSnapBtn" onclick="poolSwitch('snapshot')">快照池</button>
+          <button class="small" onclick="poolImportExisting()">一键导入 fnStream 现有源</button>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:10px 0">
+          <label>每分类采 <input type="number" id="poolPages" value="3" min="0" max="100" style="width:64px"/> 页（0=不限，封顶100）</label>
+          <button class="small primary" onclick="poolCollect()">采集启用源片库（写本地池）</button><span class="hint">本地池全量快速体检完成后会自动启动采集，此按钮为手动立即采集</span>
+          <button class="small" onclick="poolCancel()">■ 停止任务</button>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <input type="text" id="poolSnapUrl" placeholder="https://…/ainibox_source_pool.db.gz" style="flex:3;min-width:220px"/>
+          <button class="small primary" onclick="poolSnapUpdate()">更新快照</button>
+          <input type="file" id="poolSnapFile" accept=".db,.gz" style="flex:2;min-width:180px"/>
+          <button class="small" onclick="poolSnapUpload()">上传快照</button>
+        </div>
+        <label class="switch-row"><input type="checkbox" id="poolSnapDaily"/><span>每日自动同步快照</span></label>
+        <div class="hint" id="poolSnapHint"></div>
+      </div>
+      </div>
+
+      <div id="poolPanel-export" style="display:none">
+      <div class="card">
+        <div class="card-title">策略与导出</div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <label>定时快检间隔（分钟，0=关）<input type="number" id="poolAutoMin" value="0" min="0" max="360" style="width:72px"/></label>
+          <label>导出健康分≥<input type="number" id="poolMinScore" value="60" min="0" max="100" style="width:64px"/></label>
+          <button class="small" onclick="poolSaveSettings()">保存设置</button>
+          <button class="small primary" onclick="poolExportInfo()">导出优质源订阅</button>
+          <label style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="poolCatLibs" checked/> 聚合分流到各库（短剧/剧集/动漫/电影/综艺/少儿/纪录片/成人）</label>
+        </div>
+        <div class="hint" id="poolCatLibsHint">聚合数据分流进现有虚拟库卡（热门短剧/剧集/动漫/电影/综艺/少儿/纪录片），不再出「源池·分类」独立库卡；成人数据只在福利开关开启时进成人虚拟库，听书不分流。</div>
+        <div class="hint">按「启用中 + 最近存活 + 健康分达标」导出 TVBox JSON（CMS/py）；idj/guoapp/drpy/T4 无可移植形态不导出。局域网设备扫码添加，订阅每次拉取自动刷新。连败 20 次自动停用不删除，可在源健康池恢复。</div>
+        <div id="poolExport" style="margin-top:8px"></div>
+      </div>
+      </div>
       </div>
     </section>
 
@@ -1619,6 +1753,12 @@ body.has-savebar .main{padding-bottom:128px}
           <span class="hint" style="font-weight:400;flex:1">重启后海报不再重新抓图床（7 天有效，只存成功图）</span>
           <button class="small primary" onclick="savePosterDisk()">保存</button>
         </div>
+        <div class="row" style="align-items:center;gap:10px;margin-top:6px">
+          <strong>海报诊断</strong>
+          <span class="hint" style="flex:1">海报整墙蓝时点刷新，截图本区回传（失败 host / 原因 / 状态码 / 代理模式）</span>
+          <button class="small" onclick="loadPosterDiag()">刷新诊断</button>
+        </div>
+        <div id="posterDiag" class="hint" style="white-space:pre-wrap;word-break:break-all;margin-top:4px">未加载</div>
         <div class="cache-wrap" style="max-height:none">
           <table>
             <thead><tr><th>缓存</th><th style="width:110px">占用</th><th style="width:110px">预算</th><th style="width:140px">使用率</th></tr></thead>
@@ -1839,7 +1979,7 @@ function toast(m,kind){const t=$("toast");t.textContent=m;t.className="show "+(k
 function esc(s){return String(s==null?"":s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));}
 async function jget(p,timeoutMs){const ctrl=new AbortController();
   const t=setTimeout(()=>ctrl.abort(),timeoutMs||15000);
-  const protectedRead=p==="/v/api/ext/source/export"||p==="/v/api/ext/catvod/credentials";
+  const protectedRead=p.startsWith("/v/api/ext/sourcepool/")||p==="/v/api/ext/source/export"||p==="/v/api/ext/catvod/credentials"||p.startsWith("/v/api/ext/dblib/list")||p.startsWith("/v/api/ext/dblib/browse");
   const headers=protectedRead||p==="/v/api/ext/admin/token"?{"x-fnmedia-ui":"1"}:{};
   try{const r=await fetch(p,{signal:ctrl.signal,headers});
     if(protectedRead&&r.status===401)showAdminLogin("请重新登录管理页");
@@ -1982,8 +2122,9 @@ async function loadDblibs(){
         +'<span class="hint">'+l.count+' 条'+(cats?" · "+cats:"")+(l.file_ok?"":" · ⚠ 文件缺失")+(l.poster_notice?" · ⚠ "+esc(l.poster_notice):"")+'</span>'
         +'<label style="display:flex;gap:4px;align-items:center"><input type="checkbox" '+(l.enabled?"checked":"")+' onchange="toggleDblib(\''+l.id+'\',this.checked)"/>启用</label>'
         +'<label style="display:flex;gap:4px;align-items:center"><input type="checkbox" '+(l.adult?"checked":"")+' onchange="adultDblib(\''+l.id+'\',this.checked)"/>启用成人库显示</label>'
-        +'<button class="small" onclick="renameDblib(\''+l.id+'\',\''+esc(l.name).replace(/'/g,"\\'")+'\')">改名</button>'
-        +'<button class="small" onclick="removeDblib(\''+l.id+'\',\''+esc(l.name).replace(/'/g,"\\'")+'\')">删除</button>'
+        +'<label style="display:flex;gap:4px;align-items:center"><input type="checkbox" '+(l.direct_play?"checked":"")+' onchange="directDblib(\''+l.id+'\',this.checked)"/>直连播放</label>'
+        +'<button class="small" onclick="renameDblib(\''+l.id+'\',\''+esc(l.name).replace(/\\/g,"\\\\").replace(/'/g,"\\'").replace(/\n/g,"\\n").replace(/\r/g,"\\r")+'\')">改名</button>'
+        +'<button class="small" onclick="removeDblib(\''+l.id+'\',\''+esc(l.name).replace(/\\/g,"\\\\").replace(/'/g,"\\'").replace(/\n/g,"\\n").replace(/\r/g,"\\r")+'\')">删除</button>'
         +'</div>';}).join("");
   }catch(e){box.innerHTML='<div class="hint">本地库列表加载失败：'+esc(e.message)+'</div>';}
 }
@@ -2021,6 +2162,11 @@ async function adultDblib(id,adult){
   toast(j.code===0?(adult?"已启用成人库显示":"已取消成人库显示"):(j.msg||"保存失败"),j.code===0?"ok":"fail");
   loadDblibs(); loadLibs().then(renderLibrary);
 }
+async function directDblib(id,direct_play){
+  const j=await jpost("/v/api/ext/dblib/update",{id,direct_play});
+  toast(j.code===0?(direct_play?"已直连播放（客户端直接播原地址）":"已恢复代理播放"):(j.msg||"保存失败"),j.code===0?"ok":"fail");
+  loadDblibs();
+}
 async function renameDblib(id,oldName){
   const name=prompt("库名",oldName); if(name===null||!name.trim())return;
   const j=await jpost("/v/api/ext/dblib/update",{id,name:name.trim()});
@@ -2034,8 +2180,204 @@ async function removeDblib(id,name){
   loadDblibs(); loadLibs().then(renderLibrary);
 }
 
+/* ---------- 源池（新增） ---------- */
+let poolCur="",poolPage=1,poolTimer=null,poolCatCur="",POOL_TAB="health",SRC_TAB="list"; /* poolCur 空=未定，首次 overview 不带 pool，后端回 active_pool 后再赋值，避免前后不一致 */
+const POOL_CATS=[["","全部"],["dy","电影"],["ds","剧集"],["dm","动漫"],["zy","综艺"],["dj","短剧"],["jl","纪录片"],["se","少儿"],["other","其它"]];
+function poolTab(t){POOL_TAB=t;["health","aggregate","import","export"].forEach(x=>{$("poolPanel-"+x).style.display=x===t?"":"none";$("poolTab-"+x).className=x===t?"active":"";});if(t==="aggregate")poolBrowse(poolPage);}
+/* 资源站页内页签：源列表 / 源池。源列表卡片仍直属 page-sources，
+   源池模式靠 CSS 隐藏卡片与锚点目录，布局层（分组/折叠/目录）不变。 */
+function srcTab(t){
+  const prev=SRC_TAB;
+  SRC_TAB=t==="pool"?"pool":"list";
+  const page=$("page-sources");
+  if(page)page.classList.toggle("src-pool-mode",SRC_TAB==="pool");
+  ["list","pool"].forEach(x=>{const b=$("srcTab-"+x);
+    if(b){b.className=x===SRC_TAB?"active":"";
+      b.setAttribute("aria-selected",x===SRC_TAB?"true":"false");}});
+  try{layoutOnPage("sources");}catch(e){}
+  /* 锚点目录由布局层插在页头后，挪到源列表/源池页签下方 */
+  if(page){const nav=page.querySelector(":scope > .card-nav"),tabs=$("srcMainTabs");
+    if(nav&&tabs)tabs.after(nav);}
+  if(SRC_TAB==="pool"){try{loadSourcePool().then(()=>poolBrowse(poolPage));}catch(e){}}
+  else{try{loadPoolHealth(prev==="pool");}catch(e){}
+    try{loadHealth();}catch(e){}}
+}
+function poolLanUrl(){return location.origin+location.pathname;}
+async function poolCopyLan(){const u=poolLanUrl();try{await navigator.clipboard.writeText(u);toast("局域网地址已复制："+u,"ok");}catch(e){toast("复制失败，请手动复制："+u,"fail");}}
+async function poolImportExisting(){
+  /* 现有源登记在本地池：先切本地池再同步刷新（快照池下直接刷新是空操作） */
+  const j=await jpost("/v/api/ext/sourcepool/switch",{pool:"local"});
+  if(j.code!==0){toast(j.msg||"切换本地池失败","fail");return;}
+  poolCur="local";
+  const d=await loadSourcePool();poolBrowse(1);
+  if(!d)return;
+  const lc=(d.pool_counts||{}).local||{};
+  toast("已切到本地池，登记 "+(d.synced!=null?d.synced:(lc.sources||0))+" 个现有源（启用 "+(lc.enabled!=null?lc.enabled:d.stats.enabled)+"）","ok");
+}
+async function poolToImportSub(){const j=await jget("/v/api/ext/sourcepool/export-info",30000);if(j.code!==0){toast(j.msg,"fail");return;}switchPage("importsub");const el=$("subUrl");if(el){el.value=j.data.url;el.focus();}toast("优质源订阅地址已填入订阅管理，点按 URL 导入即可","ok");}
+function poolTaskText(t){
+  const names={"check-fast":"全量快速体检","check-deep":"全量深度体检","collect":"采集聚合片库","snapshot":"更新快照"};
+  const title=names[t.kind]||t.kind||"源池任务";
+  const state=t.state==="running"?"运行中":t.state==="done"?"已完成":t.state==="cancelled"?"已停止":t.state==="error"?"失败":"空闲";
+  let summary="";
+  const r=t.result||{};
+  if(t.kind&&t.kind.startsWith("check")&&r.total!=null)summary="结果：实测 "+r.done+"/"+r.total+" 源（存活 "+r.alive+"、异常 "+r.dead+"、未测跳过 "+r.unknown+"）"+((r.auto_disabled||[]).length?"，自动停用 "+r.auto_disabled.join("、"):"");
+  else if(t.kind==="collect"&&r.items!=null)summary="结果：采集 "+(r.sources||0)+" 源，聚合入库 "+r.items+" 条"+(r.failed?"，失败/跳过 "+r.failed+" 源":"");
+  else if(t.error)summary="失败："+t.error;
+  else if(t.message)summary=t.message;
+  const pct=t.total>0?Math.min(100,Math.round((t.done||0)*100/t.total)):(t.state==="done"?100:0);
+  if(t.state==="running"&&t.started){const sec=Math.max(0,Math.round(Date.now()/1000-t.started));summary=(summary||"运行中")+" · 已用 "+Math.floor(sec/60)+"分"+(sec%60)+"秒 · 进度 "+(t.done||0)+"/"+(t.total||0);}
+  return {title,state,summary,pct};
+}
+function poolStage(s){return ["H","C","D","P"].map(k=>{const v=s[k];const c=v===1?"var(--ok,#16a34a)":v===0?"var(--err,#dc2626)":"var(--muted,#888)";return '<span title="'+k+'" style="display:inline-block;min-width:18px;text-align:center;border:1px solid '+c+';color:'+c+';border-radius:4px;margin-right:2px">'+k+'</span>';}).join("");}
+async function loadSourcePool(){
+  const qs=new URLSearchParams({q:$("poolQ").value.trim(),kind:$("poolKind").value,status:$("poolStatus").value,sort:$("poolSort").value});
+  if(poolCur)qs.set("pool",poolCur); /* 首次不带 pool：后端按 active_pool 回，poolCur 以后端为准 */
+  const j=await jget("/v/api/ext/sourcepool/overview?"+qs,30000);
+  if(j.code!==0){toast(j.msg||"源池加载失败","fail");return null;}
+  const d=j.data;poolCur=d.pool;
+  if(poolCur==="local"){(d.sources||[]).forEach(x=>{if(x.ext_key)POOL_Q[x.ext_key]=x;});if(!$("poolQ").value.trim()&&!$("poolKind").value&&!$("poolStatus").value){POOL_Q_LOADED=true;POOL_Q_AT=Date.now();}}
+  const pc=d.pool_counts||{};
+  [["poolLocalBtn","local","本地池"],["poolSnapBtn","snapshot","快照池"],
+   ["poolLocalBtnTop","local","本地池"],["poolSnapBtnTop","snapshot","快照池"]
+  ].forEach(([id,p,label])=>{const b=$(id);if(!b)return;
+    b.className="small"+(poolCur===p?" primary":"");
+    const c=pc[p];b.textContent=label+(c?"（"+c.sources+" 源）":"");});
+  const st=d.stats;
+  const kinds=st.kinds||{};const otherKinds=Object.entries(kinds).filter(x=>x[0]!=="py"&&x[0]!=="cms").reduce((a,x)=>a+x[1],0);
+  $("poolStats").innerHTML=[["源总数",st.sources+"（启用 "+st.enabled+"）"],["最近存活源",st.alive],["py / CMS / 其它",(kinds.py||0)+" / "+(kinds.cms||0)+" / "+otherKinds],["池内聚合影片",st.videos],["片-源关联数",st.links],["体检样本总数",st.checks]].map(x=>'<div class="stat"><div class="l">'+esc(x[0])+'</div><div class="n">'+esc(x[1])+'</div></div>').join("");
+  const t=d.task||{};
+  const poolName=poolCur==="local"?"本地池":"快照池";
+  $("poolStatusLine").innerHTML="局域网浏览器访问："+esc(poolLanUrl())+" ｜ 任务"+(t.state==="running"?"运行中":"空闲")+" ｜ 聚合片库"+(st.videos>0?"已就绪":"尚无影片，先采集或同步快照")+" ｜ 当前片库：<b>"+poolName+"</b>";
+  $("poolAggHint").textContent="当前片库："+poolName+" · "+st.videos+" 部";
+  $("poolLight").textContent="轻载保护中 · 播放避让开 · 后台任务"+(t.state==="running"?"运行中":"空闲")+" · 待恢复自动停用源 "+((d.auto_disabled||[]).length)+" 个 · 异常 "+st.dead+" / 未测 "+st.unknown;
+  const tc=$("poolTaskCard");
+  if(t.kind){const tt=poolTaskText(t);tc.style.display="";tc.innerHTML='<div style="display:flex;justify-content:space-between"><b>'+(t.state==="done"?"✅ ":"")+esc(tt.title)+'</b><span class="hint">'+esc(tt.state)+'</span></div><div class="pool-taskbar"><i style="width:'+tt.pct+'%"></i></div><div class="hint">'+esc(tt.summary)+'</div>';}
+  else tc.style.display="none";
+  if(t.state==="running"&&!poolTimer){poolTimer=setInterval(()=>{loadSourcePool();const ap=$("poolPanel-aggregate");if(ap&&ap.style.display!=="none")poolBrowse(poolPage);},3000);}
+  if(t.state!=="running"&&poolTimer){clearInterval(poolTimer);poolTimer=null;}
+  SRC_PROBE_ACTIVE=t.state==="running";
+  const _pcb=$("srcProbeCancelBtn");if(_pcb)_pcb.style.display=SRC_PROBE_ACTIVE?"":"none";
+  try{updateSrcSelUI();}catch(e){}
+  $("poolSnapUrl").value=d.settings.snapshot_url||"";
+  $("poolSnapDaily").checked=!!d.settings.snapshot_auto_daily;
+  $("poolAutoMin").value=d.settings.auto_check_minutes||0;
+  $("poolMinScore").value=d.settings.export_min_score;
+  $("poolPages").value=d.settings.collect_pages;
+  $("poolCatLibs").checked=d.settings.cat_libs_enabled!==false;
+  const cl=d.cat_libs||{};const cc=cl.counts||{};const cn=cl.names||{};
+  $("poolCatLibsHint").textContent="分流库："+Object.keys(cn).map(k=>cn[k]+" "+(cc[k]||0)+"部").join(" · ")+"；成人"+(cl.adult_on?"已随福利开关进成人虚拟库":"福利开关关时不分流")+"，听书不分流，分流进现有虚拟库卡不出独立库卡。";
+  $("poolSnapHint").textContent=d.snapshot_exists?"已有快照池，可切换查看":"尚无快照池";
+  $("poolSources").innerHTML=d.sources.map(s=>{
+    const score=s.score==null?"未测":s.score;
+    const color=s.score==null?"var(--muted,#888)":s.score>=75?"var(--ok,#16a34a)":s.score>=50?"#d97706":"var(--err,#dc2626)";
+    return '<div style="border:1px solid var(--border,#ddd);border-radius:10px;padding:10px;margin-bottom:8px">'
+    +'<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center"><b>'+esc(s.name)+'</b><span class="hint">'+esc(s.kind)+(s.py_unsupported?" · py暂不支持播放":"")+(s.adult?" · 成人隔离":"")+(s.removed?" · 已从配置删除":"")+'</span>'
+    +'<span style="margin-left:auto;color:'+color+';font-weight:700">健康分 '+score+'</span></div>'
+    +'<div class="hint" style="word-break:break-all">'+esc(s.api)+'</div>'
+    +'<div style="margin:6px 0">'+poolStage(s.stages)+'<span class="hint">24h可用 '+(s.avail24==null?"—":Math.round(s.avail24*100)+"%")+' · 延迟 '+(s.avg_lat_ms>=0?s.avg_lat_ms+"ms":"—")+' · 库内 '+s.videos+' 部 · 连败 '+s.consec_fail+(s.last_err?" · "+esc(s.last_err):"")+'</span></div>'
+    +'<div class="btn-row"><button class="small" onclick="poolCheckOne('+s.id+',\'fast\')">快测</button>'
+    +'<button class="small" onclick="poolCheckOne('+s.id+',\'deep\')">深测</button>'
+    +'<button class="small" onclick="poolCollectOne('+s.id+')">采它片库</button>'
+    +'<button class="small" onclick="poolSourceDetail('+s.id+')">统计详情</button>'
+    +'<button class="small" onclick="poolToggle('+s.id+','+(!s.enabled)+')">'+(s.enabled?"停用":"启用")+'</button></div></div>';
+  }).join("")||'<div class="muted sm">暂无源</div>';
+  return d;
+}
+async function poolSwitch(p){const j=await jpost("/v/api/ext/sourcepool/switch",{pool:p});if(j.code!==0){toast(j.msg,"fail");return;}poolCur=p;loadSourcePool();poolBrowse(1);}
+async function poolCheck(mode){const j=await jpost("/v/api/ext/sourcepool/check",{pool:poolCur,mode});toast(j.code===0?"体检已启动（后台，播放避让）":j.msg,j.code===0?"ok":"fail");loadSourcePool();}
+async function poolCheckOne(id,mode){const j=await jpost("/v/api/ext/sourcepool/check",{pool:poolCur,mode,ids:[id]});toast(j.code===0?"体检已启动":j.msg,j.code===0?"ok":"fail");loadSourcePool();}
+async function poolCollect(){const j=await jpost("/v/api/ext/sourcepool/collect",{pages:parseInt($("poolPages").value||"3",10)});toast(j.code===0?"采集已启动（边采边入库，可停止）":j.msg,j.code===0?"ok":"fail");loadSourcePool();}
+async function poolCollectOne(id){const j=await jpost("/v/api/ext/sourcepool/collect",{pages:parseInt($("poolPages").value||"3",10),ids:[id]});toast(j.code===0?"采集已启动":j.msg,j.code===0?"ok":"fail");loadSourcePool();}
+async function poolCancel(){await jpost("/v/api/ext/sourcepool/cancel",{});toast("已请求停止，已完成部分保留");setTimeout(loadSourcePool,800);}
+async function poolRecover(){const j=await jpost("/v/api/ext/sourcepool/recover",{});toast(j.code===0?("已恢复 "+(j.data.recovered||[]).length+" 个自动停用源"):j.msg,j.code===0?"ok":"fail");loadSourcePool();}
+async function poolToggle(id,enabled){const j=await jpost("/v/api/ext/sourcepool/toggle",{pool:poolCur,id,enabled});toast(j.code===0?(enabled?"已启用":"已停用（不删除，可恢复）"):j.msg,j.code===0?"ok":"fail");loadSourcePool();}
+async function poolSourceDetail(id){
+  const j=await jget("/v/api/ext/sourcepool/source?pool="+poolCur+"&id="+id,30000);
+  if(j.code!==0){toast(j.msg,"fail");return;}
+  const d=j.data;
+  $("poolSourceDetail").innerHTML='<div class="card"><div class="card-title">体检档案：'+esc(d.source.name)+'</div>'
+  +'<div class="hint">24h每小时可用率：'+d.hourly.map(h=>h.avail==null?"·":Math.round(h.avail*100)+"%").join(" ")+'</div>'
+  +'<div class="hint">延迟P95 '+(d.lat_p95_ms>=0?d.lat_p95_ms+"ms":"—")+' · 连续失败 '+d.source.consec_fail+'</div>'
+  +d.checks.slice(0,20).map(c=>'<div class="hint">'+new Date(c.ts*1000).toLocaleString()+" "+esc(c.mode)+" "+(c.ok?"✓":"✗")+" "+esc(c.stage)+" "+c.lat+"ms "+esc(c.errMsg||"")+'</div>').join("")+'</div>';
+}
+function poolCatChip(c){$("poolCat").value=c;poolBrowse(1);}
+async function poolBrowse(page){
+  poolPage=Math.max(1,page||1);
+  const qs=new URLSearchParams({pool:poolCur,q:$("poolBrowseQ").value.trim(),cat:$("poolCat").value,page:poolPage,page_size:48});
+  const j=await jget("/v/api/ext/sourcepool/browse?"+qs,30000);
+  if(j.code!==0){toast(j.msg||"片库加载失败","fail");return;}
+  const d=j.data;
+  poolCatCur=$("poolCat").value;
+  $("poolChips").innerHTML=POOL_CATS.map(c=>'<button type="button" class="'+(poolCatCur===c[0]?"active":"")+'" onclick="poolCatChip(\''+c[0]+'\')">'+c[1]+(c[0]&&d.cats[c[0]]!=null?" "+d.cats[c[0]]:"")+'</button>').join("");
+  $("poolBrowseHint").textContent="共 "+d.total+" 部 · 第 "+d.page+" 页";
+  $("poolVideos").innerHTML='<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:12px">'
+  +d.items.map(v=>'<div style="cursor:pointer" onclick="poolVideo(\''+esc(v.vid)+'\')">'
+    +'<div class="pool-poster"><div class="ph">'+esc((v.title||"?").slice(0,1))+'</div>'
+    +(v.pic?'<img src="'+esc(v.pic)+'" loading="lazy" alt="" onerror="this.remove()"/>':"")
+    +'<span class="badge">'+v.src_count+"源"+(v.best_score!=null?" · "+v.best_score+"分":"")+'</span></div>'
+    +'<div style="font-size:14px;margin-top:6px">'+esc(v.title)+'</div><div class="hint">'+esc(v.remarks||v.type_name||"")+(v.year?" · "+esc(v.year):"")+'</div></div>').join("")+'</div>'
+    +(d.items.length?"":'<div class="muted sm">暂无影片：先在导入资源采集本地池，或更新快照池。</div>');
+}
+async function poolVideo(vid){
+  const j=await jget("/v/api/ext/sourcepool/video?pool="+poolCur+"&vid="+encodeURIComponent(vid),30000);
+  if(j.code!==0){toast(j.msg,"fail");return;}
+  const d=j.data;
+  $("poolVideoDetail").innerHTML='<div class="card"><div class="card-title">'+esc(d.title)+' <span class="hint">'+esc(d.year||"")+" "+esc(d.type_name||"")+'</span></div>'
+  +d.lines.map(l=>'<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:6px 0"><span>'+esc(l.source_name)+'（'+esc(l.kind)+'，健康分 '+(l.score==null?"未测":l.score)+'）'+esc(l.remarks||"")+'</span>'
+    +(l.playable?'<button class="small primary" onclick="poolResolve(\''+esc(d.vid)+'\','+l.source_row_id+')">点播回源</button>':'<span class="hint">'+esc(l.note)+'</span>')
+    +'</div>').join("")
+  +'<div class="btn-row"><button class="small" onclick="poolReverse(\''+esc(d.title).replace(/'/g,"\\'")+'\')">向本地源实时反查</button></div>'
+  +'<div id="poolResolveOut"></div></div>';
+  $("poolVideoDetail").scrollIntoView({behavior:"smooth"});
+}
+async function poolResolve(vid,sid){
+  $("poolResolveOut").innerHTML='<div class="hint">回源取线路中…</div>';
+  const j=await jpost("/v/api/ext/sourcepool/resolve",{pool:poolCur,vid,source_row_id:sid});
+  if(j.code!==0){$("poolResolveOut").innerHTML='<div class="hint">'+esc(j.msg)+'</div>';return;}
+  const d=j.data;
+  $("poolResolveOut").innerHTML='<div class="hint">'+esc(d.note||("回源："+d.source_name))+'</div>'
+  +d.episodes.slice(0,100).map(e=>e.direct?'<div><a href="'+esc(e.url)+'" target="_blank" rel="noreferrer">'+esc(e.line)+" · "+esc(e.name)+'</a></div>':'<div class="hint">'+esc(e.line)+" · "+esc(e.name)+"（"+esc(e.note)+"）</div>").join("");
+}
+async function poolReverse(title){
+  $("poolResolveOut").innerHTML='<div class="hint">反查中…</div>';
+  const j=await jpost("/v/api/ext/sourcepool/reverse",{title});
+  if(j.code!==0){$("poolResolveOut").innerHTML='<div class="hint">'+esc(j.msg)+'</div>';return;}
+  $("poolResolveOut").innerHTML='<div class="hint">已反查 '+j.data.searched_sources+' 个本地源，命中 '+j.data.items.length+' 条（在飞牛搜索同名即可播放）</div>'
+  +j.data.items.map(x=>'<div>'+esc(x.title)+" "+esc(x.year||"")+" · "+esc(x.provider)+" · "+esc((x.lines||[]).join("/"))+'</div>').join("");
+}
+async function poolSnapUpdate(){
+  await poolSaveSettings(true);
+  const j=await jpost("/v/api/ext/sourcepool/snapshot-url",{url:$("poolSnapUrl").value.trim()});
+  toast(j.code===0?"快照下载校验中（后台）":j.msg,j.code===0?"ok":"fail");loadSourcePool();
+}
+async function poolSnapUpload(){
+  const f=$("poolSnapFile").files[0];if(!f){toast("先选 .db/.db.gz 文件","fail");return;}
+  const r=await fetch("/v/api/ext/sourcepool/snapshot-upload?filename="+encodeURIComponent(f.name),{method:"POST",headers:{"x-fnmedia-ui":"1","Content-Type":"application/octet-stream"},body:f});
+  const j=await r.json();
+  toast(j.code===0?("快照已导入："+j.data.counts.videos+" 部，已切快照池"):j.msg,j.code===0?"ok":"fail");
+  if(j.code===0){poolCur="snapshot";loadSourcePool();poolBrowse(1);}
+}
+async function poolSaveSettings(silent){
+  const j=await jpost("/v/api/ext/sourcepool/settings",{snapshot_url:$("poolSnapUrl").value.trim(),snapshot_auto_daily:$("poolSnapDaily").checked,auto_check_minutes:parseInt($("poolAutoMin").value||"0",10),export_min_score:parseFloat($("poolMinScore").value||"60"),collect_pages:parseInt($("poolPages").value||"3",10),cat_libs_enabled:$("poolCatLibs").checked});
+  if(!silent)toast(j.code===0?"源池设置已保存":j.msg,j.code===0?"ok":"fail");
+  return j;
+}
+async function poolExportInfo(){
+  await poolSaveSettings(true);
+  const j=await jget("/v/api/ext/sourcepool/export-info",30000);
+  if(j.code!==0){toast(j.msg,"fail");return;}
+  const d=j.data;
+  $("poolExport").innerHTML='<div class="hint">达标源 '+d.count+' 个（'+esc(d.pool)+'池，健康分≥'+d.min_score+'）'+(Object.keys(d.excluded||{}).length?"，排除 "+esc(JSON.stringify(d.excluded)):"")+'</div>'
+  +'<div style="word-break:break-all"><a href="'+esc(d.url)+'" target="_blank" rel="noreferrer">'+esc(d.url)+'</a></div>'
+  +'<div class="btn-row"><button class="small" onclick="navigator.clipboard.writeText(\''+esc(d.url)+'\').then(()=>toast(\'订阅链接已复制\',\'ok\'))">复制订阅链接</button><button class="small" onclick="poolToImportSub()">仅加入订阅管理</button></div>'
+  +(d.qr_png?'<img src="'+d.qr_png+'" alt="订阅二维码" style="width:220px;height:220px;background:#fff;border-radius:12px;margin-top:8px"/>':'<div class="hint">二维码组件不可用，请复制链接</div>');
+}
+
 /* ---------- 页面切换 ---------- */
 async function switchPage(page){
+  const toPool=page==="sourcepool"; /* 旧源池页跳转兼容：资源站 + 源池页签 */
+  if(toPool)page="sources";
   $$(".page").forEach(el=>el.classList.toggle("active",el.id==="page-"+page));
   $$("[data-page]").forEach(el=>{
     const current=el.dataset.page===page;
@@ -2049,8 +2391,9 @@ async function switchPage(page){
   else{stopLivePoll();clearTimeout(catalogTimer);}
   if(page==="library"){loadLibs().then(renderLibrary);try{loadDblibs();}catch(e){}}
   if(page==="search"){try{loadAdfilter();}catch(e){}try{renderAdvanced();}catch(e){}try{loadCacheMemory();
-  loadAutoCacheClear();}catch(e){}try{loadPosterDisk();}catch(e){}}
-  if(page==="sources"){try{renderQuality();}catch(e){}try{loadHealth();}catch(e){}try{initSrcProxy();}catch(e){}}
+  loadAutoCacheClear();}catch(e){}try{loadPosterDisk();loadPosterDiag();}catch(e){}}
+  if(page==="sources"){try{renderQuality();}catch(e){}try{initSrcProxy();}catch(e){}
+    try{srcTab(toPool?"pool":SRC_TAB);}catch(e){}}
   if(page==="importsub"){try{if(!CFG)await loadStatus();}catch(e){}try{if(typeof initSubProxy==="function")initSubProxy();}catch(e){}try{if(typeof loadDrpyMgmt==="function")loadDrpyMgmt();}catch(e){}try{if(typeof loadIdjPlugins==="function")loadIdjPlugins();}catch(e){}try{if(typeof loadGuoapp==="function")loadGuoapp();}catch(e){}}
   if(page==="about"){loadUpdate(false);try{loadAdminToken();}catch(e){}}
   // >>> PRIVATE:SCANLOGIN
@@ -2923,7 +3266,7 @@ async function savePreferQ(){
    已在页内。筛选或切换启用状态时回到第 1 页；列表缩短时 renderSources
    会把超出的页码夹回最后一页。 */
 let SRC_FILTER="",SRC_ENABLED="all",SRC_TYPE="all",SRC_GROUP="none",
-  SRC_EXPANDED=false,SRC_Q={},SRC_Q_LOADED=false;
+  SRC_EXPANDED=false,SRC_Q={},SRC_Q_LOADED=false,POOL_Q={},POOL_Q_LOADED=false;
 const SRC_SELECTED=new Set();          /* 勾选集合：跨筛选/分帧渲染保留 */
 const SRC_ST={};                       /* 行内连通性结果：重渲染后不丢 */
 let SRC_DUP_GROUPS=[],SRC_PROBE_ACTIVE=false,SRC_PROBE_SUMMARIZED=false;
@@ -3094,15 +3437,34 @@ const SRC_STATUS_LABEL={ok:"健康",slow:"慢",degraded:"失败率高",
   dead:"死源",unknown:"未知",disabled:"已停用"};
 const SRC_STATUS_CLS={ok:"ok",slow:"wait",degraded:"bad",
   dead:"bad",unknown:"muted",disabled:"muted"};
+const POOL_STATUS_LABEL={alive:"存活",dead:"异常",unknown:"未测",disabled:"已停用"};
 function srcQualityHtml(src){
   const q=SRC_Q[src.id];
+  const p=POOL_Q[src.id];
+  /* 健康口径统一：有源池健康分时优先显示同一分数（与源池页签一致） */
+  if(p&&p.score!=null){
+    const pcls=!src.enabled?"muted":p.score>=75?"ok":p.score>=50?"wait":"bad";
+    const pst=!src.enabled?"disabled":p.score>=75?"ok":p.score>=50?"slow":"dead";
+    const psub="源池健康分 · "+(POOL_STATUS_LABEL[p.status]||p.status||"")
+      +(p.avail24!=null?" · 24h可用 "+Math.round(p.avail24*100)+"%":"")
+      +(p.avg_lat_ms>=0?" · "+p.avg_lat_ms+"ms":"");
+    const ptitle=`源池健康分 ${p.score}（与源池页签同一分数）`
+      +` · 状态 ${POOL_STATUS_LABEL[p.status]||p.status||"-"}`
+      +` · 连败 ${p.consec_fail??0}`
+      +(p.last_err?` · 最近错误 ${p.last_err}`:"")
+      +(q?` · 原画像样本 ${q.samples??0} · 成功率 ${q.success_rate!=null?Math.round(q.success_rate*100)+"%":"-"}`:"");
+    return `<span class="qbadge ${pcls} st-${pst}" title="${esc(ptitle)}">健康分 ${esc(p.score)}</span>`
+      +`<span class="src-q-sub">${esc(psub)}</span>`;
+  }
+  /* 无源池数据：回退原画像并明示，不冒充源池分 */
+  const poolNote=p?"源池未测·原画像":POOL_Q_LOADED?"无源池数据·原画像":"源池数据加载中·原画像";
   const status=srcStatusOf(src);
   const label=SRC_STATUS_LABEL[status]||status;
   const cls=SRC_STATUS_CLS[status]||"muted";
   if(!q){
-    const sub=status==="disabled"?"未启用":"暂无样本";
-    return `<span class="qbadge ${cls} st-${status}" title="样本 0 · 连失败 0 · 最近失败原因 - · 熔断 0 次">${label}</span>`
-      +`<span class="src-q-sub">${sub}</span>`;
+    const sub=(status==="disabled"?"未启用":"暂无样本")+" · "+poolNote;
+    return `<span class="qbadge ${cls} st-${status}" title="样本 0 · 连失败 0 · 最近失败原因 - · 熔断 0 次 · ${poolNote}">${label}</span>`
+      +`<span class="src-q-sub">${esc(sub)}</span>`;
   }
   const lat=q.avg_latency!=null?Number(q.avg_latency).toFixed(1)+"s":"-";
   const rate=q.success_rate!=null
@@ -3112,8 +3474,8 @@ function srcQualityHtml(src){
     +(q.score!=null?` · 分 ${q.score}`:"")
     +(q.grade!=null?` · 等级 ${q.grade}`:"")
     +(q.label?` · ${q.label}`:"");
-  return `<span class="qbadge ${cls} st-${status}" title="${esc(title)}">${esc(label)}</span>`
-    +`<span class="src-q-sub">${esc(lat)} · 成功率 ${esc(rate)}</span>`;
+  return `<span class="qbadge ${cls} st-${status}" title="${esc(title+" · "+poolNote)}">${esc(label)}</span>`
+    +`<span class="src-q-sub">${esc(lat)} · 成功率 ${esc(rate)} · ${esc(poolNote)}</span>`;
 }
 function toggleSrcExpand(){
   SRC_EXPANDED=!SRC_EXPANDED;
@@ -3260,6 +3622,37 @@ function loadSrcQuality(){
     const cb=$("srcCleanupBtn");
     if(cb)cb.textContent=deadN?`一键清理死源(${deadN})`:"一键清理死源";
   }).catch(()=>{});
+}
+
+/* 拉本地池健康分（ext_key=配置源 id）刷新徽章，与源池页签同一分数。
+   只读拉取不弹登录：无权限/失败时徽章回退原画像并明示。 */
+let POOL_Q_AT=0,POOL_Q_PROMISE=null;
+function refreshSrcQualityBadges(){
+  const byId={};((CFG&&CFG.sources)||[]).forEach(x=>{byId[x.id]=x;});
+  $$("#srcRows td[data-sq]").forEach(td=>{
+    const src=byId[td.dataset.sq];if(src)td.innerHTML=srcQualityHtml(src);});
+}
+async function loadPoolHealth(force){
+  if(POOL_Q_PROMISE)return POOL_Q_PROMISE;
+  if(!force&&POOL_Q_LOADED&&Date.now()-POOL_Q_AT<15000)return POOL_Q;
+  POOL_Q_PROMISE=(async()=>{
+    try{
+      const r=await fetch("/v/api/ext/sourcepool/overview?pool=local",
+        {headers:{"x-fnmedia-ui":"1"}});
+      if(!r.ok)throw new Error("sourcepool overview "+r.status);
+      const j=await r.json();
+      if(j.code===0){
+        const map={};
+        ((j.data&&j.data.sources)||[]).forEach(x=>{
+          if(x.ext_key)map[x.ext_key]=x;});
+        POOL_Q=map;POOL_Q_LOADED=true;POOL_Q_AT=Date.now();
+        refreshSrcQualityBadges();
+      }
+    }catch(e){/* 无源池数据：徽章回退原画像并明示 */}
+    finally{POOL_Q_PROMISE=null;}
+    return POOL_Q;
+  })();
+  return POOL_Q_PROMISE;
 }
 
 /* 事件委托：整张表只挂一个 change + 一个 click，靠 closest 分发。 */
@@ -3426,7 +3819,48 @@ async function testAll(){
     if(tr)setSt(tr,html,d.ok?"ok":"bad");});
   toast("测速完成");
 }
-/* ---------- CMS 源批量探活（移植上游 beta.3，B9） ----------
+/* ---------- 测活入口收敛：统一走源池体检 ----------
+   批量探活/复活探测/选中测活走源池快检，CMS 批量体检走源池深检，
+   结果与健康分只在源池页签一套。旧探活实现保留在
+   sourceProbeStartLegacy/cmsHealthCheckLegacy（后端接口不删、回退可用），
+   UI 入口不再调用，避免两套结果。全部测速/单源测试仍为轻量连通测速。 */
+async function srcPoolCheck(mode,ids,label){
+  poolCur="local"; /* 配置源在本地池，快照池源不是配置源 */
+  const body={pool:"local",mode:mode};
+  if(ids&&ids.length)body.ids=ids;
+  const j=await jpost("/v/api/ext/sourcepool/check",body);
+  toast(j.code===0?label+"已启动（源池"+(mode==="deep"?"深检":"快检")
+      +"，同一健康分）":(j.msg||"启动体检失败"),
+    j.code===0?"ok":"fail");
+  if(j.code===0){SRC_PROBE_ACTIVE=true;updateSrcSelUI();}
+  poolTab("health");srcTab("pool");
+  return j;
+}
+async function sourceProbeStart(scope,ids,label){
+  if(ids&&ids.length){
+    await loadPoolHealth(true);
+    const rowIds=ids.map(id=>POOL_Q[id]&&POOL_Q[id].id).filter(Boolean);
+    const skipped=ids.length-rowIds.length;
+    if(!rowIds.length){
+      toast("勾选源不在源池本地池，先在源池页签一键导入现有源","fail");
+      poolTab("health");srcTab("pool");return;
+    }
+    if(skipped)toast(skipped+" 个勾选源不在源池，已跳过");
+    await srcPoolCheck("fast",rowIds,label||"选中测活");
+    return;
+  }
+  if(scope==="suspect"){
+    try{await loadSrcQuality();}catch(e){}
+    const suspect=((CFG&&CFG.sources)||[])
+      .filter(x=>x.enabled&&srcSuspect(x.id)).map(x=>x.id);
+    if(!suspect.length){toast("没有疑似失效的源，无需复活探测");return;}
+    await sourceProbeStart("selected",suspect,"复活探测");
+    return;
+  }
+  await srcPoolCheck("fast",null,"批量探活");
+}
+async function sourceProbeCancel(){await poolCancel();}
+/* ---------- CMS 源批量探活旧实现（保留不用，见上） ----------
    并发 4、1s 轮询进度、可中止；已完成结果保留在行内状态。
    选中测活传 ids（不删源）；全部/复活沿用 scope 语义。 */
 let SRC_PROBE_TIMER=null;
@@ -3456,7 +3890,7 @@ async function sourceProbeSelected(){
   if(!ids.length){toast("先勾选要测活的源","fail");return;}
   await sourceProbeStart("selected",ids);
 }
-async function sourceProbeStart(scope,ids){
+async function sourceProbeStartLegacy(scope,ids){
   try{
     const body=(ids&&ids.length)?{ids:ids,concurrency:4}
       :{concurrency:4,scope:scope||"all"};
@@ -3518,7 +3952,7 @@ async function sourceProbePoll(){
     }
   }catch(e){/* 单次轮询失败下轮再试，不清空已保留结果 */}
 }
-async function sourceProbeCancel(){
+async function sourceProbeCancelLegacy(){
   await jpost("/v/api/ext/source/probe/cancel",{});
   if(SRC_PROBE_TIMER){clearInterval(SRC_PROBE_TIMER);SRC_PROBE_TIMER=null;}
   SRC_PROBE_ACTIVE=false;updateSrcSelUI();
@@ -3612,11 +4046,13 @@ async function mergeDuplicateGroup(i){
   const d=await cleanupDeadByIds(ids);
   if(d){SRC_DUP_GROUPS.splice(i,1);renderDuplicateGroups();}
 }
-/* ---------- CMS 源批量体检（移植上游 v0.2.71） ----------
+/* CMS 批量体检入口：统一走源池深检（旧实现保留在 cmsHealthCheckLegacy） */
+async function cmsHealthCheck(){await srcPoolCheck("deep",null,"CMS 批量体检");}
+/* ---------- CMS 源批量体检旧实现（保留不用，移植上游 v0.2.71） ----------
    注意：导入订阅页的「一键全部体检」是另一功能（spScanStart，走
    体检 DRPY 源。
    这里只体检纯 CMS 源：任一热门词搜到即有效，失效写入健康画像触发熔断。 */
-async function cmsHealthCheck(){
+async function cmsHealthCheckLegacy(){
   const box=$("cmsHealthResult");if(box)box.textContent="正在用热门词批量检测纯 CMS 源，请稍候…";
   try{
     const r=await jpost("/v/api/ext/source/health-check",{});
@@ -3631,21 +4067,26 @@ async function cmsHealthCheck(){
   }catch(e){if(box)box.textContent="体检请求失败："+String(e);}
 }
 async function loadHealth(){
-  const box=$("healthRows");if(!box)return;box.innerHTML='<tr><td colspan="6" class="muted">加载中…</td></tr>';
+  const box=$("healthRows");if(!box)return;box.innerHTML='<tr><td colspan="7" class="muted">加载中…</td></tr>';
+  try{await loadPoolHealth();}catch(e){}
   try{
     const r=await (await fetch("/v/api/ext/source-health")).json();
     const rows=(r.data&&r.data.sources)||[];
-    if(!rows.length){box.innerHTML='<tr><td colspan="6" class="muted">还没有数据，正常播放几次后会自动统计。</td></tr>';return;}
+    if(!rows.length){box.innerHTML='<tr><td colspan="7" class="muted">还没有数据，正常播放几次后会自动统计；源池健康分见资源站列表徽章与源池页签。</td></tr>';return;}
     const G=["健康","慢","高失败率","冷却中"];
     const GC=["ok","wait","bad","bad"];
     box.innerHTML=rows.map(s=>{
       const pct=Math.round((s.success_rate||0)*100);
-      return `<tr><td>${s.key}</td><td>${s.samples}</td>
+      const p=POOL_Q[s.key];
+      const scoreCell=p&&p.score!=null
+        ?`<b>${esc(p.score)}</b> <span class="muted sm">源池 · ${esc(POOL_STATUS_LABEL[p.status]||p.status||"")}</span>`
+        :'<span class="muted sm">无源池数据·原画像</span>';
+      return `<tr><td>${esc(s.key)}</td><td>${scoreCell}</td><td>${s.samples}</td>
         <td>${pct}%</td><td>${(s.avg_latency||0).toFixed(1)}s</td>
         <td class="st ${GC[s.grade]||''}">${G[s.grade]||""}</td>
         <td><button class="small" onclick="resetHealth('${s.key}')">清零</button></td></tr>`;
     }).join("");
-  }catch(e){box.innerHTML='<tr><td colspan="6" class="muted">读取失败</td></tr>';}
+  }catch(e){box.innerHTML='<tr><td colspan="7" class="muted">读取失败</td></tr>';}
 }
 /* ---------- 片库健康检查 ---------- */
 let _hcTimer=null,_hcDeadIds=[];
@@ -4843,6 +5284,34 @@ async function loadPosterDisk(){
     const el=$("posterDiskCacheMb");
     if(el&&document.activeElement!==el)el.value=r.data.poster_disk_cache_mb??512;
   }}catch(e){}
+}
+async function loadPosterDiag(){
+  const el=$("posterDiag"); if(!el)return;
+  try{
+    const r=await jget("/v/api/ext/poster-diagnostics");
+    if(r.code!==0||!r.data){el.textContent="诊断加载失败";return;}
+    const d=r.data,c=d.counters||{};
+    const lines=["代理模式："+d.proxy_mode+"（"+(d.proxy_configured?"已配代理":"未配代理")+"）"
+      +"｜正缓存 "+d.ok_cached+"｜负缓存 "+(c.neg_cached||0)
+      +"｜回填中 "+((d.refill||{}).pending||0)+"/并发"+((d.refill||{}).concurrency||0),
+      "计数：命中 "+(c.ok_hit||0)+" 回源成功 "+(c.fetch_ok||0)+" 排队占位 "+(c.queue||0)
+      +" 熔断占位 "+(c.circuit||0)+" 回源失败 "+(c.fetch_fail||0)+" 负缓存命中 "+(c.neg_hit||0)];
+    (d.circuits||[]).forEach(x=>lines.push("熔断中："+x.host+" 连败"+x.failures+" 剩"+x.cooldown_s+"s"));
+    const fails=d.recent_failures||[];
+    if(!fails.length)lines.push("最近失败：无");
+    (d.dblib_libs||[]).forEach(lib=>{
+      const hosts=(lib.hosts||[]).map(h=>h[0]+"×"+h[1]).join("、")||"无";
+      const forms=Object.entries(lib.forms||{}).map(([k,v])=>k+"×"+v).join("、")||"无";
+      lines.push(".db库「"+lib.name+"」海报列="+(lib.poster_field||"无")
+        +" 可用"+lib.poster_usable+"/"+lib.count+" 形态="+forms+" 图床="+hosts
+        +(lib.poster_notice?" ｜"+lib.poster_notice:"")
+        +(!lib.poster_field&&lib.columns?" ｜现有列："+lib.columns.join(","):""));
+    });
+    fails.slice(0,15).forEach(x=>lines.push("失败 "+x.host+" 原因="+x.reason+" 状态码="+x.status
+      +" 代理="+x.proxy_mode+"/"+(x.proxy_configured?"已配":"未配")
+      +" "+new Date(x.ts*1000).toLocaleTimeString()));
+    el.textContent=lines.join("\n");
+  }catch(e){el.textContent="诊断加载失败："+e.message;}
 }
 async function savePosterDisk(){
   const v=parseInt($("posterDiskCacheMb").value);

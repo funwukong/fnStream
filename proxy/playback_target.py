@@ -18,7 +18,10 @@ def mode(target: dict | None) -> str:
     if target.get("idj"):
         return "idj"
     if target.get("dblib"):
-        # 本地 .db 直链：m3u8 走 HLS 代理（preset/去广告），其余直链代理。
+        # 本地 .db：勾直连播放时客户端直连原地址；默认 m3u8 走 HLS
+        # 代理（preset/去广告），其余直链代理。
+        if target.get("client_direct"):
+            return "client_direct"
         return "hls" if target.get("m3u8") else "direct"
     if target.get("zhibo"):
         # 直播直出流：m3u8 走 HLS 代理，其余走直链代理。

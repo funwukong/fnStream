@@ -175,6 +175,16 @@ async def ext_source_adult(request: Request):
     ok, info = await asyncio.to_thread(config.set_adult, sid, on)
     if not ok:
         return JSONResponse({"code": 404, "msg": info}, status_code=404)
+    if str(target.get("kind") or "") == "dblib" and \
+            bool(target.get("adult")) != on:
+        # 修 bug「资源站页改 .db 成人标记不清存量 brief」：隔离
+        # 口径变了旧 brief 仍按旧标记出搜索；purge 后冷详情本地
+        # 反查重建，续播不断链（同 dblib 专用 update 口径）。
+        try:
+            from store import store as _store
+            await asyncio.to_thread(_store.forget_provider, str(sid))
+        except (ImportError, AttributeError, RuntimeError, ValueError):
+            _log.debug("source adult forget brief failed", exc_info=True)
     _schedule_routes_refresh()
     return {"code": 0, "msg": "ok"}
 # <<< PRIVATE:ADULT
@@ -188,6 +198,15 @@ async def ext_source_delete(request: Request):
                                         body.get("id", ""))
     if not ok:
         return JSONResponse({"code": 404, "msg": info}, status_code=404)
+    # 修 bug「通用源管理删除不清存量 brief」：资源站页删除 .db
+    # （及任意源）后旧 brief/合并线仍可播、直连仍给原地址；
+    # 同 dblib 专用删除口径清 brief 与合并线。
+    try:
+        from store import store as _store
+        await asyncio.to_thread(
+            _store.forget_provider, str(body.get("id") or ""))
+    except (ImportError, AttributeError, RuntimeError, ValueError):
+        _log.debug("source delete forget brief failed", exc_info=True)
     _sync_guoapp_live_source()
     _agg_cache_clear()
     _schedule_routes_refresh()

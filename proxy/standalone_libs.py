@@ -566,6 +566,7 @@ def standalone_sources_active() -> list[dict]:
     # 这里再拦一层）不进独立库，数据文件保留不删。
     out = [s for s in config.enabled_sources()
            if s.get("standalone")
+           and str(s.get("kind") or "") != "poolcat"
            and not features.hongguo_source_blocked(s)
            and not features.pyspider_source_blocked(s)]
     # 修 bug「失效插件独立库仍出片」：仍启用但失效（非瞬态真失败：
@@ -583,6 +584,20 @@ def standalone_sources_active() -> list[dict]:
         out = [s for s in out
                if str(s.get("kind") or "") != "idj"
                or str(s.get("id") or "") not in blocked]
+    # 源池分流库：空分类不出空卡；成人库沿用现有成人开关门控。
+    if any(s.get("kind") == "poolcat" for s in out):
+        try:
+            import sourcepool as _pool
+            counts = _pool.cat_lib_counts()
+            adult_on = _pool.adult_lib_on()
+            out = [s for s in out if s.get("kind") != "poolcat" or (
+                counts.get(str(s.get("pool_cat") or ""), 0) > 0
+                and (str(s.get("pool_cat") or "") != "adult"
+                     or adult_on))]
+        except (ImportError, AttributeError, TypeError, ValueError,
+                OSError):
+            _log.debug("poolcat standalone filter failed", exc_info=True)
+            out = [s for s in out if s.get("kind") != "poolcat"]
     # 直播无内置频道：关闭或无可用自定义订阅频道时不显示空库卡片。
     if any(s.get("kind") == "zhibo" for s in out):
         show = False
@@ -611,6 +626,17 @@ async def _catalog_card_posters(cat: str, *, scope: str = catalogmod.AGG_SCOPE,
             _CATALOG_POSTER_METRICS["cache_hits"] += 1
             _CATALOG_POSTER_METRICS["wait_ms_total"] += (time.monotonic()-started)*1000
         return [inj._poster(p) for p in posters if p]
+    if scope == catalogmod.AGG_SCOPE:
+        # 源池分流进现有虚拟库卡：无 catalog 路由时海报取源池段
+        try:
+            import sourcepool as _pool
+            ps = _pool.catalog_pool_posters(cat, limit)
+            if ps:
+                return [inj._poster(p) for p in ps if p]
+        except (ImportError, AttributeError, TypeError, ValueError,
+                OSError, RuntimeError):
+            _log.debug("pool catalog posters failed: %s", cat,
+                       exc_info=True)
     if not catalog.available(cat, scope):
         return []
     with _CATALOG_POSTER_METRICS_LOCK:

@@ -28,7 +28,8 @@ def test_poster_pool_limits_match_upstream():
     assert poster_proxy._POSTER_GLOBAL_LIMIT < 32
     client = poster_proxy.make_poster_client()
     try:
-        pool = client._transport._pool  # httpx 内部池，核对 limits 真生效
+        # PosterClient 直连池（代理池同口径懒建）；核对 limits 真生效
+        pool = client._ensure_direct()._transport._pool
         assert pool._max_connections == 32
         assert pool._max_keepalive_connections == 32
         assert pool._keepalive_expiry == 300.0
