@@ -427,13 +427,19 @@ DEFAULTS = {
     # persist=热门片绑定结果落盘，重启直接恢复线路、少重新搜源（方案B）
     "prewarm_mode": "realtime",
     # ---- 内存缓存预算（运行期实时读取，改档立即生效）----
-    # 档位：standard=标准（旧版行为）、low=低内存（小内存 NAS/容器）、
-    # custom=自定义（用下面四个 _mb 键）。四个键单位均为 MB。
-    "cache_budget_profile": "auto",  # auto=按总内存选档（≤1.5GB 用 low）
+    # 档位：standard=标准（旧版行为）、low=低内存、tiny=极小内存、
+    # custom=自定义（用下面九个 _mb 键）。九个键单位均为 MB，
+    # 默认值即 standard 档（与统一预算前各缓存旧上限逐项等价）。
+    "cache_budget_profile": "auto",  # auto=按总内存选档（见 cache_budget_profile()）
     "agg_cache_mb": 128,        # 搜索聚合结果缓存字节上限
     "playlist_cache_mb": 64,    # 改写后播放清单缓存字节上限
     "hls_reg_cache_mb": 64,     # HLS 线路注册表缓存字节上限
     "poster_cache_mb": 64,      # 成功海报内存 LRU 字节上限
+    "item_list_cache_mb": 32,   # item/list 整页响应短缓存字节上限
+    "seg_tee_cache_mb": 48,     # 首分片验活 tee 全局缓冲字节上限
+    "chartbind_cache_mb": 32,   # 榜单绑定（内存+落盘）字节上限
+    "seg_prefetch_cache_mb": 24,  # 分片预取/共享缓存字节上限
+    "mediadb_list_cache_mb": 16,  # mediadb/list 虚拟库卡片短缓存估算字节上限
     # 成功海报磁盘缓存上限（MB）；0 = 关闭磁盘缓存（恢复纯透传行为）
     "poster_disk_cache_mb": 512,
 
@@ -657,6 +663,17 @@ def _normalize_source(source: dict, *, builtin: bool, override: dict | None = No
     out["standalone"] = bool(override.get("standalone", source.get("standalone", False)))
     out["loose_filter"] = bool(override.get("loose_filter", source.get("loose_filter", False)))
     out["adult"] = bool(override.get("adult", source.get("adult", False))) if features.ADULT else False
+    # .db 独立库直连开关（默认关）；字符串 "false" 不得误读为开。
+    # 兼容本地批旧名 db_direct_play：只有旧名时折入现行名，双字段
+    # 同步输出，任一侧存量配置读进来开关不丢。
+    _dp_src = override if "direct_play" in override else source
+    if "direct_play" in _dp_src:
+        out["direct_play"] = _coerce_bool(_dp_src.get("direct_play"), False)
+    elif "db_direct_play" in source:
+        out["direct_play"] = _coerce_bool(source.get("db_direct_play"), False)
+    else:
+        out["direct_play"] = False
+    out["db_direct_play"] = out["direct_play"]
     out["xsrc"] = bool(source.get("xsrc", False)) if features.DDUO else False
     out["drpy"] = bool(source.get("drpy", False)) if features.DRPY else False
     # idj1 是完整构建能力；保持插件源的 kind/api/script 元数据。
@@ -1761,23 +1778,68 @@ class Config:
 config = Config()
 
 
-# ---- 内存缓存预算：档位 → 四个缓存字节上限（MB）----
+# ---- 内存缓存预算：档位 → 九个缓存字节上限（MB），一处定义 ----
+# 批C（优化6）统一账：此前只有 agg/playlist/hls_reg/poster 四项在
+# 预算内，item_list 32MB、seg tee 48MB、chartbind 32MB、segprefetch
+# 24MB 在预算外固定值、tiny 档不收紧，mediadb list 只有条数上限。
+# 现九项同表：standard 逐项等于旧上限（mediadb 旧无字节上限，16MB
+# 为新增封顶，64 条常规卡片远不及此，不劣化命中）；low/tiny 明显
+# 收紧，单项不低于 8MB 下限纪律（防压成抖动源）。各缓存实时读
+# cache_budget_bytes(key)，管理台切档立即生效；超限淘汰在下一次
+# 写入时执行（与既有四项同口径），memguard trim 负责压力时主动裁。
 CACHE_BUDGET_PROFILES = {
     "standard": {
         "agg_cache_mb": 128,
         "playlist_cache_mb": 64,
         "hls_reg_cache_mb": 64,
         "poster_cache_mb": 64,
+        "item_list_cache_mb": 32,
+        "seg_tee_cache_mb": 48,
+        "chartbind_cache_mb": 32,
+        "seg_prefetch_cache_mb": 24,
+        "mediadb_list_cache_mb": 16,
     },
     "low": {
         "agg_cache_mb": 32,
         "playlist_cache_mb": 16,
         "hls_reg_cache_mb": 16,
         "poster_cache_mb": 16,
+        "item_list_cache_mb": 16,
+        "seg_tee_cache_mb": 24,
+        "chartbind_cache_mb": 16,
+        "seg_prefetch_cache_mb": 12,
+        "mediadb_list_cache_mb": 8,
+    },
+    "tiny": {
+        "agg_cache_mb": 16,
+        "playlist_cache_mb": 8,
+        "hls_reg_cache_mb": 8,
+        "poster_cache_mb": 8,
+        "item_list_cache_mb": 8,
+        "seg_tee_cache_mb": 12,
+        "chartbind_cache_mb": 8,
+        "seg_prefetch_cache_mb": 8,
+        "mediadb_list_cache_mb": 8,
     },
 }
 CACHE_BUDGET_KEYS = ("agg_cache_mb", "playlist_cache_mb",
-                     "hls_reg_cache_mb", "poster_cache_mb")
+                     "hls_reg_cache_mb", "poster_cache_mb",
+                     "item_list_cache_mb", "seg_tee_cache_mb",
+                     "chartbind_cache_mb", "seg_prefetch_cache_mb",
+                     "mediadb_list_cache_mb")
+
+# ---- 连接池宽：档位 → 三个长驻池 (max_connections, max_keepalive) ----
+# 批C（优化6）：此前 ext 200/60、源池 64/32、海报池 32/32 固定值，
+# 小内存机空闲连接（TLS 会话/缓冲）不随档位缩放。standard 保持现值；
+# low/tiny 缩小但不低于各池并发下限（海报全局信号量 12，tiny 池
+# 12 不成新瓶颈；源池 tiny 16 覆盖搜索 8 路+建库探测）。池宽在池
+# 创建时定型（ext/海报池在 lifespan 启动、源池在首次取池时），
+# 运行期切档不重建已有池（避免断在途连接），重启/池重建后生效。
+POOL_LIMIT_PROFILES = {
+    "standard": {"ext": (200, 60), "source": (64, 32), "poster": (32, 32)},
+    "low": {"ext": (96, 32), "source": (32, 16), "poster": (16, 16)},
+    "tiny": {"ext": (48, 16), "source": (16, 8), "poster": (12, 12)},
+}
 # 单键硬边界（MB）：低于 8 会把缓存压成抖动源，高于 2048 没有实际意义。
 CACHE_BUDGET_MIN_MB = 8
 CACHE_BUDGET_MAX_MB = 2048
@@ -1815,27 +1877,54 @@ def _total_ram_mb() -> int:
         return 4096
 
 
+def cache_budget_profile() -> str:
+    """解析当前预算档位：显式 tiny/low/standard/custom 原样返回，
+    未知值回退 standard；auto 按统一内存口径（min(物理,cgroup)）
+    选档——≤1100MB tiny（与 memguard.tier() 的 tiny 线对齐）、
+    ≤1536MB low、其余 standard。批C 前 auto 只有 low/standard
+    两档，≤1.1GB 机器的预算外四项不收紧；现 tiny 档九项全收紧。"""
+    profile = str(config.read("cache_budget_profile", "auto")
+                  or "auto").strip().lower()
+    if profile == "auto":
+        ram = _total_ram_mb()
+        if ram <= 1100:
+            return "tiny"
+        return "low" if ram <= 1536 else "standard"
+    if profile in CACHE_BUDGET_PROFILES or profile == "custom":
+        return profile
+    return "standard"
+
+
 def cache_budget_mb(key: str) -> int:
     """实时读取某缓存的字节预算（MB）。
 
-    standard/low 档位用预置表；custom 档用同名的 _mb 配置键。
-    未知档位回退 standard。热路径（每个缓存写条目）都会调用，只读标量，
-    走 config.read 的锁内直取路径，不做整份配置深拷贝。"""
+    tiny/low/standard 档位用预置表；custom 档用同名的 _mb 配置键。
+    热路径（每个缓存写条目）都会调用，只读标量，走 config.read
+    的锁内直取路径，不做整份配置深拷贝。"""
     if key not in CACHE_BUDGET_KEYS:
         key = "agg_cache_mb"
-    profile = str(config.read("cache_budget_profile", "auto") or "auto")
     default = CACHE_BUDGET_PROFILES["standard"][key]
-    if profile == "auto":
-        # 小内存（统一口径 min(物理,cgroup) ≤1.5GB）自动 low 档：
-        # standard 合计约 320MB，叠加双 Node 进程在 512MB-1GB
-        # 机器/容器上有 OOM 风险。小内存容器现在也能正确收紧。
-        profile = "low" if _total_ram_mb() <= 1536 else "standard"
+    profile = cache_budget_profile()
     if profile == "custom":
         return clamp_cache_budget_mb(config.read(key, default), default)
-    table = CACHE_BUDGET_PROFILES.get(profile) or CACHE_BUDGET_PROFILES["standard"]
-    return int(table.get(key, default))
+    return int(CACHE_BUDGET_PROFILES[profile].get(key, default))
 
 
 def cache_budget_bytes(key: str) -> int:
     """同 cache_budget_mb，返回字节数（淘汰循环直接比较用）。"""
     return cache_budget_mb(key) * 1024 * 1024
+
+
+def pool_limits(name: str) -> dict:
+    """某长驻连接池的池宽（池创建时定型，见 POOL_LIMIT_PROFILES）。
+
+    name ∈ ext/source/poster，未知回退 ext。custom 档只定缓存 MB、
+    池宽按 standard（不因自定义缓存把池意外缩没）。"""
+    profile = cache_budget_profile()
+    if profile == "custom":
+        profile = "standard"
+    table = POOL_LIMIT_PROFILES.get(profile) \
+        or POOL_LIMIT_PROFILES["standard"]
+    max_conn, max_keep = table.get(name) or table["ext"]
+    return {"max_connections": int(max_conn),
+            "max_keepalive_connections": int(max_keep)}

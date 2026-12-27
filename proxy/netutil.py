@@ -158,28 +158,45 @@ def host_of(url: str | httpx.URL) -> str:
             return ""
 
 
-# ---- SSRF 地址判定（第 10 项：seg/poster 私网拦截）----
+# ---- SSRF 地址判定（第 10 项：seg/poster 私网拦截；批D-7 收敛）----
 # 口径复用单脚本导入 admin_import._validate_script_url：仅 http(s)、
 # 禁凭证、禁 localhost/内网后缀、字面 IP 非全局拒绝、域名解析结果
 # 逐个校验、198.18.0.0/15 fake-ip 应答放行（Clash 隧道，非真内网）。
-# 与单脚本导入的差异（海报/分片是播放热路径，地址来自源站而非用户
-# 粘贴）：DNS 解析失败/超时放行（同 idj._validate_download_url 口径，
-# httpx 自会报错；解析成功且指向私网仍拦截）。校验与实际连接之间
-# 仍有 DNS 重绑定窗口，不做 IP 钉连以免破坏 TLS SNI/证书校验。
-# 局域网自建源白名单：config allow_private_sources=true 全放行私网，
-# 或 private_source_hosts 列主机/IP/CIDR 只放行列内目标（推荐窄口）；
-# 环境变量 FNM_ALLOW_PRIVATE_SOURCES=1 / FNM_PRIVATE_SOURCE_HOSTS=
-# a.lan,192.168.1.0/24 同效。默认全关，公网源行为不变。
+# 局域网自建源是合法场景但须显式白名单（既有语义不变）：config
+# allow_private_sources=true 全放行私网，或 private_source_hosts
+# 列主机/IP/CIDR 只放行列内目标（推荐窄口）；环境变量
+# FNM_ALLOW_PRIVATE_SOURCES=1 / FNM_PRIVATE_SOURCE_HOSTS=
+# a.lan,192.168.1.0/24 同效。默认全关，公网源行为不变；未列白名单
+# 的局域网 CMS 此前搜索可达但 seg/poster 已被拦，批D 把
+# healthcheck/probe 一并收敛到同一口径，不新增误杀面之外的合法路径。
+# DNS 失败策略（批D-7，原「失败放行」是 rebinding 窗口）：直连时
+# 解析失败/超时拒绝本次请求（DnsResolveError，与私网拦截可辨），
+# 但不记源死/不冷却（调用方按瞬时失败处理：probe 保持 transient、
+# healthcheck 海报抽查记 inconclusive 不计分），失败结果短负缓存
+# 30s 防反复打 DNS，日志带 host 与原因可辨。走用户配置代理时
+# （source_proxy 且 mode=on/auto）本地解析失败不拒绝：域名由代理
+# 端解析（socks5h/运营商 DNS 污染场景是合法路径），字面层仍校验；
+# 此时代理端解析到私网的残余风险由用户自配代理承担，见 safe_send。
+# rebinding 窗口：不做 IP 钉连（破坏 TLS SNI/证书校验与连接池），
+# safe_send 做连接后 peer 复核（响应已回、请求已发，防响应外带与
+# 后续跳；首跳 GET 已达内网的残余在报告明说）。
 _FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
 _LOCAL_SUFFIXES = (".local", ".lan", ".internal", ".home.arpa")
 _DNS_CACHE: dict[str, tuple[float, tuple[str, ...]]] = {}
 _DNS_CACHE_TTL = 300.0
 _DNS_CACHE_MAX = 1024
+_DNS_NEG_CACHE: dict[str, float] = {}
+_DNS_NEG_TTL = 30.0
 _DNS_LOCK = threading.RLock()
 
 
 class BlockedUrlError(ValueError):
     """URL 命中 SSRF 判定（私网/协议/凭证），调用方应拒绝回源。"""
+
+
+class DnsResolveError(BlockedUrlError):
+    """DNS 解析失败/超时：拒绝本次请求，但属瞬时失败——调用方
+    不得据此记源死/冷却（批D-7 失败策略）。"""
 
 
 def _env_truthy(name: str) -> bool:
@@ -337,15 +354,32 @@ def _validate_url_literal(url: str):
 
 
 def _resolve_host_ips(host: str, resolver=None) -> tuple[str, ...]:
-    """域名解析（成功结果缓存 300s，失败不缓存防开窗）；失败抛 OSError。"""
+    """域名解析（成功缓存 300s，失败短负缓存 30s）；失败抛
+    DnsResolveError。正缓存优先于负缓存（超时后线程补入正缓存
+    即恢复，不被负缓存压住）。"""
     if resolver is not None:
-        return tuple(str(x) for x in (resolver(host) or ()))
+        try:
+            return tuple(str(x) for x in (resolver(host) or ()))
+        except OSError as exc:
+            raise DnsResolveError(f"DNS 解析失败: {host}") from exc
     now = time.monotonic()
     with _DNS_LOCK:
         hit = _DNS_CACHE.get(host)
         if hit and now - hit[0] < _DNS_CACHE_TTL:
             return hit[1]
-    infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+        neg = _DNS_NEG_CACHE.get(host)
+        if neg and now - neg < _DNS_NEG_TTL:
+            raise DnsResolveError(f"DNS 解析失败（负缓存）: {host}")
+    try:
+        infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+    except (OSError, UnicodeError) as exc:
+        with _DNS_LOCK:
+            if len(_DNS_NEG_CACHE) >= _DNS_CACHE_MAX:
+                _DNS_NEG_CACHE.clear()
+            _DNS_NEG_CACHE[host] = now
+        _log.warning("ssrf dns resolve failed host=%s (reject, "
+                     "neg-cache %ds): %s", host, int(_DNS_NEG_TTL), exc)
+        raise DnsResolveError(f"DNS 解析失败: {host}") from exc
     ips = tuple(str(info[4][0]) for info in infos if info[4])
     if ips:
         with _DNS_LOCK:
@@ -353,32 +387,41 @@ def _resolve_host_ips(host: str, resolver=None) -> tuple[str, ...]:
                 for old in list(_DNS_CACHE)[:_DNS_CACHE_MAX // 2]:
                     _DNS_CACHE.pop(old, None)
             _DNS_CACHE[host] = (now, ips)
+            _DNS_NEG_CACHE.pop(host, None)
     return ips
 
 
 def clear_dns_cache() -> None:
     with _DNS_LOCK:
         _DNS_CACHE.clear()
+        _DNS_NEG_CACHE.clear()
 
 
 def validate_public_http_url(url: str, *, resolver=None,
-                             resolve_dns: bool = True) -> str:
+                             resolve_dns: bool = True,
+                             dns_failure: str = "reject") -> str:
     """SSRF 校验入口：合规返回原 URL，命中私网抛 BlockedUrlError。
 
     resolver(host)->[ip,...] 供单测注入（不走缓存）；resolve_dns
     False 只做字面层（分片地址生成等同步热路径用）。DNS 解析
-    失败/为空放行（见上方口径说明），解析到私网一律拦截，
-    fake-ip 段（198.18/15）放行。"""
+    失败/为空默认拒绝（DnsResolveError，批D-7）；dns_failure=
+    "allow" 仅供走用户代理的路径（代理端解析）。解析到私网一律
+    拦截，fake-ip 段（198.18/15）放行。"""
     host, ip, allowed = _validate_url_literal(url)
     if allowed or ip is not None or not resolve_dns:
         return str(url).strip()
     try:
         resolved = _resolve_host_ips(host, resolver)
-    except (OSError, UnicodeError):
-        _log.debug("ssrf dns resolve failed host=%s (allow)", host)
-        return str(url).strip()
+    except DnsResolveError:
+        if dns_failure == "allow":
+            _log.debug("ssrf dns resolve failed host=%s (proxied, allow)",
+                       host)
+            return str(url).strip()
+        raise
     if not resolved:
-        return str(url).strip()
+        if dns_failure == "allow":
+            return str(url).strip()
+        raise DnsResolveError(f"DNS 解析为空: {host}")
     if _host_whitelisted(host, resolved):
         return str(url).strip()
     for raw in resolved:
@@ -409,25 +452,212 @@ def url_blocked_literal(url: str) -> bool:
 
 
 async def validate_public_http_url_async(
-        url: str, *, timeout: float = 1.0) -> str:
+        url: str, *, timeout: float = 1.0,
+        dns_failure: str = "reject") -> str:
     """异步版：字面层同步判，DNS 层移线程池且有界等待。
 
-    DNS 超时放行（与解析失败同口径，线程仍会把结果入缓存，
-    下次同 host 直接命中缓存判定）；命中私网抛 BlockedUrlError。"""
+    DNS 超时默认拒绝本次请求（DnsResolveError，瞬时失败不记源死；
+    线程仍会把结果入正缓存，下次同 host 直接命中判定恢复）；
+    dns_failure="allow" 仅供走用户代理的路径。"""
     host, ip, allowed = _validate_url_literal(url)
     if allowed or ip is not None:
         return str(url).strip()
     with _DNS_LOCK:
         cached = _DNS_CACHE.get(host)
     if cached and time.monotonic() - cached[0] < _DNS_CACHE_TTL:
-        return validate_public_http_url(url)
+        return validate_public_http_url(url, dns_failure=dns_failure)
     try:
         return await asyncio.wait_for(
-            asyncio.to_thread(validate_public_http_url, url),
+            asyncio.to_thread(validate_public_http_url, url,
+                              dns_failure=dns_failure),
             timeout=max(0.05, float(timeout)))
     except asyncio.TimeoutError:
-        _log.debug("ssrf dns resolve timeout host=%s (allow)", host)
-        return str(url).strip()
+        if dns_failure == "allow":
+            _log.debug("ssrf dns resolve timeout host=%s (proxied, allow)",
+                       host)
+            return str(url).strip()
+        _log.warning("ssrf dns resolve timeout host=%s (reject)", host)
+        raise DnsResolveError(f"DNS 解析超时: {host}") from None
+
+# ---- 统一 safe-client（批D-7）：逐跳校验的重定向跟随 ----
+# 此前 healthcheck/probe 直接 follow_redirects=True：源站 302 到
+# 局域网即可让 fnStream 对内网发 GET 作探测。safe_send 每跳先
+# validate_public_http_url_async 再发，连接后复核 peer IP
+# （rebinding 时校验与连接解析不一致在此拦截响应外带；首跳请求
+# 已发出的残余见上方口径）。proxied=None 时按配置判定：用户代理
+# 开启（on/auto+已配代理）则 DNS 失败放行且不做 peer 复核
+# （peer 是用户自己的代理，常为回环 Clash，复核必误杀）；
+# 明确直连的调用方传 proxied=False 拿全套校验。
+_REDIRECT_STATUS = (301, 302, 303, 307, 308)
+SAFE_MAX_REDIRECTS = 10
+
+
+def _proxied_context(proxied) -> bool:
+    if proxied is not None:
+        return bool(proxied)
+    return bool(source_proxy()) and proxy_mode() in ("on", "auto")
+
+
+def _peer_ip(response) -> str:
+    try:
+        stream = (response.extensions or {}).get("network_stream")
+        if stream is None:
+            return ""
+        addr = stream.get_extra_info("server_addr")
+        if addr:
+            return str(addr[0])
+    except (AttributeError, TypeError, ValueError, OSError):
+        _log.debug("peer ip read failed", exc_info=True)
+    return ""
+
+
+def _check_peer(response, url: str, exempt_host: str) -> None:
+    """连接后复核：实际 peer 为私网且非白名单/fake-ip/自调用豁免
+    时拒绝（rebinding 防线）。拿不到 peer（mock/UDS）不拦截。"""
+    peer = _peer_ip(response)
+    if not peer:
+        return
+    try:
+        ip = ipaddress.ip_address(peer.split("%", 1)[0])
+    except ValueError:
+        return
+    if ip in _FAKE_IP_NET or not _ip_is_private(ip):
+        return
+    host = host_of(url)
+    if host and host == exempt_host:
+        return
+    if private_sources_allowed() or _host_whitelisted(host, (peer,)):
+        return
+    raise BlockedUrlError(f"连接 peer 为私网（rebinding 疑似）: "
+                          f"{host} -> {peer}")
+
+
+def _redirect_request(request, response):
+    """按 httpx 语义构造下一跳请求（303/301/302 POST 降 GET，
+    跨 host 剥 Authorization，保留其余头与 timeout extension）。"""
+    location = response.headers.get("location") or ""
+    url = request.url.join(location)
+    method = request.method
+    headers = httpx.Headers(request.headers)
+    headers.pop("host", None)
+    content = None
+    if response.status_code == 303 and method != "HEAD":
+        method = "GET"
+    elif response.status_code in (301, 302) and method == "POST":
+        method = "GET"
+    if method == "GET" and request.method != "GET":
+        for h in ("content-length", "content-type", "transfer-encoding"):
+            headers.pop(h, None)
+    elif method not in ("GET", "HEAD"):
+        try:
+            content = request.content or None
+        except (httpx.StreamConsumed, RuntimeError):
+            content = None
+    if (url.host or "").lower() != (request.url.host or "").lower():
+        headers.pop("authorization", None)
+    nxt = httpx.Request(method, url, headers=headers, content=content)
+    nxt.extensions = dict(request.extensions or {})
+    return nxt
+
+
+async def safe_send(client, request, *, stream: bool = False,
+                    max_redirects: int = SAFE_MAX_REDIRECTS,
+                    allow_hosts=(), proxied=None,
+                    dns_timeout: float = 3.0):
+    """逐跳 SSRF 校验地发送请求并跟随重定向，返回最终响应。
+
+    allow_hosts：自调用豁免主机（如 fnstream.self/回环 pan 代理）；
+    仅当首跳 host 在列时，该 host 的后续同 host 跳豁免，重定向到
+    其它私网仍拦截。DnsResolveError/BlockedUrlError 上抛，调用方
+    按瞬时/确定性语义处理（DNS 失败不记源死）。"""
+    via_proxy = _proxied_context(proxied)
+    dns_failure = "allow" if via_proxy else "reject"
+    allow = {str(h or "").strip().lower() for h in allow_hosts if h}
+    first_host = host_of(str(request.url))
+    exempt_host = first_host if first_host in allow else ""
+    history = []
+    current = request
+    for hop in range(max_redirects + 1):
+        url = str(current.url)
+        if not (exempt_host and host_of(url) == exempt_host):
+            await validate_public_http_url_async(
+                url, timeout=dns_timeout, dns_failure=dns_failure)
+        response = await client.send(current, stream=stream,
+                                     follow_redirects=False)
+        try:
+            if not via_proxy:
+                _check_peer(response, url, exempt_host)
+        except BlockedUrlError:
+            await response.aclose()
+            raise
+        if (response.status_code in _REDIRECT_STATUS
+                and response.headers.get("location")):
+            if hop >= max_redirects:
+                await response.aclose()
+                raise BlockedUrlError("重定向跳数超限")
+            nxt = _redirect_request(current, response)
+            history.append(response)
+            await response.aclose()
+            current = nxt
+            continue
+        response.history = history
+        return response
+    raise BlockedUrlError("重定向跳数超限")  # pragma: no cover
+
+
+def safe_send_sync(client, request, *, stream: bool = False,
+                   max_redirects: int = SAFE_MAX_REDIRECTS,
+                   allow_hosts=(), proxied=None):
+    """safe_send 的同步版（同步客户端调用方用）。"""
+    via_proxy = _proxied_context(proxied)
+    dns_failure = "allow" if via_proxy else "reject"
+    allow = {str(h or "").strip().lower() for h in allow_hosts if h}
+    first_host = host_of(str(request.url))
+    exempt_host = first_host if first_host in allow else ""
+    history = []
+    current = request
+    for hop in range(max_redirects + 1):
+        url = str(current.url)
+        if not (exempt_host and host_of(url) == exempt_host):
+            validate_public_http_url(url, dns_failure=dns_failure)
+        response = client.send(current, stream=stream,
+                               follow_redirects=False)
+        try:
+            if not via_proxy:
+                _check_peer(response, url, exempt_host)
+        except BlockedUrlError:
+            response.close()
+            raise
+        if (response.status_code in _REDIRECT_STATUS
+                and response.headers.get("location")):
+            if hop >= max_redirects:
+                response.close()
+                raise BlockedUrlError("重定向跳数超限")
+            nxt = _redirect_request(current, response)
+            history.append(response)
+            response.close()
+            current = nxt
+            continue
+        response.history = history
+        return response
+    raise BlockedUrlError("重定向跳数超限")  # pragma: no cover
+
+
+async def read_limited(response, max_bytes: int) -> bytes:
+    """流式限长读响应体：超上限截断并关连接（健康检查等此前
+    全量读体无上限，恶意源可塞大体耗内存）。"""
+    cap = max(0, int(max_bytes))
+    chunks = []
+    got = 0
+    async for chunk in response.aiter_bytes(64 * 1024):
+        if got + len(chunk) > cap:
+            chunks.append(chunk[:cap - got])
+            break
+        chunks.append(chunk)
+        got += len(chunk)
+        if got >= cap:
+            break
+    return b"".join(chunks)
 
 
 def host_needs_proxy(host: str) -> bool:
@@ -529,8 +759,20 @@ def _client_kwargs(timeout: float, follow_redirects: bool, verify: bool) -> dict
 # 池宽 64：搜索 8 路 + 建库探测 + 深翻 10 路并发下有余量，又不像
 # ext 池 200 那样在小内存机上囤连接；keepalive 32/90s 覆盖翻页与
 # 连续搜索的复用窗口，空闲连接到期自动回收。
+# _POOL_LIMITS 为 standard 档旧值（回落）；实际池宽走统一池宽表
+# config.pool_limits("source")（批C 优化6：low 32/16、tiny 16/8），
+# 池创建时定型，运行期切档对重建的池生效、不动已有池连接。
 _POOL_LIMITS = {"max_connections": 64, "max_keepalive_connections": 32,
                 "keepalive_expiry": 90.0}
+
+
+def _pool_limits() -> dict:
+    try:
+        import config as _cfg
+        return {**_cfg.pool_limits("source"), "keepalive_expiry": 90.0}
+    except (ImportError, AttributeError, TypeError, ValueError):
+        _log.debug("source pool limits read failed", exc_info=True)
+        return dict(_POOL_LIMITS)
 _POOL_MAX_KEYS = 3  # 直连/全代理/auto 三键封顶，配置来回切换不囤池
 _POOLED: dict[tuple, object] = {}  # key -> httpx.AsyncClient|_AdaptiveAsyncClient
 _POOL_LOCK = threading.RLock()
@@ -549,7 +791,7 @@ def _build_pooled(mode: str, purl: str, verify: bool,
     """按模式造一个长驻池底层客户端（超时由租约逐请求注入，见下）。"""
     kwargs = {"follow_redirects": follow_redirects, "trust_env": False,
               "verify": verify, "timeout": 12.0,
-              "limits": httpx.Limits(**_POOL_LIMITS)}
+              "limits": httpx.Limits(**_pool_limits())}
     if mode == "on" and purl:
         return httpx.AsyncClient(**kwargs, **_proxy_kwargs(purl))
     if mode != "auto" or not purl:
@@ -708,10 +950,12 @@ def trim_pooled_clients(level: int = 1) -> dict:
 
 
 def pooled_stats() -> dict:
-    """长驻池计数（status 可观测；不含代理地址）。"""
+    """长驻池计数（status 可观测；不含代理地址）。limits 为当前
+    档位下新建池的池宽（已有池创建时定型，见 _pool_limits）。"""
     with _POOL_LOCK:
         return {"pools": len(_POOLED),
                 "modes": sorted({k[0] for k in _POOLED}),
+                "limits": _pool_limits(),
                 **_POOL_STATS}
 
 

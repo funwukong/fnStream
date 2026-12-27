@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 import urllib.parse
 
@@ -153,12 +154,21 @@ _HLS_REG_MAX = 4000
 _HLS_REG_MAX_BYTES = 64 * 1024 * 1024  # 64MB：单条最坏 595 KiB（900 个
 # 600 字符长 URL 分片），4000 条数上限最坏 2.4GB；字节上限兜底。64MB 可容
 # 约 100 条重清单或数千条轻清单；注册表 3 小时 TTL，到期即失效，可再生。
+# compact 注册表锁（批B-5a）：大清单 rewrite 在线程里登记注册表，
+# 记账全局量须串行化；get/drop 同锁。锁只护注册表三件套，
+# 不与其它锁嵌套（_cache_budget_bytes 只读配置）。
+_HLS_REG_LOCK = threading.Lock()
 _HLS_REG_SIZE: dict[str, int] = {}  # rid -> 该条字节数（sum(len(url))，
 # 分片 URL 为 ASCII，字符数≈字节数）
 _HLS_REG_BYTES = 0                  # 当前总量（运行值）
 
 
 def _hls_reg_drop(rid: str) -> None:
+    with _HLS_REG_LOCK:
+        _hls_reg_drop_locked(rid)
+
+
+def _hls_reg_drop_locked(rid: str) -> None:
     """删一条分片注册表，并同步扣减字节记账。"""
     global _HLS_REG_BYTES
     if _HLS_REG.pop(rid, None) is not None:
@@ -178,6 +188,11 @@ def _rebuild_hls_reg_bytes() -> None:
 
 
 def _hls_reg_put(urls: list[str]) -> str:
+    with _HLS_REG_LOCK:
+        return _hls_reg_put_locked(urls)
+
+
+def _hls_reg_put_locked(urls: list[str]) -> str:
     global _HLS_REG_BYTES
     import secrets
     rid = secrets.token_hex(6)
@@ -193,19 +208,20 @@ def _hls_reg_put(urls: list[str]) -> str:
     while (len(_HLS_REG) > _HLS_REG_MAX
            or _HLS_REG_BYTES > _budget) \
             and len(_HLS_REG) > 1:
-        _hls_reg_drop(next(iter(_HLS_REG)))
+        _hls_reg_drop_locked(next(iter(_HLS_REG)))
     return rid
 
 
 def _hls_reg_get(rid: str, i: int) -> str:
-    ent = _HLS_REG.get(rid)
-    if not ent:
-        return ""
-    ts, urls = ent
-    if _now() - ts > _HLS_REG_TTL:
-        _hls_reg_drop(rid)
-        return ""
-    return urls[i] if 0 <= i < len(urls) else ""
+    with _HLS_REG_LOCK:
+        ent = _HLS_REG.get(rid)
+        if not ent:
+            return ""
+        ts, urls = ent
+        if _now() - ts > _HLS_REG_TTL:
+            _hls_reg_drop_locked(rid)
+            return ""
+        return urls[i] if 0 <= i < len(urls) else ""
 
 # 哨兵：该线路解析后实为 mp4 直链（非 HLS），调用方应 302 到 direct
 _NOT_HLS = object()

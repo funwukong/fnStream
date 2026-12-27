@@ -218,6 +218,10 @@ async def ext_dblib_update(request: Request):
                 row.get("adult"))
             row["adult"] = bool(body.get("adult"))
         if "direct_play" in body:
+            # 双字段同写：direct_play 为现行名（播放时动态读源行
+            # 判定、即时生效），db_direct_play 为本地批旧名，存量
+            # 配置/旧 brief 仍认；下方再原地翻存量 brief 标记。
+            row["direct_play"] = bool(body.get("direct_play"))
             row["db_direct_play"] = bool(body.get("direct_play"))
     await asyncio.to_thread(config.set_sources, sources)
     if "direct_play" in body:
@@ -238,7 +242,8 @@ async def ext_dblib_update(request: Request):
     return {"code": 0, "msg": "", "data": {
         "id": src["id"], "name": updated.get("name"),
         "adult": bool(updated.get("adult")),
-        "direct_play": bool(updated.get("db_direct_play"))}}
+        "direct_play": bool(updated.get(
+            "direct_play", updated.get("db_direct_play")))}}
 
 
 @router.get("/v/api/ext/dblib/browse")

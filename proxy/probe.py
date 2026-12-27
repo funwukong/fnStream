@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 import time
 import urllib.parse
@@ -13,6 +14,7 @@ import urllib.parse
 from fastapi import Request
 
 import httpx
+import netutil
 import segprefetch
 from playlist_cache import (_PLAYLIST_CACHE, _playlist_cache_drop,
                             _playlist_ttl_for)
@@ -26,6 +28,27 @@ from playlist_cache import _NOT_HLS
 _EXTINF_RE = re.compile(r"#EXTINF:([\d.]+)")
 
 _log = get_logger("app")
+
+_SELF_HOSTS_CACHE: tuple = ()
+
+
+def _self_hosts() -> tuple:
+    """自调用豁免主机（网盘 pan 代理回环/UDS）：safe_send 仅当
+    首跳为自调用时豁免同 host，重定向到其它私网仍拦截。"""
+    global _SELF_HOSTS_CACHE
+    if _SELF_HOSTS_CACHE:
+        return _SELF_HOSTS_CACHE
+    hosts = {"fnstream.self", "127.0.0.1", "localhost", "::1"}
+    try:
+        from app_utils import SELF_BASE, SELF_HOST
+        hosts.add(str(SELF_HOST).lower())
+        h = urllib.parse.urlsplit(SELF_BASE).hostname
+        if h:
+            hosts.add(h.lower())
+    except (ImportError, AttributeError, ValueError):
+        _log.debug("self hosts resolve failed", exc_info=True)
+    _SELF_HOSTS_CACHE = tuple(sorted(hosts))
+    return _SELF_HOSTS_CACHE
 
 
 def _now() -> float:
@@ -88,7 +111,8 @@ def _log_play_stage(kind: str, mg: str, picked, request, *,
     _log.info(
         "play_stage kind=%s mg=%s line=%s index=%s placeholder=%d "
         "resolve_ms=%d resolve_n=%d playlist_ms=%d playlist_n=%d "
-        "verify_ms=%d verify_n=%d first_byte_ms=%d total_ms=%d outcome=%s",
+        "verify_ms=%d verify_n=%d find_playable_ms=%d "
+        "first_byte_ms=%d total_ms=%d outcome=%s",
         kind, mg or "-",
         (picked or {}).get("line") or "-",
         (picked or {}).get("index", "-"),
@@ -96,6 +120,7 @@ def _log_play_stage(kind: str, mg: str, picked, request, *,
         _ms("resolve"), int(st.get("resolve_n", 0)),
         _ms("playlist"), int(st.get("playlist_n", 0)),
         _ms("verify"), int(st.get("verify_n", 0)),
+        _ms("find_playable"),
         int(first_byte_ms) if first_byte_ms is not None else -1,
         int(total_ms), outcome or "-")
 
@@ -160,6 +185,8 @@ async def _probe_latency(cand: dict, request: Request,
     cand["_probe_outcome"] = _PROBE_TRANSIENT
     cand.pop("_fetch_fail_reason", None)
     cand.pop("_verify_status", None)
+    # 上一轮探活保留的 raw 清单绝不串到本轮（签名/线路可能已变）。
+    cand.pop("_probe_raw", None)
     t0 = time.time()
     try:
         await _resolve_if_needed(cand, request)
@@ -181,13 +208,15 @@ async def _probe_latency(cand: dict, request: Request,
             try:
                 req = cli.build_request(
                     "GET", url, headers={**headers, "Range": _PROBE_RANGE})
-                r = await cli.send(req, follow_redirects=True)
+                r = await netutil.safe_send(
+                    cli, req, stream=True, allow_hosts=_self_hosts(),
+                    proxied=False)
                 try:
                     status = r.status_code
                     ctype = (r.headers.get("content-type") or "").lower()
                     body = b""
                     try:
-                        body = await r.aread()
+                        body = await netutil.read_limited(r, 256 * 1024)
                     except Exception:
                         _log.debug("_probe_latency failed", exc_info=True)
                         pass
@@ -261,6 +290,7 @@ async def _probe_latency(cand: dict, request: Request,
         # 分片级验活：部分技术源（海绵/糯米的 yximgs PNG 伪装流等）清单能下、
         # 但所有分片在源站 404（清单活、分片死）。只验清单会误判可播，起播即报错。
         # 取首个分片 Range 2KB 复核：4xx/5xx 或空体即判死，触发自动换线。
+        verified_seg_url = ""
         try:
             first_seg = next(
                 (ln.strip() for ln in text.splitlines()
@@ -269,7 +299,9 @@ async def _probe_latency(cand: dict, request: Request,
                 seg_url = urllib.parse.urljoin(_cur, first_seg)
                 sreq = cli.build_request(
                     "GET", seg_url, headers={**headers, "Range": _PROBE_RANGE})
-                sr = await cli.send(sreq, follow_redirects=True)
+                sr = await netutil.safe_send(
+                    cli, sreq, stream=True, allow_hosts=_self_hosts(),
+                    proxied=False)
                 try:
                     if sr.status_code >= 400:
                         _log.info("线路首分片%d判死: %s 《%s》%s",
@@ -281,7 +313,7 @@ async def _probe_latency(cand: dict, request: Request,
                     head = b""
                     read_failed = False
                     try:
-                        head = await sr.aread()
+                        head = await netutil.read_limited(sr, 256 * 1024)
                     except Exception:
                         _log.debug("_probe_latency failed", exc_info=True)
                         read_failed = True
@@ -292,6 +324,7 @@ async def _probe_latency(cand: dict, request: Request,
                     if not head or head[:1] in (b"<", b"{", b"["):
                         cand["_probe_outcome"] = _PROBE_DETERMINISTIC
                         return None
+                    verified_seg_url = seg_url
                 finally:
                     try:
                         await sr.aclose()
@@ -301,6 +334,21 @@ async def _probe_latency(cand: dict, request: Request,
         except Exception:
             _log.debug("_probe_latency failed", exc_info=True)
             return None
+        # 竞速结果复用（批B-3b）：轻量验活已抓 raw 清单并验首片，
+        # 保留给胜者构建复用，省胜者重抓清单的串行 RTT；首片验活
+        # 结果登记 seg-ok，main 回验同一首片时直接命中（改写后首片
+        # 若被去广告/剪裁换掉，URL 不同自然不命中、照常验活）。
+        # stash 只在 cand 字典内短时存活，构建侧校验新鲜度与 URL
+        # 一致性后一次性消费，校验不过自动回退重抓（见 playlist_build）。
+        cand["_probe_raw"] = {
+            "text": text, "cur": _cur, "url": url,
+            "ts": _now(), "seg_url": verified_seg_url,
+        }
+        if verified_seg_url:
+            _SEG_OK_CACHE[verified_seg_url] = _now()
+            if len(_SEG_OK_CACHE) > 1500:
+                for _old in list(_SEG_OK_CACHE)[:700]:
+                    _SEG_OK_CACHE.pop(_old, None)
         cand["_probe_outcome"] = _PROBE_OK
         return time.time() - t0
     except Exception:
@@ -339,8 +387,20 @@ _SEG_TEE_MAX_BYTES = 12 * 1024 * 1024
 # N×12MB 且无总闸；这里加并发路数与全局字节上限，超限回退纯 Range/流式，
 # 不牺牲已在进行中的播放。（main 5989c7e 移植）
 _SEG_TEE_MAX_ACTIVE = 4
+# standard 档旧上限（回落值）；实际全局预算走统一预算表
+# seg_tee_cache_mb（批C 优化6：low 24MB / tiny 12MB 收紧，单条
+# 12MB 上限不变——tiny 档至多容一路满片 tee，其余回退 Range/流式）。
 _SEG_TEE_MAX_TOTAL_BYTES = 48 * 1024 * 1024
 _SEG_TEE_TOTAL_BYTES = 0
+
+
+def _seg_tee_max_total_bytes() -> int:
+    try:
+        import config as _cfg
+        return _cfg.cache_budget_bytes("seg_tee_cache_mb")
+    except (ImportError, AttributeError, TypeError, ValueError):
+        _log.debug("seg tee budget read failed", exc_info=True)
+        return _SEG_TEE_MAX_TOTAL_BYTES
 
 
 class _SegTee:
@@ -363,6 +423,9 @@ class _SegTee:
         self.t0 = time.monotonic()
         # 该 tee 已计入 _SEG_TEE_TOTAL_BYTES 的字节数（pump finally 只释放一次）
         self.accounted = 0
+        # 全局预算创建时快照：pump 每 chunk 只比整数，不读配置
+        # （热路径零新增开销）；运行期切档对新建 tee 生效。
+        self.budget = _seg_tee_max_total_bytes()
 
     async def _notify(self):
         async with self.cond:
@@ -379,7 +442,7 @@ async def _seg_tee_pump(tee: _SegTee, resp, it) -> None:
             if not chunk:
                 continue
             # 全局预算：超限时停止继续吸收，但已缓冲部分仍可被播放器消费
-            if _SEG_TEE_TOTAL_BYTES + len(chunk) > _SEG_TEE_MAX_TOTAL_BYTES:
+            if _SEG_TEE_TOTAL_BYTES + len(chunk) > tee.budget:
                 tee.error = True
                 break
             tee.buf += chunk
@@ -554,7 +617,16 @@ async def _verify_first_seg_inner(body: str, request: Request,
             headers["Range"] = _PROBE_RANGE
         cli = ext_client(request)
         req = cli.build_request("GET", real, headers=headers)
-        r = await cli.send(req, stream=True, follow_redirects=True)
+        try:
+            r = await netutil.safe_send(cli, req, stream=True,
+                                        allow_hosts=_self_hosts(),
+                                        proxied=False)
+        except netutil.DnsResolveError:
+            _log.debug("verify first seg dns inconclusive", exc_info=True)
+            return True  # DNS 瞬时失败不判死线（批D-7）
+        except netutil.BlockedUrlError:
+            _log.warning("verify first seg blocked by SSRF guard")
+            return False
         if picked is not None:
             picked["_verify_status"] = r.status_code
         if r.status_code >= 400:
@@ -594,7 +666,7 @@ async def _verify_first_seg_inner(body: str, request: Request,
         # P0：tee 并发/全局内存预算，超限直接放行（走 Range/流式），不新建缓冲。
         if (len(_SEG_TEE) >= _SEG_TEE_MAX_ACTIVE
                 or _SEG_TEE_TOTAL_BYTES + len(first_chunk)
-                > _SEG_TEE_MAX_TOTAL_BYTES):
+                > _seg_tee_max_total_bytes()):
             await r.aclose()
             _SEG_OK_CACHE[real] = now
             return True
@@ -629,10 +701,85 @@ async def _verify_first_seg_inner(body: str, request: Request,
         _log.debug("_verify_rewritten_first_seg failed", exc_info=True)
         return True  # 探测本身异常：保守放行，避免误伤好线
 
+def _env_float(name: str, default: float, lo: float, hi: float) -> float:
+    try:
+        return max(lo, min(hi, float(os.environ.get(name, "") or default)))
+    except ValueError:
+        _log.debug("env float parse failed %s", name, exc_info=True)
+        return default
+
+
+# 故障切换总预算（批B-3a）：旧实现每批 gather 等最慢者、最多 8 候选
+# 串行 3 批，单探清单预算 25s/网盘 60s 且无单探包裹、无全局 deadline，
+# 竞速全失败回退时最坏干等 >75s。现批内 first-success-wins + 全局
+# deadline + 取消落选者。单探包裹 = 清单预算 + 10s 解析/验活余量
+# （_fetch_playlist 自身已有 25s/60s 总预算，整探还含 resolve 与首片
+# 验活，按 25s 整探截断会误杀 resolve 慢但可播的线）；全局 deadline
+# 仍封顶总等待。含网盘候选时全局放宽（网盘转存/换链本就慢）。
+# 均可 env 调：FNM_FIND_PLAYABLE_DEADLINE / _PAN_DEADLINE / _GRACE。
+_FIND_PLAYABLE_DEADLINE_S = _env_float(
+    "FNM_FIND_PLAYABLE_DEADLINE", 45.0, 1.0, 300.0)
+_FIND_PLAYABLE_PAN_DEADLINE_S = _env_float(
+    "FNM_FIND_PLAYABLE_PAN_DEADLINE", 75.0, 1.0, 300.0)
+_FIND_PLAYABLE_GRACE_S = _env_float(
+    "FNM_FIND_PLAYABLE_GRACE", 0.35, 0.0, 5.0)
+_PROBE_CAP_S = 35.0        # 25s 清单预算 + resolve/验活余量
+_PROBE_CAP_PAN_S = 70.0    # 60s 网盘清单预算 + 余量
+
+
+def _is_pan_cand(cand: dict) -> bool:
+    return bool(cand.get("pan")) or "/v/api/ext/pan/" in str(
+        cand.get("url") or "")
+
+
+async def _probe_target_capped(cand: dict, request: Request,
+                               cap: float) -> bool:
+    """单探超时包裹：超时按瞬时失败处理（不记健康度、不标坏线，
+    _probe_target 的记账在探活返回之后，超时取消不会走到记账）。"""
+    try:
+        return await asyncio.wait_for(
+            _probe_target(cand, request), timeout=max(0.01, cap))
+    except TimeoutError:
+        cand["_probe_outcome"] = _PROBE_TRANSIENT
+        cand.pop("_probe_raw", None)
+        _log.info("find_playable 单探超时 line=%s cap=%.1fs",
+                  cand.get("line"), cap)
+        return False
+
+
+def _discard_loser_tees(before_keys: set, loser_lines: set) -> int:
+    """隔离落选者 tee 副作用：取消本批新建、属于落选线的验活整片
+    下载，摘注册表并释放 segprefetch 登记，避免落选线继续占带宽/
+    把分片写进预取缓存。批前已存在的 tee（播放器/并发请求在用）
+    不动；已下完入缓存的 tee 是真实验活结果，保留不回滚。"""
+    n = 0
+    for key, tee in list(_SEG_TEE.items()):
+        if key in before_keys or tee.done:
+            continue
+        if (tee.picked or {}).get("line") not in loser_lines:
+            continue
+        _SEG_TEE.pop(key, None)
+        segprefetch.end(tee.mg, tee.url)
+        if tee.task is not None and not tee.task.done():
+            tee.task.cancel()
+        n += 1
+    return n
+
+
 async def _find_playable(picked: dict, request: Request,
                          skip_current: bool = False) -> dict | None:
-    """并行探测候选线路，返回（按优先级排序后的）首个可用目标（故障切换用）。"""
+    """并行探测候选线路，返回可用目标（故障切换用）。
+
+    批内 first-success-wins：首个成功即取消同批落选者，不再 gather
+    等最慢者。候选优先级语义的取舍：同批内低序先成功时，若更高
+    优先序候选仍在探，给至多 _FIND_PLAYABLE_GRACE_S 的短暂 grace
+    窗口——高序在窗口内成功则仍选高序（近同时完成时优先级不变），
+    窗口外不等（尾延迟优先于严格优先序，故障切换的目的是尽快
+    找到可播线；旧 gather 语义下高序慢成功也会被选，但要等全批
+    最慢者，代价是数十秒干等）。全局 deadline 到点取消全部在探
+    任务并返回 None，超时/取消一律按瞬时失败不记账、不标坏线。"""
     from app import _line_is_bad  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
+    t0 = time.monotonic()
     cands = _ordered_candidates(picked)
     if skip_current:
         cands = [c for c in cands if c["line"] != picked.get("line")]
@@ -640,14 +787,110 @@ async def _find_playable(picked: dict, request: Request,
         return None
     fresh = [c for c in cands if not _line_is_bad(c)] or cands
     fresh = fresh[:_PROBE_MAX_CANDIDATES]
-    for i in range(0, len(fresh), 3):
-        batch = fresh[i:i + 3]
-        results = await asyncio.gather(
-            *[_probe_target(c, request) for c in batch])
-        for cand, ok in zip(batch, results):
-            if ok:
-                return cand
-    return None
+    budget = (_FIND_PLAYABLE_PAN_DEADLINE_S
+              if any(_is_pan_cand(c) for c in fresh)
+              else _FIND_PLAYABLE_DEADLINE_S)
+    deadline = t0 + budget
+    batches = 0
+    deadline_hit = False
+    winner = None
+    try:
+        for i in range(0, len(fresh), 3):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                deadline_hit = True
+                break
+            batches += 1
+            batch = fresh[i:i + 3]
+            order = {id(c): j for j, c in enumerate(batch)}
+            tee_before = set(_SEG_TEE.keys())
+            tasks = {}
+            for cand in batch:
+                cap = min(_PROBE_CAP_PAN_S if _is_pan_cand(cand)
+                          else _PROBE_CAP_S, remaining)
+                task = asyncio.create_task(
+                    _probe_target_capped(cand, request, cap))
+                tasks[task] = cand
+            pending = set(tasks)
+            successes: list[dict] = []
+            grace_until = None
+            try:
+                while pending:
+                    now = time.monotonic()
+                    wait_until = deadline
+                    if grace_until is not None:
+                        wait_until = min(wait_until, grace_until)
+                    timeout = wait_until - now
+                    if timeout <= 0:
+                        if grace_until is None or now >= deadline:
+                            deadline_hit = deadline_hit or now >= deadline
+                        break
+                    done, pending = await asyncio.wait(
+                        pending, timeout=timeout,
+                        return_when=asyncio.FIRST_COMPLETED)
+                    if not done:
+                        if time.monotonic() >= deadline:
+                            deadline_hit = True
+                        break  # grace 到期或全局 deadline 到点
+                    for task in done:
+                        if task.cancelled():
+                            continue
+                        exc = task.exception()
+                        if exc is not None:
+                            _log.debug("find_playable probe task failed",
+                                       exc_info=exc)
+                            continue
+                        if task.result():
+                            successes.append(tasks[task])
+                    if successes:
+                        best = min(order[id(c)] for c in successes)
+                        higher_pending = any(
+                            order[id(tasks[t])] < best for t in pending)
+                        if not higher_pending:
+                            break
+                        if grace_until is None:
+                            if _FIND_PLAYABLE_GRACE_S <= 0:
+                                break
+                            grace_until = min(
+                                deadline,
+                                time.monotonic() + _FIND_PLAYABLE_GRACE_S)
+                        elif time.monotonic() >= grace_until:
+                            break
+            except asyncio.CancelledError:
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                _discard_loser_tees(
+                    tee_before, {c.get("line") for c in batch})
+                raise
+            if successes:
+                winner = min(successes, key=lambda c: order[id(c)])
+            # 取消落选/未完成者并回收：取消不记健康度、不标坏线
+            # （记账只在 _probe_target 正常返回后发生）。
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            loser_lines = {c.get("line") for c in batch if c is not winner}
+            _discard_loser_tees(tee_before, loser_lines)
+            for cand in batch:
+                if cand is not winner:
+                    cand.pop("_probe_raw", None)
+            if winner is not None:
+                break
+            if deadline_hit or time.monotonic() >= deadline:
+                deadline_hit = True
+                break
+        return winner
+    finally:
+        ms = (time.monotonic() - t0) * 1000
+        _stage_mark(request, "find_playable", ms)
+        _log.info(
+            "find_playable_ms=%d outcome=%s line=%s cands=%d batches=%d "
+            "deadline_hit=%d budget_s=%.0f",
+            int(ms), "ok" if winner is not None else "none",
+            (winner or {}).get("line") or "-", len(fresh), batches,
+            1 if deadline_hit else 0, budget)
 
 
 # 内置线路全死后，按片名全网回源找到的可播记录：原 media_guid -> 真实可播 og。
@@ -677,13 +920,15 @@ async def _http_head_ok(url: str, headers: dict) -> bool:
         cli = app.state.ext
         req = cli.build_request(
             "GET", url, headers={**headers, "Range": _PROBE_RANGE})
-        r = await cli.send(req, follow_redirects=True)
+        r = await netutil.safe_send(cli, req, stream=True,
+                                    allow_hosts=_self_hosts(),
+                                    proxied=False)
         try:
             if r.status_code >= 400:
                 return False
             b = b""
             try:
-                b = await r.aread()
+                b = await netutil.read_limited(r, 256 * 1024)
             except Exception:
                 _log.debug("_http_head_ok failed", exc_info=True)
                 pass
@@ -763,10 +1008,17 @@ async def _resurrect_worker(picked: dict, mg: str, nkey: str) -> bool:
                     if is_hls:
                         cur, seg_url = real, ""
                         for _d in range(3):  # 跟随嵌套 master 取首个分片
-                            rr = await app.state.ext.get(
-                                cur, headers=hdrs, timeout=15,
-                                follow_redirects=True)
-                            txt = rr.text
+                            _req = app.state.ext.build_request(
+                                "GET", cur, headers=hdrs, timeout=15)
+                            rr = await netutil.safe_send(
+                                app.state.ext, _req, stream=True,
+                                allow_hosts=_self_hosts(), proxied=False)
+                            try:
+                                _raw = await netutil.read_limited(
+                                    rr, 8 * 1024 * 1024)
+                            finally:
+                                await rr.aclose()
+                            txt = _raw.decode("utf-8", "replace")
                             sl = [x.strip() for x in txt.splitlines()
                                   if x.strip() and not x.lstrip().startswith("#")]
                             if not sl:

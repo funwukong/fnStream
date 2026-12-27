@@ -250,7 +250,7 @@ class HotCache:
     def load(self):
         with self._lock:
             try:
-                j = json.loads(STATE.read_text())
+                j = statejson.read_json(STATE, {}, want_dict=True)
                 if isinstance(j, dict) and isinstance(j.get("items"), list):
                     self._apply(j)
                     return

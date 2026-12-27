@@ -136,6 +136,8 @@ async def _ensure_playable(picked: dict, request: Request,
     from app import _autofail_on, _fastest_on, _fixed_line_direct_on, _line_is_bad, _race_fastest, _resolve_if_needed  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
     if not picked or not picked.get("online_guid"):
         return picked
+    if playback_mode(picked) == "client_direct":
+        return picked  # .db 直连：不竞速、不探活、不故障切换
     # idj1 插件不竞速：插件 play() 是串行 sidecar 调用，竞速测不出
     # 真实流速，反而把多个插件调用排进队列拖慢起播；跳过预测直出与
     # 并行竞速，只按顺序探活当前线，失败再顺序故障切换（下方 _find_playable）。
@@ -236,6 +238,8 @@ async def _resolve_if_needed_inner(picked: dict, request: Request) -> dict:
     # 无条件导入会让公开版任何播放解析都 ImportError；改在下方各
     # PRIVATE 块内就地导入，剥离时导入与使用同删。
     from app import _resolve_idj, ext_client
+    if playback_mode(picked) == "client_direct":
+        return picked  # .db 直连：原始地址不解析、不改写
     # 红果线（官方同款）：整库 HEVC，Web/App 播放器直链 MP4 会转圈报错；
     # 默认给 resolver 地址补 mode=hls，内核转码 H.264 HLS 分片。
     _hg_url = str(picked.get("url") or "")

@@ -53,9 +53,11 @@ WHITELIST = {
     "auto_cache_clear_enabled", "auto_cache_clear_hours",
     "follow_enabled", "source_health_enabled", "domain_heal_enabled",
     "metadata_enabled", "related_enabled",
-    # 内存缓存预算（v1.2.6）：档位 + 四个 _mb 键
+    # 内存缓存预算：档位 + 九个 _mb 键（批C 统一账）
     "cache_budget_profile", "agg_cache_mb", "playlist_cache_mb",
-    "hls_reg_cache_mb", "poster_cache_mb", "poster_disk_cache_mb",
+    "hls_reg_cache_mb", "poster_cache_mb", "item_list_cache_mb",
+    "seg_tee_cache_mb", "chartbind_cache_mb", "seg_prefetch_cache_mb",
+    "mediadb_list_cache_mb", "poster_disk_cache_mb",
     "seg_direct_enabled", "seg_direct_hosts",
     "playlist_ttl_vod", "playlist_ttl_live",
     # 独立库按分类建库开关/全局卡数上限
@@ -201,7 +203,7 @@ def test_defaults_fully_classified():
     # 119 → 116：红果模块移除，删 hgdj_enabled/hgdj_url/hgdj_cache_max_mb。
     # 117 → 119：独立库按分类建库开关/上限 2 键
     # 119 → 121：资源站置顶/标签 source_pinned / source_tags 2 键
-    assert len(keys) == 123  # +ad_rules +SSRF白名单2键
+    assert len(keys) == 128  # 123 +批C 内存统一账新增 5 个 _mb 键
     assert WHITELIST & DEDICATED == set()
     assert WHITELIST & NOT_WRITABLE == set()
     assert DEDICATED & NOT_WRITABLE == set()

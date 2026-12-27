@@ -31,7 +31,7 @@ OFFICIAL = "trim-media"
 
 
 try:
-    from fnlog import get_logger, setup_logging
+    from fnlog import get_logger, rotate_log_file, setup_logging
 except Exception:  # 独立运行缺少 fnlog 时退回 print，不影响接管
     def get_logger(name):  # type: ignore
         import logging as _l
@@ -39,6 +39,9 @@ except Exception:  # 独立运行缺少 fnlog 时退回 print，不影响接管
 
     def setup_logging(*a, **k):  # type: ignore
         pass
+
+    def rotate_log_file(*a, **k):  # type: ignore
+        return False
 
 _log = get_logger("supervise")
 
@@ -339,6 +342,8 @@ def main():
     if _child_log:
         try:
             Path(_child_log).parent.mkdir(parents=True, exist_ok=True)
+            # 批D-9b：uvicorn.log 此前永不轮转，启动前大小/时间双轮转封顶
+            rotate_log_file(_child_log)
             _child_fh = open(_child_log, "a", encoding="utf-8", buffering=1)
         except OSError:
             _log.warning("无法打开 uvicorn 子进程日志: %s", _child_log,

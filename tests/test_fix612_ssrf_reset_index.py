@@ -83,12 +83,16 @@ def test_ssrf_dns_private_blocked_fake_ip_allowed():
 
 
 def test_ssrf_dns_failure_fail_open():
+    # 批D-7 新口径：直连 DNS 失败拒绝本次请求（DnsResolveError，
+    # 瞬时失败不记源死）；走用户代理时放行（代理端解析）。
     def boom(host):
         raise OSError("dns down")
-    # 与 idj 下载校验同口径：解析失败放行，httpx 自会报错；
-    # 解析成功指向私网仍拦截（上一用例）。
+    with pytest.raises(netutil.DnsResolveError):
+        netutil.validate_public_http_url(
+            "https://x.example.com/a.jpg", resolver=boom)
     assert netutil.validate_public_http_url(
-        "https://x.example.com/a.jpg", resolver=boom)
+        "https://x.example.com/a.jpg", resolver=boom,
+        dns_failure="allow")
 
 
 def test_ssrf_whitelist_hosts_and_switch(monkeypatch):

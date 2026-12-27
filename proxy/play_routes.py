@@ -139,11 +139,12 @@ async def _hls_preset_inner(mg: str, request: Request):
     # P0-3：已知在线标题但打不开任一归属库时直接 -6（403）。
     if _online_target_viewable(request, picked, mg, _ctx=_viewer_ctx(request)) is False:
         return _denied_lib_response(status_code=403)
-    # .db 直连播放：旧 preset 链接也直接 302 原地址，不经代理重写。
-    if picked.get("dblib") and picked.get("client_direct") \
-            and str(picked.get("url") or "").startswith(
-                ("http://", "https://")):
-        return RedirectResponse(picked["url"], status_code=302,
+    # .db 直连播放：旧 preset 链接 302 原始地址，不出变体菜单、
+    # 不竞速、不占位（_pick_episode 已按当前配置动态打
+    # client_direct，brief 烘焙标记同样命中；仅 http(s)）。
+    if playback_mode(picked) == "client_direct" and str(
+            picked.get("url") or "").startswith(("http://", "https://")):
+        return RedirectResponse(str(picked["url"]), status_code=302,
                                 headers={"Cache-Control": "no-store"})
     # 起播即跳过已知坏线（用户显式选线除外）
     picked = _dodge_known_bad(picked, request)
@@ -418,13 +419,12 @@ async def _hls_main_inner(mg: str, request: Request):
     # P0-3：已知在线标题但打不开任一归属库时直接 -6（403）。
     if _online_target_viewable(request, picked, mg, _ctx=_viewer_ctx(request)) is False:
         return _denied_lib_response(status_code=403)
-    # .db 直连播放：旧 main 链接也直接 302 原地址。
-    if picked.get("dblib") and picked.get("client_direct") \
-            and str(picked.get("url") or "").startswith(
-                ("http://", "https://")):
-        return RedirectResponse(picked["url"], status_code=302,
+    # .db 直连播放：旧 main 链接 302 原始地址，不抓清单不去广告
+    # （动态判定/烘焙标记统一走 client_direct，仅 http(s)）。
+    if playback_mode(picked) == "client_direct" and str(
+            picked.get("url") or "").startswith(("http://", "https://")):
+        return RedirectResponse(str(picked["url"]), status_code=302,
                                 headers={"Cache-Control": "no-store"})
-
     explicit_line = request.query_params.get("line")
     auto_play = request.query_params.get("auto") == "1" and not explicit_line
     request.state._play_mg = mg  # 供探测复用播放列表构建、填充缓存

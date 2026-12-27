@@ -201,7 +201,15 @@ async def _access_inner(request: Request, call_next, started: float):
                                           "/v/api/v1/favorite/",
                                           "/v/api/ext/favorite")):
             _t_auth = time.monotonic()
-            _u = await asyncio.to_thread(fnusersmod.resolve, request)
+            # 账号识别缓存 loop 侧快路径（批B-5b）：命中缓存不跳
+            # 线程；miss/过期才 to_thread 查库（fnusers.resolve_cached
+            # 语义与 resolve 一致，见 fnusers）。
+            _u = None
+            _resolve_cached = getattr(fnusersmod, "resolve_cached", None)
+            if callable(_resolve_cached):
+                _u = _resolve_cached(request)
+            if _u is None:
+                _u = await asyncio.to_thread(fnusersmod.resolve, request)
             _auth_ms = int((time.monotonic() - _t_auth) * 1000)
             if _u.get("known"):
                 _marks_tokens = marksmod.set_current_user(
@@ -464,7 +472,11 @@ async def ext_get_retry(req: Request, url: str, headers: dict | None = None,
                     break
                 _next = urllib.parse.urljoin(_url, _loc)
                 import netutil as _netutil
-                await _netutil.validate_public_http_url_async(_next)
+                try:
+                    await _netutil.validate_public_http_url_async(_next)
+                except _netutil.DnsResolveError as _dns_exc:
+                    # DNS 瞬时失败按连接级失败重试，不记源死（批D-7）
+                    raise httpx.ConnectError(str(_dns_exc)) from _dns_exc
                 await r.aclose()
                 if (urllib.parse.urlsplit(_next).netloc.lower()
                         != urllib.parse.urlsplit(_url).netloc.lower()):

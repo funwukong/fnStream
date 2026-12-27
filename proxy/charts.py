@@ -322,7 +322,7 @@ class ChartCache:
     def load(self):
         with self._lock:
             try:
-                j = json.loads(STATE.read_text())
+                j = statejson.read_json(STATE, {}, want_dict=True)
                 if isinstance(j, dict) and isinstance(j.get("charts"), dict):
                     self._apply(j)
                     return

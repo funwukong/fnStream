@@ -355,12 +355,21 @@ async def lifespan(app: FastAPI):
     app.state.up = httpx.AsyncClient(
         transport=httpx.AsyncHTTPTransport(uds=UPSTREAM_SOCK),
         timeout=httpx.Timeout(120), trust_env=False)
+    # ext 池宽走统一池宽表（批C 优化6：standard 200/60 与旧值
+    # 等价，low 96/32、tiny 48/16 收紧）；启动期定型，运行期
+    # 切档重启后生效（不断在途播放连接）。
+    try:
+        import config as _cfgmod
+        _ext_limits = _cfgmod.pool_limits("ext")
+    except (ImportError, AttributeError, TypeError, ValueError):
+        _log.debug("ext pool limits read failed", exc_info=True)
+        _ext_limits = {"max_connections": 200,
+                       "max_keepalive_connections": 60}
     app.state.ext = httpx.AsyncClient(
         # 全端口兼容：自调用 host 走接管 socket，与对外端口解耦
         mounts=self_transport_mounts(),
         timeout=httpx.Timeout(30), trust_env=False, follow_redirects=True,
-        limits=httpx.Limits(max_connections=200,
-                            max_keepalive_connections=60,
+        limits=httpx.Limits(**_ext_limits,
                             keepalive_expiry=30.0))
     # 海报专用连接池（借鉴上游 poster_http）：与播放/预热/建库的 ext 池
     # 隔离，32 连接/keepalive 32/存活 300s，见 poster_proxy 常量说明。

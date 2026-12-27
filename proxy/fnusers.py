@@ -202,6 +202,37 @@ def _resolve_token(token: str) -> dict:
 TTL_VALID = _TTL
 
 
+_RESOLVE_ORIGINAL = resolve
+
+
+def resolve_cached(request) -> dict | None:
+    """loop 侧快路径（批B-5b）：缓存可定论时直接返回账号 dict，
+    免每请求 asyncio.to_thread 跳线程排队；不能定论返回 None，
+    调用方走原 resolve（线程查库）。
+
+    语义与 resolve 逐候选一致：按 token_candidates 顺序走，
+    新鲜负缓存跳过、新鲜正缓存命中即返回；任一候选 miss/过期
+    即返回 None（排在前面的候选可能才是真账号，绝不越过它
+    用后面的缓存定论）。无候选 token 时 resolve 本就回未知
+    账号，直接定论。负缓存 TTL/正缓存 TTL 与 resolve 共用
+    同一缓存与口径。resolve 被测试/外部 patch 时返回 None
+    走原路径，保证 patch 语义不变。"""
+    if globals().get("resolve") is not _RESOLVE_ORIGINAL:
+        return None
+    candidates = token_candidates_from_request(request)
+    if not candidates:
+        return _result(None)
+    now = time.time()
+    for token in candidates:
+        hit = _cache.get(_cache_key(token))
+        if not hit or now - hit[0] >= (TTL_VALID if hit[1] else _NEG_TTL):
+            return None
+        if hit[1]:
+            return _result(hit[1])
+        # 新鲜负缓存：该候选定论未知，继续看下一个候选
+    return _result(None)
+
+
 def identity_health() -> dict:
     """身份识别健康状态（P1-A5）：供管理页/status 显性告警。
     DB 路径变更或权限问题时身份识别失败，虚拟库按 fail-open 默认

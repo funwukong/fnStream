@@ -237,8 +237,9 @@ def reset_subscriptions() -> dict:
     return {"files_cleared": cleared}
 
 
-def _atomic_write_json(path: Path, data: dict) -> None:
-    statejson.atomic_write_json(path, data)
+def _atomic_write_json(path: Path, data: dict, *,
+                       backup: bool = False) -> None:
+    statejson.atomic_write_json(path, data, backup=backup)
 
 
 def _cfg_read(key, default):
@@ -1165,11 +1166,7 @@ def _persist_meta_locked() -> None:
 
 
 def _load_meta_locked() -> None:
-    try:
-        raw = json.loads(_meta_path().read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        _log.debug("zhibo meta disk load failed", exc_info=True)
-        return
+    raw = statejson.read_json(_meta_path(), None, want_dict=True)
     if not isinstance(raw, dict):
         return
     if isinstance(raw.get("logo"), dict):
@@ -1291,21 +1288,19 @@ def _load_disk_locked() -> None:
         return
     _cache["loaded"] = True
     _cleanup_legacy_cache()
-    try:
-        raw = json.loads(_subs_path().read_text(encoding="utf-8"))
-        subs = raw.get("subs") if isinstance(raw, dict) else None
-        if isinstance(subs, dict):
-            _cache["subs"] = {str(k): v for k, v in subs.items()
-                              if isinstance(v, dict)}
-    except (OSError, ValueError):
-        _log.debug("zhibo subs disk load failed", exc_info=True)
+    raw = statejson.read_json(_subs_path(), {}, backup_fallback=True,
+                              want_dict=True)
+    subs = raw.get("subs") if isinstance(raw, dict) else None
+    if isinstance(subs, dict):
+        _cache["subs"] = {str(k): v for k, v in subs.items()
+                          if isinstance(v, dict)}
     _load_meta_locked()
     _rebuild_epg_locked()
     _bump_data_version_locked()
 
 
 def _persist_subs_locked() -> None:
-    _atomic_write_json(_subs_path(), {"subs": _cache["subs"]})
+    _atomic_write_json(_subs_path(), {"subs": _cache["subs"]}, backup=True)
 
 
 def _httpx_errors() -> tuple:

@@ -258,12 +258,21 @@ class PosterClient:
 
     @staticmethod
     def _new_client(proxy: str = "") -> httpx.AsyncClient:
+        # 池宽走统一池宽表 config.pool_limits("poster")（批C 优化6：
+        # standard 32/32 与旧值等价，low 16/16、tiny 12/12 收紧）；
+        # 直连/代理池创建时定型，读不到回退常量。
+        try:
+            limits = cfgmod.pool_limits("poster")
+        except (AttributeError, TypeError, ValueError):
+            _log.debug("poster pool limits read failed", exc_info=True)
+            limits = {"max_connections": _POSTER_POOL_MAX_CONNECTIONS,
+                      "max_keepalive_connections":
+                          _POSTER_POOL_MAX_KEEPALIVE}
         kwargs = dict(
             timeout=httpx.Timeout(30), trust_env=False,
             follow_redirects=True,
             limits=httpx.Limits(
-                max_connections=_POSTER_POOL_MAX_CONNECTIONS,
-                max_keepalive_connections=_POSTER_POOL_MAX_KEEPALIVE,
+                **limits,
                 keepalive_expiry=_POSTER_POOL_KEEPALIVE_EXPIRY_S))
         if proxy:
             kwargs["proxy"] = proxy
@@ -337,6 +346,58 @@ class PosterClient:
             return await proxied.get(
                 url, headers=headers, timeout=max(0.3, left), **kwargs)
 
+    @property
+    def _transport(self):
+        """直连池 transport（池宽核对/诊断用；代理池同口径懒建）。"""
+        return self._ensure_direct()._transport
+
+    def build_request(self, method, url, **kwargs):
+        """构造请求（供 netutil.safe_send 逐跳 SSRF 校验发送）。"""
+        return self._ensure_direct().build_request(method, url, **kwargs)
+
+    async def send(self, request, stream=False, follow_redirects=False):
+        """按代理模式选路发送已构造请求（safe_send 逐跳调用）。
+
+        与 get 同口径：off/未配代理直连，on/已学习 host 走代理，
+        auto 未学习先直连、连接级失败学习并切代理重试（GET 无体
+        可重建请求；带体请求不重试、原样上抛）。重定向由调用方
+        （safe_send）逐跳校验后再次 send，本层不跟随。
+        """
+        import netutil
+        mode = netutil.proxy_mode()
+        proxy = netutil.source_proxy() if mode != "off" else ""
+        host = (urllib.parse.urlsplit(
+            str(request.url)).hostname or "").lower()
+        if not proxy or mode == "off":
+            return await self._ensure_direct().send(
+                request, stream=stream,
+                follow_redirects=follow_redirects)
+        if mode == "on" or (host and netutil.host_needs_proxy(host)):
+            proxied = await self._ensure_proxied(proxy)
+            client = proxied or self._ensure_direct()
+            return await client.send(
+                request, stream=stream,
+                follow_redirects=follow_redirects)
+        try:
+            return await self._ensure_direct().send(
+                request, stream=stream,
+                follow_redirects=follow_redirects)
+        except _POSTER_CONN_ERRORS:
+            if request.method not in ("GET", "HEAD"):
+                raise
+            netutil.mark_host_proxy(host)
+            _log.info("海报直连失败切代理 host=%s", host)
+            proxied = await self._ensure_proxied(proxy)
+            if proxied is None:
+                raise
+            retry = httpx.Request(
+                request.method, request.url,
+                headers=httpx.Headers(request.headers))
+            retry.extensions = dict(request.extensions or {})
+            return await proxied.send(
+                retry, stream=stream,
+                follow_redirects=follow_redirects)
+
     async def aclose(self) -> None:
         self._closed = True
         for client in (self._direct, self._proxied):
@@ -346,7 +407,10 @@ class PosterClient:
 
 
 def make_poster_client() -> PosterClient:
-    """海报专用客户端（独立连接池 + 代理模式，见 PosterClient）。"""
+    """海报专用客户端（独立连接池 + 代理模式，见 PosterClient）。
+
+    池宽按 config.pool_limits("poster") 分档（批C 优化6），
+    直连/代理两池同口径、创建时定型。"""
     return PosterClient()
 
 

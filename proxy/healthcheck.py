@@ -24,6 +24,7 @@ from collections import Counter
 from pathlib import Path
 
 import httpx
+import netutil
 import statejson
 
 from fnlog import get_logger
@@ -364,44 +365,66 @@ async def _check_posters(urls: list[str], budget: int,
         return 0, 0, 0
     sem = asyncio.Semaphore(CONCURRENCY)
     ok = 0
-    done = 0
+    done = 0        # 已判定数（DNS 失败 inconclusive 不计入分母）
+    processed = 0
 
-    async def one(url: str, client) -> bool:
-        nonlocal ok, done
+    async def one(url: str, client):
+        nonlocal ok, done, processed
         async with sem:
             try:
                 if fetch is not None:
                     good = bool(await fetch(url))
                 else:
+                    # 批D-7：逐跳 SSRF 校验 + 流式限长（此前
+                    # follow_redirects 直跟、全量读体无上限）；同时
+                    # 带海报抓取头（UA/Referer 防盗链口径与 serve
+                    # 一致，无头抽查会误报不可达）。client 为
+                    # PosterClient，send 按资源站代理模式选路，
+                    # proxied 交 netutil 按当前代理配置判定。
                     from poster_proxy import _poster_fetch_headers
-                    resp = await client.get(
-                        url, headers={**_poster_fetch_headers(url),
-                                      "Range": "bytes=0-1023"},
+                    req = client.build_request(
+                        "GET", url,
+                        headers={**_poster_fetch_headers(url),
+                                 "Range": "bytes=0-1023"},
                         timeout=POSTER_TIMEOUT)
-                    good = resp.status_code < 400
+                    resp = await netutil.safe_send(
+                        client, req, stream=True)
+                    try:
+                        await netutil.read_limited(resp, 256 * 1024)
+                        good = resp.status_code < 400
+                    finally:
+                        await resp.aclose()
+            except netutil.DnsResolveError as exc:
+                # DNS 失败是瞬时问题：不记不可达、不拉低评分（批D-7）
+                _log.debug("poster check dns inconclusive %s: %s",
+                           url[:80], exc)
+                good = None
             except (httpx.HTTPError, httpx.InvalidURL, OSError,
                     ValueError, RuntimeError) as exc:
                 # 抽查失败即记不可达；取消异常不在此列，正常上抛
                 _log.debug("poster check failed %s: %s", url[:80], exc)
                 good = False
-            done += 1
-            progress["done"] = done
-            if good:
-                ok += 1
+            processed += 1
+            progress["done"] = processed
+            if good is not None:
+                done += 1
+                if good:
+                    ok += 1
             return good
 
     if fetch is not None:
         await asyncio.gather(*(one(u, None) for u in todo))
     else:
         # 与海报 serve 同口径：PosterClient 尊重资源站代理模式
-        # （旧抽查直连+无 UA，代理才能通/防盗链图床会误报不可达）。
+        # （旧抽查直连+无 UA，代理才能通/防盗链图床会误报不可达）；
+        # 单张超时经 build_request 的 timeout extension 生效。
         from poster_proxy import make_poster_client
         client = make_poster_client()
         try:
             await asyncio.gather(*(one(u, client) for u in todo))
         finally:
             await client.aclose()
-    return ok, len(todo), len(todo)
+    return ok, done, len(todo)
 
 
 # ---------------------------------------------------------------- 报告
@@ -487,8 +510,7 @@ def _safe_ts(value) -> float:
 
 def _load_history() -> list[dict]:
     try:
-        with open(_STATE_PATH, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        data = statejson.read_json(_STATE_PATH, {}, want_dict=True)
         hist = data.get("history") if isinstance(data, dict) else None
         if not isinstance(hist, list):
             return []

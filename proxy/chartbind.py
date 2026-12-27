@@ -39,8 +39,23 @@ BIND_TTL = 6 * 3600
 _MAX_ENTRIES = 2000
 # 落盘文件字节上限：2000 条重 brief 最坏 224MB；32MB 可容约 280 条重 brief
 # 或数千条常规 brief。绑定只是起播种子，可重新 resolve 生成，超限删最旧。
+# _MAX_BYTES 为 standard 档旧上限（回落值）；实际预算走统一预算表
+# chartbind_cache_mb（批C 优化6：low 16MB / tiny 8MB 收紧）。
 _MAX_BYTES = 32 * 1024 * 1024
 _FLUSH_DEBOUNCE = 5.0
+
+
+def _max_bytes() -> int:
+    # _MAX_BYTES 被显式改小/改大（测试/排障覆盖缝）时以它为准，
+    # 与统一预算前 patch 语义一致；未动过才读预算表。
+    if _MAX_BYTES != 32 * 1024 * 1024:
+        return _MAX_BYTES
+    try:
+        import config as _cfg
+        return _cfg.cache_budget_bytes("chartbind_cache_mb")
+    except (ImportError, AttributeError, TypeError, ValueError):
+        _log.debug("chartbind budget read failed", exc_info=True)
+        return _MAX_BYTES
 
 
 def _entry_bytes(rec: dict) -> int:
@@ -66,7 +81,8 @@ class ChartBindStore:
     def load(self) -> None:
         with self._lock:
             try:
-                raw = json.loads(STATE.read_text(encoding="utf-8"))
+                raw = statejson.read_json(STATE, {}, backup_fallback=True,
+                                          want_dict=True)
                 data = raw.get("bindings") if isinstance(raw, dict) else None
                 if isinstance(data, dict):
                     self._data = {
@@ -80,8 +96,9 @@ class ChartBindStore:
                               for v in self._data.values())
             # 旧文件超限：删最旧至上限内，并把裁剪结果落盘
             trimmed = False
+            _budget = _max_bytes()
             while (len(self._data) > _MAX_ENTRIES
-                   or self._bytes > _MAX_BYTES) \
+                   or self._bytes > _budget) \
                     and len(self._data) > 1:
                 _old_k, _old_v = next(iter(self._data.items()))
                 self._data.pop(_old_k, None)
@@ -94,7 +111,7 @@ class ChartBindStore:
     def _persist_locked(self) -> bool:
         try:
             payload = {"updated_at": time.time(), "bindings": self._data}
-            statejson.atomic_write_json(STATE, payload,
+            statejson.atomic_write_json(STATE, payload, backup=True,
                                         separators=(",", ":"))
             return True
         except (OSError, TypeError, ValueError):
@@ -146,10 +163,13 @@ class ChartBindStore:
             rec = {"ts": time.time(), "brief": brief}
             self._data[guid] = rec
             self._bytes += _entry_bytes(rec)
-            # 超容量丢最旧（dict 保序）：条数 2000 + 字节 32MB 双上限；
-            # 单条本身超限时保留该条，不清空整表
+            # 超容量丢最旧（dict 保序）：条数 2000 + 预算字节双上限；
+            # 单条本身超限时保留该条，不清空整表。重写同键先摘再入
+            # 队尾（上方已赋值会保留旧位置，这里挪到最近使用端）。
+            self._data[guid] = self._data.pop(guid)
+            _budget = _max_bytes()
             while (len(self._data) > _MAX_ENTRIES
-                   or self._bytes > _MAX_BYTES) \
+                   or self._bytes > _budget) \
                     and len(self._data) > 1:
                 _old_k, _old_v = next(iter(self._data.items()))
                 self._data.pop(_old_k, None)
@@ -211,13 +231,32 @@ class ChartBindStore:
             _log.debug("clear failed", exc_info=True)
             pass
 
+    def trim_memory(self, level: int = 1) -> dict:
+        """memguard 回调（批C 优化6）：压力时丢最旧绑定释放内存，
+        level1 丢一半、level2 全丢；绑定可重新 resolve 生成，裁剪
+        结果防抖落盘同步文件，不动开关/配置。"""
+        with self._lock:
+            n = len(self._data) if level >= 2 \
+                else (len(self._data) + 1) // 2
+            dropped = 0
+            for k in list(self._data)[:n]:
+                rec = self._data.pop(k, None)
+                if rec is not None:
+                    self._bytes = max(0, self._bytes
+                                       - _entry_bytes(rec))
+                    dropped += 1
+            if dropped:
+                self._schedule_flush_locked()
+            return {"chartbind_dropped": dropped}
+
     def status(self) -> dict:
         with self._lock:
             now = time.time()
             fresh = sum(1 for r in self._data.values()
                         if (now - float(r.get("ts") or 0)) < BIND_TTL)
             return {"entries": len(self._data), "fresh": fresh,
-                    "stale": len(self._data) - fresh, "ttl_sec": BIND_TTL}
+                    "stale": len(self._data) - fresh, "ttl_sec": BIND_TTL,
+                    "bytes": self._bytes, "max_bytes": _max_bytes()}
 
 
 # 进程内单例

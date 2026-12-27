@@ -307,7 +307,8 @@ class Episode:
     # 标记用于不记续播进度与播放模式判定。
     zhibo: bool = False
     # dblib 本地 .db 独立库：url 为库内 m3u8/mp4 直链，默认走现有
-    # preset/HLS 代理与去广告链路；标记供播放模式判定。
+    # preset/HLS 代理与去广告链路；库勾「直连播放」时集上烘焙 /
+    # 播放层动态打 client_direct 直给客户端。标记供播放模式判定。
     dblib: bool = False
     # 客户端直连：播放地址直接下发原地址（302/play_link），不经代理
     # 转发/重写（.db 库勾「直连播放」时置位，去广告/慢线随之失效）。

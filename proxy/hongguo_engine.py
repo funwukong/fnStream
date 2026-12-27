@@ -32,12 +32,15 @@ import features
 from config import config
 
 try:
-    from fnlog import get_logger
+    from fnlog import get_logger, rotate_log_file
 except ImportError:  # 独立运行缺少 fnlog 时退回标准 logging
     import logging as _logging
 
     def get_logger(name):  # type: ignore
         return _logging.getLogger(f"fnmedia.{name}")
+
+    def rotate_log_file(*a, **k):  # type: ignore
+        return False
 
 
 _log = get_logger("hongguo_engine")
@@ -135,8 +138,9 @@ def _spawn() -> bool:
         statejson.tighten_permissions(STATE_DIR / "apikeys.json")
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
         log_path = STATE_DIR / "engine.log"
-        if log_path.is_file() and log_path.stat().st_size > _LOG_MAX_BYTES:
-            log_path.replace(STATE_DIR / "engine.log.1")
+        # 批D-9b：大小+时间双轮转总量封顶（此前只在超 2MB 时留 .1 一份，
+        # 运行中写满无上限；轮转在拉起前做，运行期靠单文件上限+下次拉起）
+        rotate_log_file(log_path, max_bytes=_LOG_MAX_BYTES)
         log_f = open(log_path, "ab")
     except OSError:
         _last_error = "state/hongguo 目录不可写"
@@ -198,6 +202,8 @@ def _spawn_resolver() -> None:
     env = dict(os.environ)
     env.update({"MR_HOST": "127.0.0.1", "MR_PORT": "18821"})
     try:
+        rotate_log_file(STATE_DIR / "resolver.log",
+                        max_bytes=_LOG_MAX_BYTES)
         log_f = open(STATE_DIR / "resolver.log", "ab")
         try:
             _resolver_proc = subprocess.Popen(
@@ -458,11 +464,97 @@ async def diagnose() -> list[dict]:
     return checks
 
 
+# ---- Node 补装下载加固（批D-8b）----
+# 此前 SHASUMS「拿到才校验」：镜像可下任意可执行文件；整包入内存
+# 无上限；非原子落盘后 chmod 执行。现：SHASUMS 拿不到/无条目/
+# 校验不一致即中止该源（两源都失败整体中止，绝不执行未验证镜像），
+# 流式限长下载到 .part 并边下边哈希，原子 replace 后才解压，
+# bin/node 同样 tmp+fsync+chmod+replace 原子落盘后才执行验版。
+_NODE_INDEX_MAX = 2 * 1024 * 1024
+_NODE_SHASUMS_MAX = 1024 * 1024
+_NODE_TARBALL_MAX = 128 * 1024 * 1024
+_NODE_BIN_MAX = 256 * 1024 * 1024
+
+
+async def _stream_limited(client, url: str, max_bytes: int) -> bytes:
+    """流式限长 GET 小文件（index/SHASUMS）；超限/非 200 抛错。"""
+    async with client.stream("GET", url) as r:
+        if r.status_code != 200:
+            raise httpx.HTTPStatusError(
+                f"HTTP {r.status_code}", request=r.request, response=r)
+        chunks, got = [], 0
+        async for chunk in r.aiter_bytes(64 * 1024):
+            got += len(chunk)
+            if got > max_bytes:
+                raise ValueError(f"响应体积超限: {url}")
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+
+async def _fetch_node_shasum(client, base: str, fname: str) -> str:
+    """取 SHASUMS256 中 fname 的期望摘要；拿不到/无条目抛错中止。"""
+    import re as _re
+    raw = await _stream_limited(client, f"{base}/SHASUMS256.txt",
+                                _NODE_SHASUMS_MAX)
+    for line in raw.decode("utf-8", "replace").splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1].lstrip("*") == fname:
+            digest = parts[0].strip().lower()
+            if _re.fullmatch(r"[0-9a-f]{64}", digest):
+                return digest
+            raise ValueError("SHASUMS256 摘要格式异常")
+    raise ValueError(f"SHASUMS256 无 {fname} 条目")
+
+
+async def _download_node_tarball(client, base: str, fname: str,
+                                 dest: Path) -> Path:
+    """先验 SHASUMS 再流式限长下载到 .part，哈希一致才原子落盘。
+
+    任一步失败抛错且不留 dest；调用方换源重试或整体中止。"""
+    import hashlib
+    expect = await _fetch_node_shasum(client, base, fname)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.is_symlink():
+        raise ValueError("Node 下载目标是符号链接，拒绝写入")
+    part = dest.with_name(dest.name + f".part-{os.getpid()}")
+    if part.is_symlink():
+        part.unlink()
+    h = hashlib.sha256()
+    got = 0
+    try:
+        async with client.stream("GET", f"{base}/{fname}") as r:
+            if r.status_code != 200:
+                raise httpx.HTTPStatusError(
+                    f"HTTP {r.status_code}", request=r.request, response=r)
+            with open(part, "wb") as f:
+                async for chunk in r.aiter_bytes(1 << 20):
+                    got += len(chunk)
+                    if got > _NODE_TARBALL_MAX:
+                        raise ValueError("Node 安装包体积超限，已中止")
+                    h.update(chunk)
+                    f.write(chunk)
+                f.flush()
+                os.fsync(f.fileno())
+        if got <= 5_000_000:
+            raise ValueError("Node 安装包体积异常（过小）")
+        if h.hexdigest() != expect:
+            raise ValueError("Node 安装包 sha256 与 SHASUMS256 不一致，已中止")
+        os.replace(part, dest)
+    except BaseException:
+        try:
+            part.unlink(missing_ok=True)
+        except OSError:
+            _log.debug("node part cleanup failed", exc_info=True)
+        raise
+    return dest
+
+
 async def install_node() -> dict:
     """一键补装 Node：下载官方 LTS tarball，只抽 bin/node 到 state。
 
     不依赖飞牛应用中心：查 nodejs.org 版本索引选最新 v24 LTS，
-    官方源失败切 npmmirror；校验 SHASUMS256（拿到才校验）。
+    官方源失败切 npmmirror；SHASUMS256 必验（拿不到/不一致即
+    中止，不执行未验证镜像，批D-8b）。
     全程状态写 _node_install 供管理页轮询；已装则直接返回。
     """
     if not features.HONGGUO:
@@ -495,8 +587,10 @@ async def install_node() -> dict:
                 for index_url in ("https://nodejs.org/dist/index.json",
                                   "https://npmmirror.com/mirrors/node/index.json"):
                     try:
-                        r = await c.get(index_url)
-                        for row in r.json():
+                        import json as _json
+                        raw = await _stream_limited(
+                            c, index_url, _NODE_INDEX_MAX)
+                        for row in _json.loads(raw.decode("utf-8")):
                             v = str(row.get("version") or "")
                             if v.startswith("v24.") and row.get("lts"):
                                 ver = v
@@ -512,39 +606,25 @@ async def install_node() -> dict:
                     return
                 fname = f"node-{ver}-linux-{arch}.tar.xz"
                 _node_install.update(detail=f"下载 {fname}…")
-                blob = b""
+                STATE_DIR.mkdir(parents=True, exist_ok=True)
+                tar_path = STATE_DIR / fname
+                last_err = ""
                 for base in (f"https://nodejs.org/dist/{ver}",
                              f"https://npmmirror.com/mirrors/node/{ver}"):
                     try:
-                        r = await c.get(f"{base}/{fname}")
-                        if r.status_code == 200 and len(r.content) > 5_000_000:
-                            blob = r.content
-                            # 校验和（拿到才校验，拿不到不阻断）
-                            try:
-                                sh = await c.get(f"{base}/SHASUMS256.txt")
-                                for line in sh.text.splitlines():
-                                    parts = line.split()
-                                    if len(parts) == 2 and parts[1] == fname:
-                                        digest = hashlib.sha256(blob).hexdigest()
-                                        if digest != parts[0]:
-                                            blob = b""
-                                        break
-                            except httpx.HTTPError:
-                                _log.debug("node shasums fetch failed",
-                                           exc_info=True)
-                            if blob:
-                                break
-                    except httpx.HTTPError:
-                        _log.debug("node tarball fetch failed: %s", base,
-                                   exc_info=True)
-                if not blob:
-                    _node_install.update(state="failed",
-                                         detail="Node 安装包下载失败（官方源与镜像均不可达）")
+                        await _download_node_tarball(c, base, fname, tar_path)
+                        last_err = ""
+                        break
+                    except (httpx.HTTPError, ValueError, OSError) as exc:
+                        _log.debug("node verified download failed: %s",
+                                   base, exc_info=True)
+                        last_err = f"{type(exc).__name__}: {exc}"
+                if last_err:
+                    _node_install.update(
+                        state="failed",
+                        detail=f"Node 下载/校验失败（未执行未验证包）：{last_err}")
                     return
             _node_install.update(detail="解压 bin/node…")
-            STATE_DIR.mkdir(parents=True, exist_ok=True)
-            tar_path = STATE_DIR / fname
-            tar_path.write_bytes(blob)
             try:
                 with tarfile.open(tar_path, "r:xz") as tf:
                     member = next(
@@ -559,15 +639,40 @@ async def install_node() -> dict:
                         _node_install.update(state="failed",
                                              detail="bin/node 解压失败")
                         return
+                    # 原子落盘：tmp 流式限长写+fsync+chmod 后 replace，
+                    # 落盘完成前绝不执行（批D-8b）
                     BUNDLED_NODE.parent.mkdir(parents=True, exist_ok=True)
-                    BUNDLED_NODE.write_bytes(src.read())
+                    if BUNDLED_NODE.is_symlink():
+                        _node_install.update(state="failed",
+                                             detail="Node 落点是符号链接，拒绝写入")
+                        return
+                    tmp_node = BUNDLED_NODE.with_name(
+                        f".node.tmp-{os.getpid()}")
+                    got = 0
+                    try:
+                        with open(tmp_node, "wb") as out:
+                            while True:
+                                chunk = src.read(1 << 20)
+                                if not chunk:
+                                    break
+                                got += len(chunk)
+                                if got > _NODE_BIN_MAX:
+                                    raise ValueError("bin/node 体积超限")
+                                out.write(chunk)
+                            out.flush()
+                            os.fsync(out.fileno())
+                        os.chmod(tmp_node, 0o755)
+                        os.replace(tmp_node, BUNDLED_NODE)
+                    except BaseException:
+                        tmp_node.unlink(missing_ok=True)
+                        raise
             finally:
                 tar_path.unlink(missing_ok=True)
-            os.chmod(BUNDLED_NODE, 0o755)
             import node_runtime as _nr
             _nr.invalidate()
             ver_out = node_version(str(BUNDLED_NODE))
             if not ver_out:
+                BUNDLED_NODE.unlink(missing_ok=True)
                 _node_install.update(state="failed",
                                      detail="补装的 Node 无法运行（架构/库不匹配）")
                 return

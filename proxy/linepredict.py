@@ -54,7 +54,8 @@ def set_persist(enabled: bool) -> None:
 def load_persisted() -> int:
     """启动恢复冠军线记忆，返回恢复条数。"""
     try:
-        raw = json.loads(_STATE.read_text(encoding="utf-8"))
+        import statejson
+        raw = statejson.read_json(_STATE, {}, want_dict=True)
         items = raw.get("fast") if isinstance(raw, dict) else None
         if not isinstance(items, dict):
             return 0
@@ -132,8 +133,18 @@ _SEG_LOCK = threading.Lock()
 _SEG_WIN = 6                # 每条线只看最近 6 个分片
 _SEG_TTL = 180.0            # 3 分钟没新样本即丢弃
 _SEG_MAX = 3000
-# 判定“当前线持续慢”的阈值：最近窗口中位数 ≥ 该秒数
-SEG_SLOW_SEC = 2.2
+# 判定“当前线持续慢”的阈值（批B-4b 改比值口径）：单片慢 =
+# dt/EXTINF ≥ SEG_SLOW_RATIO 且 dt ≥ SEG_SLOW_FLOOR_SEC（绝对下限
+# 防短片误判：0.5s 片下 1s 比值 2.0 但绝对等待小，不算慢）。
+# 比值与 seg slow 日志的 dt/dur 同口径（日志 ratio=speed/bitrate
+# =dur/dt，是其倒数，日志另加 ratio_dt_dur 字段对齐）。
+# 0.55 按旧绝对阈值校准：4s 片（最常见 EXTINF）2.2s 恰为 0.55，
+# 常见片长行为不变；长片（10s）阈值放宽到 5.5s 不再误判，
+# 短片（2s）阈值收紧到 max(1.2, 1.1)=1.2s 不再漏判。
+SEG_SLOW_SEC = 2.2          # 旧绝对阈值：无 EXTINF 样本的等价口径
+SEG_SLOW_RATIO = 0.55
+SEG_SLOW_FLOOR_SEC = 1.2
+SEG_REF_DUR = 4.0           # 无 EXTINF 时的参考片长（2.2/4=0.55）
 # 备选线必须比当前线快出该比例才切（避免抖动来回切）
 SEG_SWITCH_RATIO = 0.55
 # 至少累计这么多个慢分片才允许切（避免偶发一两个慢片误切）
@@ -151,15 +162,36 @@ def _bounded_put(d: dict, key, value, cap: int) -> None:
         d.pop(next(iter(d)), None)
 
 
-def _slow_median_locked(v: list[float]) -> float | None:
-    """慢判定（调用方已持 _SEG_LOCK）：样本够多、慢分片够多、且中位数越阈
-    时返回中位数秒数，否则返回 None。pick_faster_line 与 cur_line_slow
-    共用同一口径，避免两处判定漂移。"""
-    slow_n = sum(1 for x in v if x >= SEG_SLOW_SEC)
-    if len(v) < SEG_SLOW_MIN or slow_n < SEG_SLOW_MIN:
+def _sample_dt_dur(sample) -> tuple[float, float]:
+    """样本归一为 (dt, dur)：新样本 (dt, dur) 元组；旧 float 样本
+    无 EXTINF，dur 取参考片长，比值口径退化为旧绝对阈值等价。"""
+    if isinstance(sample, (tuple, list)):
+        dt = float(sample[0])
+        dur = float(sample[1]) if len(sample) > 1 else 0.0
+        return dt, dur if dur > 0 else SEG_REF_DUR
+    return float(sample), SEG_REF_DUR
+
+
+def is_slow_sample(dt: float, dur: float = 0.0) -> bool:
+    """单片慢判定：dt/EXTINF 比值越阈且 dt 过绝对下限。"""
+    dur_eff = dur if dur and dur > 0 else SEG_REF_DUR
+    return dt >= SEG_SLOW_FLOOR_SEC and dt / dur_eff >= SEG_SLOW_RATIO
+
+
+def _slow_median_locked(v: list) -> float | None:
+    """慢判定（调用方已持 _SEG_LOCK）：样本够多、慢分片够多、且
+    中位数比值越阈时返回中位数秒数（dt 口径，调用方兼容），
+    否则返回 None。pick_faster_line 与 cur_line_slow 共用同一
+    口径，避免两处判定漂移。"""
+    pairs = [_sample_dt_dur(x) for x in v]
+    slow_n = sum(1 for dt, dur in pairs if is_slow_sample(dt, dur))
+    if len(pairs) < SEG_SLOW_MIN or slow_n < SEG_SLOW_MIN:
         return None
-    med = _median(v)
-    return med if med >= SEG_SLOW_SEC else None
+    med_dt = _median([dt for dt, _ in pairs])
+    med_ratio = _median([dt / dur for dt, dur in pairs])
+    if med_dt >= SEG_SLOW_FLOOR_SEC and med_ratio >= SEG_SLOW_RATIO:
+        return med_dt
+    return None
 
 
 def cur_line_slow(og: str, index: int, cur_line: str) -> float | None:
@@ -198,15 +230,19 @@ def _seg_key(og: str, index: int, line: str) -> str:
     return f"{og}|{int(index or 0)}|{line}"
 
 
-def record_seg(og: str, index: int, line: str, seconds: float) -> None:
-    """记录一次实际播放分片的完整下载耗时（秒）。"""
+def record_seg(og: str, index: int, line: str, seconds: float,
+               dur: float = 0.0) -> None:
+    """记录一次实际播放分片的下载耗时（秒）与 EXTINF 时长（秒）。
+
+    dur 缺省 0 = 未知片长，慢判定按参考片长退化旧口径。卡死
+    abort 的样本也走这里（dt=已等待秒数），供静默换线学习。"""
     if not og or not line or seconds is None or seconds < 0:
         return
     key = _seg_key(og, index, line)
     now = time.monotonic()
     with _SEG_LOCK:
         old = _SEG.get(key)
-        samples = (old[1] if old else []) + [float(seconds)]
+        samples = (old[1] if old else []) + [(float(seconds), float(dur or 0.0))]
         samples = samples[-_SEG_WIN:]
         _SEG[key] = (now, samples)
         _SEG.move_to_end(key)
@@ -245,17 +281,24 @@ def pick_faster_line(og: str, index: int, cur_line: str) -> str | None:
         cur_med = _slow_median_locked(cur_v)
         if cur_med is None:
             return None
-        best_line, best_med = None, cur_med * SEG_SWITCH_RATIO
+        # 备选比较用 dt/EXTINF 比值中位数（同集片长相近时与旧 dt
+        # 比较等价，片长不同时不被长片样本误导）。
+        cur_ratio = _median([dt / dur for dt, dur in
+                             (_sample_dt_dur(x) for x in cur_v)])
+        best_line, best_ratio = None, cur_ratio * SEG_SWITCH_RATIO
         for k, (_, v) in _SEG.items():
             if not k.startswith(pref):
                 continue
             line = k[len(pref):]
             if line == cur_line or len(v) < 2:
                 continue
-            m = _median(v)
+            pairs = [_sample_dt_dur(x) for x in v]
+            m_ratio = _median([dt / dur for dt, dur in pairs])
+            m_dt = _median([dt for dt, _ in pairs])
             # 备选线既要明显更快，其最近窗口也不能整体很慢
-            if m <= best_med and m < SEG_SLOW_SEC:
-                best_line, best_med = line, m
+            if m_ratio <= best_ratio and not is_slow_sample(
+                    m_dt, m_dt / m_ratio if m_ratio > 0 else 0.0):
+                best_line, best_ratio = line, m_ratio
         if best_line:
             _bounded_put(_LAST_SWITCH, cool_key, now, _LAST_SWITCH_MAX)
         return best_line

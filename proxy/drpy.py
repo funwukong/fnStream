@@ -561,16 +561,14 @@ def play(site: dict, flag: str, vid: str,
 # ---------------- 远程 drpyS 订阅源（type=3、规则在 http URL） ----------------
 
 def _read_remote_registry() -> dict:
-    try:
-        return json.loads(Path(_SUB_REG).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        _log.debug("_read_remote_registry failed", exc_info=True)
-        return {}
+    data = statejson.read_json(_SUB_REG, {}, backup_fallback=True,
+                               want_dict=True)
+    return data if isinstance(data, dict) else {}
 
 
 def _write_remote_registry(reg: dict) -> None:
     # sidecar（nobody）工作目录内共享文件，须 0644（见 statejson 盘点）
-    statejson.atomic_write_json(_SUB_REG, reg, indent=1,
+    statejson.atomic_write_json(_SUB_REG, reg, indent=1, backup=True,
                                 mode=statejson.MODE_SHARED)
 
 

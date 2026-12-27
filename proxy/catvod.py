@@ -16,12 +16,9 @@ _log = logging.getLogger("fnmedia")
 _PRIVATE_CONF = os.path.join(os.path.dirname(os.path.abspath(__file__)), "catvod.local.json")
 
 def _load_private() -> dict:
-    try:
-        with open(_PRIVATE_CONF, encoding="utf-8") as fh:
-            return json.load(fh)
-    except (OSError, ValueError):
-        _log.debug("_load_private failed", exc_info=True)
-        return {}
+    data = statejson.read_json(_PRIVATE_CONF, {}, backup_fallback=True,
+                               want_dict=True)
+    return data if isinstance(data, dict) else {}
 
 _priv = _load_private().get("xiaoya", {})
 XIAOYA = {
@@ -36,7 +33,7 @@ XIAOYA = {
 
 def _save_private(data: dict):
     # 含小雅密码：0600 写前定权（此前默认 0644）
-    statejson.atomic_write_json(_PRIVATE_CONF, data, indent=1)
+    statejson.atomic_write_json(_PRIVATE_CONF, data, indent=1, backup=True)
 
 def private_status() -> dict:
     return {"available": available(), "server": XIAOYA["server"],

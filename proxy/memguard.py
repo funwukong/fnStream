@@ -161,13 +161,16 @@ def tier() -> str:
 # 各档预算：dense/page 为条数上限（本仓 dense 已有条数治理，不做字节估算），
 # node_heap_mb 为 sidecar 池总 heap 预算（drpy 按池大小均分），
 # resident 为 sidecar 池默认进程数，agg_items 为搜索聚合缓存条数上限。
+# 字节类缓存预算不在此定义：统一在 config.CACHE_BUDGET_PROFILES
+# （批C 优化6，segprefetch 的 seg_cache_mb 已迁入该表
+# seg_prefetch_cache_mb，此处不再留第二份数值防漂移）。
 _BUDGETS = {
     "tiny": {"dense_items": 8000, "page_items": 120, "node_heap_mb": 64,
-             "resident": 1, "agg_items": 160, "seg_cache_mb": 8},
+             "resident": 1, "agg_items": 160},
     "small": {"dense_items": 20000, "page_items": 250, "node_heap_mb": 192,
-              "resident": 2, "agg_items": 320, "seg_cache_mb": 16},
+              "resident": 2, "agg_items": 320},
     "normal": {"dense_items": 50000, "page_items": 500, "node_heap_mb": 384,
-               "resident": 4, "agg_items": 800, "seg_cache_mb": 24},
+               "resident": 4, "agg_items": 800},
 }
 
 
@@ -459,6 +462,26 @@ def trim_zhibo(level: int = 1) -> dict:
     return {"zhibo_dropped": dropped}
 
 
+def trim_dblib(level: int = 1) -> dict:
+    """本地 .db 全库索引（批C 优化6 新注册）：level1 丢最旧一半
+    库索引、level2 索引+meta 全清，下次访问懒重建。未加载
+    dblib 即无索引，不为裁剪去导入（dblib 拉 providers）。"""
+    _db = _loaded("dblib")
+    if _db is None:
+        return {"dblib_libs_dropped": 0, "dblib_entries_dropped": 0,
+                "dblib_meta_dropped": 0}
+    return _db.trim_memory(level)
+
+
+def trim_chartbind(level: int = 1) -> dict:
+    """榜单绑定（批C 优化6 新注册）：丢最旧一半/全部，可重新
+    resolve；裁剪结果由 chartbind 防抖落盘同步。"""
+    _cb = _loaded("chartbind")
+    if _cb is None:
+        return {"chartbind_dropped": 0}
+    return _cb.bind_store.trim_memory(level)
+
+
 _DEFAULT_TRIMS = (
     ("standalone_cache", trim_standalone_cache),
     ("line_state", trim_line_state),
@@ -469,6 +492,8 @@ _DEFAULT_TRIMS = (
     ("mediadb", trim_mediadb),
     ("pansou", trim_pansou),
     ("zhibo", trim_zhibo),
+    ("dblib", trim_dblib),
+    ("chartbind", trim_chartbind),
 )
 
 

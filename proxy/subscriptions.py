@@ -32,18 +32,16 @@ _RMW_LOCK = threading.Lock()
 
 
 def _load() -> dict:
-    try:
-        if _STATE.exists():
-            data = json.loads(_STATE.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                return data.get("subscriptions") or {}
-    except (OSError, ValueError, TypeError, AttributeError):
-        _log.debug("subscriptions _load failed", exc_info=True)
-    return {}
+    # 用户数据：损坏隔离 .corrupt-<ts> + 回退 .bak（批D-9a）
+    data = statejson.read_json(_STATE, {}, backup_fallback=True,
+                               want_dict=True)
+    subs = data.get("subscriptions") if isinstance(data, dict) else None
+    return subs if isinstance(subs, dict) else {}
 
 
 def _save(items: dict) -> None:
-    statejson.atomic_write_json(_STATE, {"subscriptions": items}, indent=1)
+    statejson.atomic_write_json(_STATE, {"subscriptions": items}, indent=1,
+                                backup=True)
 
 
 def _days(value) -> int:

@@ -260,7 +260,12 @@ def load_streams() -> dict:
             _log.warning("standalone snapshot oversized, ignored: %s",
                          path.stat().st_size)
             return {}
-        data = json.loads(path.read_text(encoding="utf-8"))
+        raw = path.read_bytes()
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except ValueError:
+            statejson.quarantine_corrupt(path, "standalone 快照损坏")
+            raise
     except FileNotFoundError:
         return {}
     except (OSError, ValueError) as exc:

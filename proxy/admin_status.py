@@ -21,6 +21,7 @@ import netutil
 import providers
 import resume_diag as resume_diagmod
 import sourcehealth
+import statejson
 from admin_common import _require_admin_write
 from catalog import catalog
 from fnlog import get_logger
@@ -328,6 +329,12 @@ async def ext_status(request: Request, catalog_only: bool = False):
     return {"ok": True,
             "build": BUILD_LABEL,
             "legacy_migration": cfgmod.migration_status(),
+            # 批D-9a：状态文件损坏隔离告警（复用 status，不新增路由）
+            "state_corrupt_alerts": statejson.corrupt_alerts(
+                [cfgmod._STATE.parent,
+                 cfgmod._STATE.parent / "guoapp",
+                 cfgmod._STATE.parent / "idj" / "sub",
+                 cfgmod._STATE.parent / "hongguo"]),
             "identity": _id_health,
             **progress,
             "fail_open_warning": (

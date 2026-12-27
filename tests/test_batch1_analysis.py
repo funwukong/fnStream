@@ -89,7 +89,7 @@ def test_memory_limit_takes_tighter_of_physical_and_cgroup(monkeypatch):
     assert memguard.tier() == "tiny"
     desc = memguard.describe()
     assert desc["physical_mb"] == 8192 and desc["cgroup_mb"] == 1024
-    # config 缓存档位同源：大宿主小容器 auto 应收紧到 low
+    # config 缓存档位同源：大宿主小容器 auto 应收紧（批C：1024MB 为 tiny）
     monkeypatch.setattr(config_mod, "_TOTAL_RAM_MB", None)
     monkeypatch.setattr(
         config_mod.config, "read",
@@ -97,7 +97,7 @@ def test_memory_limit_takes_tighter_of_physical_and_cgroup(monkeypatch):
         if key == "cache_budget_profile" else default)
     assert config_mod._total_ram_mb() == 1024
     assert config_mod.cache_budget_mb("agg_cache_mb") == \
-        config_mod.CACHE_BUDGET_PROFILES["low"]["agg_cache_mb"]
+        config_mod.CACHE_BUDGET_PROFILES["tiny"]["agg_cache_mb"]  # 批C：auto ≤1100MB 现为 tiny 档
 
 
 # ③ 公开剥离树 import app 冒烟 ------------------------------------------

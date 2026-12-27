@@ -362,6 +362,57 @@ _MEDIADB_SUM_CACHE: dict[tuple, tuple] = {}
 _MEDIADB_SUM_INFLIGHT: dict[tuple, asyncio.Task] = {}
 _MEDIADB_SUM_GENERATION = 0  # 主动失效代际：失效前起飞的计算不回填
 
+# mediadb/list 字节上限（批C 优化6）：此前只有 64 条条数上限，
+# 每条是整份虚拟库卡片 dict，条数封顶不等于内存封顶。现走统一
+# 预算表 mediadb_list_cache_mb（standard 16MB / low 8MB / tiny
+# 8MB），条目字节用结构估算（不做 JSON 序列化，put 路径便宜），
+# 超限按 LRU（get/put 触碰挪队尾）淘汰最旧；单条本身超预算时
+# 保留该条（首页缓存不能因一条大就永远冷算）。
+_MEDIADB_LIST_CACHE_MAX_BYTES = 16 * 1024 * 1024  # standard 回落值
+
+
+def _mediadb_list_cache_max_bytes() -> int:
+    try:
+        import config as _cfg
+        return _cfg.cache_budget_bytes("mediadb_list_cache_mb")
+    except (ImportError, AttributeError, TypeError, ValueError):
+        _log.debug("mediadb budget read failed", exc_info=True)
+        return _MEDIADB_LIST_CACHE_MAX_BYTES
+
+
+def _mediadb_entry_bytes(value) -> int:
+    """卡片结构估算字节：字符串按 UTF-8 近似（len*2 覆盖中文
+    3 字节与 ASCII 1 字节的平均偏保守口径）+ 容器/标量固定开销。
+    只作淘汰比较，不要求与真实 RSS 精确对账。"""
+    total = 64
+    stack = [value]
+    seen = 0
+    while stack and seen < 20000:
+        item = stack.pop()
+        seen += 1
+        if isinstance(item, dict):
+            total += 64 + 32 * len(item)
+            for k, v in item.items():
+                total += len(str(k)) * 2 + 16
+                stack.append(v)
+        elif isinstance(item, (list, tuple)):
+            total += 56 + 16 * len(item)
+            stack.extend(item)
+        elif isinstance(item, str):
+            total += 49 + len(item) * 2
+        elif isinstance(item, (bytes, bytearray)):
+            total += 33 + len(item)
+        else:
+            total += 32
+    return total
+
+
+def _mediadb_list_cache_bytes() -> int:
+    """当前占用估算字节（管理台内存状态展示用）。"""
+    return sum(_mediadb_entry_bytes(v[1])
+               for v in list(_MEDIADB_LIST_CACHE.values())
+               if len(v) > 1)
+
 
 def _mediadb_list_cache_get(key: tuple) -> dict | None:
     hit = _MEDIADB_LIST_CACHE.get(key)
@@ -375,6 +426,8 @@ def _mediadb_list_cache_get(key: tuple) -> dict | None:
                    + _MEDIADB_LIST_CACHE_STALE_S):
             _MEDIADB_LIST_CACHE.pop(key, None)
         return None
+    # LRU 触碰：命中挪队尾，字节淘汰先丢久未用的账号/视图。
+    _MEDIADB_LIST_CACHE[key] = _MEDIADB_LIST_CACHE.pop(key)
     # 隔离拷贝出缓存：合并步骤与调用方不得改到缓存里的卡片。
     return _copy_mediadb_built(value)
 
@@ -391,6 +444,7 @@ def _mediadb_list_cache_get_stale(key: tuple) -> dict | None:
                                  + _MEDIADB_LIST_CACHE_STALE_S):
         _MEDIADB_LIST_CACHE.pop(key, None)
         return None
+    _MEDIADB_LIST_CACHE[key] = _MEDIADB_LIST_CACHE.pop(key)
     return _copy_mediadb_built(value)
 
 
@@ -401,9 +455,20 @@ def _mediadb_list_cache_put(key: tuple, value: dict) -> None:
                                + _MEDIADB_LIST_CACHE_STALE_S)]
     for k in expired:
         _MEDIADB_LIST_CACHE.pop(k, None)
+    _MEDIADB_LIST_CACHE.pop(key, None)  # 重写挪队尾（LRU）
     _MEDIADB_LIST_CACHE[key] = (now, _copy_mediadb_built(value))
-    while len(_MEDIADB_LIST_CACHE) > _MEDIADB_LIST_CACHE_MAX:
-        _MEDIADB_LIST_CACHE.pop(next(iter(_MEDIADB_LIST_CACHE)), None)
+    # 条数 64 + 估算字节预算双上限，超限 LRU 淘汰最旧；保留
+    # 至少一条（单条超预算不清空，见预算注释）。
+    budget = _mediadb_list_cache_max_bytes()
+    sizes = {k: _mediadb_entry_bytes(v[1])
+             for k, v in _MEDIADB_LIST_CACHE.items() if len(v) > 1}
+    total = sum(sizes.values())
+    while len(_MEDIADB_LIST_CACHE) > 1 and (
+            len(_MEDIADB_LIST_CACHE) > _MEDIADB_LIST_CACHE_MAX
+            or total > budget):
+        old_key = next(iter(_MEDIADB_LIST_CACHE))
+        _MEDIADB_LIST_CACHE.pop(old_key, None)
+        total -= sizes.pop(old_key, 0)
 
 
 def _invalidate_mediadb_sum_cache() -> None:

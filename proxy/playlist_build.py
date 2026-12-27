@@ -87,8 +87,12 @@ def _inject_hls_start(body: str, picked: dict) -> str:
 # 供 idj 慢线判定；与 segprefetch 顺序表同生命周期量级，有界淘汰。
 
 
-def _register_seg_durations(mg: str, lines) -> None:
+def _seg_durations_of(lines) -> list[tuple[str, float]]:
+    """纯解析改写后清单的 (分片url, EXTINF秒) 顺序表（无副作用，
+    大清单时在线程里算，登记留 loop 侧）。语义与旧
+    _register_seg_durations 逐行一致。"""
     from app import b64d
+    out: list[tuple[str, float]] = []
     dur = 0.0
     for raw in lines or ():
         ln = raw.strip()
@@ -101,12 +105,212 @@ def _register_seg_durations(mg: str, lines) -> None:
             qs = urllib.parse.parse_qs(urllib.parse.urlsplit(ln).query)
             if qs.get("u"):
                 try:
-                    _SEG_DUR[(mg, b64d(qs["u"][0]))] = dur
+                    out.append((b64d(qs["u"][0]), dur))
                 except (ValueError, UnicodeDecodeError):
                     pass
             dur = 0.0
+    return out
+
+
+def _apply_seg_durations(mg: str, durations) -> None:
+    """loop 侧登记分片时长（有界淘汰与旧实现一致）。"""
+    for url, dur in durations or ():
+        _SEG_DUR[(mg, url)] = dur
     while len(_SEG_DUR) > 8000:
         _SEG_DUR.pop(next(iter(_SEG_DUR)), None)
+
+
+def _register_seg_durations(mg: str, lines) -> None:
+    _apply_seg_durations(mg, _seg_durations_of(lines))
+
+
+# ---- 清单冷构建移出事件循环（批B-5a）----
+# >300 片时纯文本变换段（filter+trim、rewrite 单趟扫描）走
+# asyncio.to_thread；登记类副作用（segprefetch 登记、_SEG_DUR、
+# 首分片标记、EXT-X-START 注入）留 loop 侧。compact 注册表在
+# 线程内登记，playlist_cache 已加锁保护记账（见该模块）。
+_LARGE_PLAYLIST_SEGS = 300
+# 竞速探活 raw 清单复用新鲜度（批B-3b）：胜者构建紧随探活，
+# 45s 足够覆盖 grace/排队，又远短于签名有效期与清单缓存 TTL。
+_PROBE_RAW_TTL = 45.0
+
+
+def _consume_probe_raw(picked: dict, src_url: str):
+    """消费竞速/轻量探活保留的 raw 清单（一次性）。校验不过
+    （过期/URL 已变/非 media 清单）返回 None，调用方回退原抓取
+    路径——复用失败绝不影响播放，只是多一次抓取。"""
+    stash = picked.pop("_probe_raw", None) if isinstance(picked, dict) \
+        else None
+    if not isinstance(stash, dict):
+        return None
+    text, cur = stash.get("text"), stash.get("cur")
+    if stash.get("url") != src_url or not isinstance(text, str) \
+            or not isinstance(cur, str) or not cur:
+        return None
+    try:
+        if _now() - float(stash.get("ts") or 0) > _PROBE_RAW_TTL:
+            return None
+    except (TypeError, ValueError):
+        return None
+    if "#EXTINF" not in text and "#EXT-X-TARGETDURATION" not in text:
+        return None
+    return text, cur
+
+
+class _PlaylistJoiner:
+    """相对 URL 快路径替代逐片 urljoin（批B-5a）。
+
+    只对可证明等价的形态走拼接：绝对 http(s)、协议相对、根相对
+    （无 dot 段）、普通相对文件名（无 dot 段/反斜杠/首段冒号/
+    ?# 开头）。其余一律回退 urllib.parse.urljoin。等价性由
+    tests/test_opt_batch_b_playback.py 与 urljoin 逐例对比。"""
+
+    __slots__ = ("base", "scheme", "origin", "prefix")
+
+    def __init__(self, base: str):
+        self.base = base
+        parts = urllib.parse.urlsplit(base or "")
+        self.scheme = parts.scheme.lower()
+        if self.scheme in ("http", "https") and parts.netloc:
+            self.origin = f"{parts.scheme}://{parts.netloc}"
+            path = parts.path or "/"
+            dir_path = path[:path.rfind("/") + 1] if "/" in path else "/"
+            self.prefix = self.origin + dir_path
+        else:
+            self.origin = ""
+            self.prefix = ""
+
+    @staticmethod
+    def _has_dot_segment(ref: str) -> bool:
+        path = ref.split("?", 1)[0].split("#", 1)[0]
+        return any(seg in (".", "..") for seg in path.split("/"))
+
+    def join(self, ref: str) -> str:
+        if not self.prefix or not ref or "\\" in ref:
+            return urllib.parse.urljoin(self.base, ref)
+        low = ref[:8].lower()
+        if low.startswith(("http://", "https://")):
+            return ref  # urljoin 对绝对 URL 原样返回（实测含 dot 段）
+        if ref.startswith("//"):
+            return f"{self.scheme}:{ref}"
+        if self._has_dot_segment(ref):
+            return urllib.parse.urljoin(self.base, ref)
+        if ref.startswith("/"):
+            return self.origin + ref
+        if ref[0] in "?#":
+            return urllib.parse.urljoin(self.base, ref)
+        first_seg = ref.split("/", 1)[0]
+        if ":" in first_seg:
+            return urllib.parse.urljoin(self.base, ref)
+        return self.prefix + ref
+
+
+def _filter_trim_text(text: str, src_url: str, do_adfilter: bool,
+                      intro_s: int, outro_s: int) -> str:
+    """纯文本变换段一：去广告 + 跳过片头片尾剪裁（无登记副作用，
+    可在线程执行；adfilter 规则缓存自带锁，config 读线程安全）。
+    异常语义与旧内联实现一致：去广告失败回原文继续。"""
+    try:
+        import adfilter as _adfilter
+        if do_adfilter and _adfilter.enabled():
+            text, _ad_removed = _adfilter.filter_hls(text, src_url)
+    except Exception:
+        _log.info("hls adfilter failed", exc_info=True)
+    if intro_s or outro_s:
+        text = _trim_playlist(text, intro_s, outro_s)
+    return text
+
+
+def _rewrite_playlist_text(text: str, cur: str, mg: str, sel_qs: str,
+                           decrypt_key, explicit_iv, media_seq: int,
+                           seg_url_fn, b64e):
+    """纯文本变换段二：单趟扫描改写分片/密钥 URI。
+
+    旧实现两趟 splitlines（先收集 seg_urls 判 compact，再逐行
+    urljoin+改写）；现一趟扫描收集条目与绝对地址（相对 URL 快
+    路径），再由条目发射——compact 判定仍需全表地址，故发射是
+    第二遍条目遍历，但不再 splitlines/urljoin/SSRF 重判。
+    host 级 SSRF 字面判定缓存经 seg_url_fn 的 _blocked_cache
+    在本次构建内共享（同 host 只判一次）。
+    返回 (out_lines, chain_entries, durations)，登记留 loop 侧；
+    compact 注册表登记在此完成（playlist_cache 加锁，线程安全）。
+    输出与旧路径逐字节等价（测试对照）。"""
+    import inspect as _inspect
+    try:
+        _seg_url_cached_ok = "_blocked_cache" in \
+            _inspect.signature(seg_url_fn).parameters
+    except (TypeError, ValueError):
+        _seg_url_cached_ok = False
+    blocked_cache: dict = {}
+
+    def seg_url(absolute: str, qs: str = "") -> str:
+        if _seg_url_cached_ok:
+            return seg_url_fn(mg, absolute, qs,
+                              _blocked_cache=blocked_cache)
+        return seg_url_fn(mg, absolute, qs)
+
+    joiner = _PlaylistJoiner(cur)
+    entries = []          # (kind, raw, line, abs_urls)
+    seg_urls: list[str] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("#EXT-X-MAP") or line.startswith("#EXT-X-KEY"):
+            abs_urls = [joiner.join(m.group(1)) for m in
+                        re.finditer(r'URI="([^"]+)"', line, re.I)]
+            seg_urls.extend(abs_urls)
+            entries.append(("tag", raw, line, abs_urls))
+        elif line.startswith("#") or not line:
+            entries.append(("raw", raw, line, None))
+        else:
+            absolute = joiner.join(line)
+            seg_urls.append(absolute)
+            entries.append(("seg", raw, line, absolute))
+    # 任一地址过长即整表走紧凑注册表（同表统一，避免混用）
+    use_compact = any(len(u) > _HLS_LONG_URL for u in seg_urls)
+    compact_rid = _hls_reg_put(seg_urls) if use_compact else ""
+
+    out_lines = []
+    compact_i = 0
+    seg_index = 0
+    for kind, raw, line, abs_urls in entries:
+        if line.startswith("#EXT-X-KEY") and decrypt_key is not None:
+            # 服务端已解密：客户端无需也不能再拿到密钥标签
+            continue
+        if kind == "tag" and (line.startswith("#EXT-X-MAP")
+                              or 'URI="' in line):
+            it = iter(abs_urls)
+
+            def repl(m, _it=it):
+                nonlocal compact_i
+                absolute = next(_it)
+                if compact_rid:
+                    ref = f"hls?r={compact_rid}&i={compact_i}"
+                else:
+                    ref = seg_url(absolute, sel_qs)
+                compact_i += 1
+                return f'URI="{ref}"'
+
+            out_lines.append(re.sub(r'URI="([^"]+)"', repl, line,
+                                    flags=re.I))
+        elif kind == "seg":
+            if compact_rid:
+                out_lines.append(f"hls?r={compact_rid}&i={compact_i}")
+                compact_i += 1
+            else:
+                if decrypt_key is not None:
+                    iv = explicit_iv if explicit_iv is not None else (
+                        (media_seq + seg_index).to_bytes(16, "big"))
+                    dec_qs = (f"dec=1&k={b64e(decrypt_key.hex())}"
+                              f"&iv={b64e(iv.hex())}")
+                    extra = "&".join(p for p in (sel_qs, dec_qs) if p)
+                else:
+                    extra = sel_qs
+                out_lines.append(seg_url(abs_urls, extra))
+            seg_index += 1
+        else:
+            out_lines.append(raw)
+    return out_lines, _seg_chain_entries(out_lines), \
+        _seg_durations_of(out_lines)
 
 
 async def _build_playlist_body(mg: str, picked: dict, request: Request):
@@ -133,77 +337,88 @@ async def _build_playlist_body(mg: str, picked: dict, request: Request):
     # 对象 key）：后缀判不出 mp4，Range 探一次上游；判为媒体直链即回
     # _NOT_HLS 走 302 到 direct，探不到按原逻辑继续取清单。网盘线
     # （picked["pan"]）已有取后判分支，不参与探测。
-    if not re.search(r"\.m3u8(\?|$)", src_url, re.I) \
-            and not picked.get("m3u8") and not picked.get("pan"):
-        if await _probe_direct_media(request, src_url, headers):
+    # 竞速探活 raw 清单复用（批B-3b）：胜者构建不再重抓清单；
+    # 校验不过（过期/URL 变）自动回退下方原抓取路径（含直链探测、
+    # 403 重解、跳转重解析等全部既有兜底，语义不变）。
+    _reuse = _consume_probe_raw(picked, src_url)
+    if _reuse is not None:
+        text, cur = _reuse
+        _log.info("playlist reuse probe_raw line=%s segs=%d",
+                  picked.get("line"), text.count("#EXTINF"))
+    else:
+        if not re.search(r"\.m3u8(\?|$)", src_url, re.I) \
+                and not picked.get("m3u8") and not picked.get("pan"):
+            if await _probe_direct_media(request, src_url, headers):
+                return _NOT_HLS, None
+        text, cur = await _fetch_playlist(request, src_url, headers, picked=picked)
+        if (text is None and picked.get("_fetch_fail_reason") == "HTTP 403"
+                and picked.get("_idj_orig")):
+            # idj resolved 签名失效：失效缓存已在 _fetch_playlist 做，
+            # 这里还原未解析形态重解一次再抓清单，不直接判死换线。
+            try:
+                from play_proxy import restore_idj_unresolved
+                if restore_idj_unresolved(picked):
+                    await _resolve_if_needed(picked, request)
+                    headers = dict(picked.get("headers") or {})
+                    src_url = _self_url(picked["url"])
+                    text, cur = await _fetch_playlist(
+                        request, src_url, headers, picked=picked)
+            except (ImportError, AttributeError, TypeError, ValueError,
+                    KeyError, httpx.HTTPError, OSError):
+                _log.debug("playlist 403 idj re-resolve failed", exc_info=True)
+        # 网盘播放代理：原画直出 mp4 时回包不是清单（content-type video、二进制），
+        # 判为非 HLS 交调用方 302 到 direct；转码档则返回正常清单。
+        if text is not None and picked.get("pan") and not _is_media_playlist(text):
             return _NOT_HLS, None
-    text, cur = await _fetch_playlist(request, src_url, headers, picked=picked)
-    if (text is None and picked.get("_fetch_fail_reason") == "HTTP 403"
-            and picked.get("_idj_orig")):
-        # idj resolved 签名失效：失效缓存已在 _fetch_playlist 做，
-        # 这里还原未解析形态重解一次再抓清单，不直接判死换线。
-        try:
-            from play_proxy import restore_idj_unresolved
-            if restore_idj_unresolved(picked):
-                await _resolve_if_needed(picked, request)
-                headers = dict(picked.get("headers") or {})
-                src_url = _self_url(picked["url"])
-                text, cur = await _fetch_playlist(
-                    request, src_url, headers, picked=picked)
-        except (ImportError, AttributeError, TypeError, ValueError,
-                KeyError, httpx.HTTPError, OSError):
-            _log.debug("playlist 403 idj re-resolve failed", exc_info=True)
-    # 网盘播放代理：原画直出 mp4 时回包不是清单（content-type video、二进制），
-    # 判为非 HLS 交调用方 302 到 direct；转码档则返回正常清单。
-    if text is not None and picked.get("pan") and not _is_media_playlist(text):
-        return _NOT_HLS, None
-    # 无后缀地址（部分源/B 站 API 播放接口常见）：取回来的既不是清单也不是空，
-    # 说明是媒体直链（mp4/fmp4），交调用方 302 到 direct，否则会把二进制
-    # 当清单塞给播放器，表现为一直转圈。
-    if text is not None and not _is_media_playlist(text) \
-            and not re.search(r"\.m3u8(\?|$)", src_url, re.I):
-        return _NOT_HLS, None
-    # 跳转型源站极慢且间歇抖动：解析后的真实地址抓取失败时，对原始跳转地址
-    # 强制重新解析一次再抓，避免整列表 502。
-    if text is None and was_redirect:
-        from store import store as _store
-        og = picked.get("online_guid")
-        raw = _store.get_title_by_guid(og) if og else None
-        jump = None
-        if raw:
-            for _ln, eps in (raw.get("lines") or {}).items():
-                for e in eps:
-                    if e.get("redirect"):
-                        jump = e.get("url")
+        # 无后缀地址（部分源/B 站 API 播放接口常见）：取回来的既不是清单也不是空，
+        # 说明是媒体直链（mp4/fmp4），交调用方 302 到 direct，否则会把二进制
+        # 当清单塞给播放器，表现为一直转圈。
+        if text is not None and not _is_media_playlist(text) \
+                and not re.search(r"\.m3u8(\?|$)", src_url, re.I):
+            return _NOT_HLS, None
+        # 跳转型源站极慢且间歇抖动：解析后的真实地址抓取失败时，对原始跳转地址
+        # 强制重新解析一次再抓，避免整列表 502。
+        if text is None and was_redirect:
+            from store import store as _store
+            og = picked.get("online_guid")
+            raw = _store.get_title_by_guid(og) if og else None
+            jump = None
+            if raw:
+                for _ln, eps in (raw.get("lines") or {}).items():
+                    for e in eps:
+                        if e.get("redirect"):
+                            jump = e.get("url")
+                            break
+                    if jump:
                         break
-                if jump:
-                    break
-        if jump:
-            fresh = await providers.resolve_redirect(
-                ext_client(request), jump, (headers or {}).get("Referer", ""))
-            if fresh:
-                text, cur = await _fetch_playlist(request, fresh, headers,
-                                                  picked=picked)
-                if text is not None:
-                    picked["url"] = fresh
-    if text is None:
-        return None, None
+            if jump:
+                fresh = await providers.resolve_redirect(
+                    ext_client(request), jump, (headers or {}).get("Referer", ""))
+                if fresh:
+                    text, cur = await _fetch_playlist(request, fresh, headers,
+                                                      picked=picked)
+                    if text is not None:
+                        picked["url"] = fresh
+        if text is None:
+            return None, None
 
-    # m3u8 流层去广告（TVBox/OK影视 Pro rules 引擎 + 通用启发式），在改写分片前执行
+    # m3u8 流层去广告 + 跳过片头/片尾剪裁 + 分片改写：纯文本变换段。
+    # >300 片时移出事件循环 to_thread（批B-5a），登记类副作用留
+    # loop 侧；AES key 解析是网络操作，夹在两段变换之间在 loop 侧
+    # await（key 标记须在去广告/剪裁后的文本上判定，与旧语义一致）。
+    # ?adfilter=false 可临时禁用去广告（调试误删时用）
     try:
-        import adfilter as _adfilter
-        # ?adfilter=false 可临时禁用去广告（调试误删时用）
         _adf_off = str(request.query_params.get("adfilter") or "").lower() \
             in ("false", "0", "off", "no")
-        if _adfilter.enabled() and not _adf_off:
-            text, _ad_removed = _adfilter.filter_hls(text, src_url)
-    except Exception:
-        _log.info("hls adfilter failed", exc_info=True)
-
-    # 跳过片头/片尾（仅剧集点播媒体清单）：在分片改写前对原文剪裁；
-    # 直播（无 ENDLIST）/电影/未知标题/片长不足时 _trim_playlist 原样返回。
+    except (AttributeError, KeyError, TypeError):
+        # 旧实现该读取在去广告 try 内：读不到 query 即整段跳过去广告
+        _adf_off = True
     intro_s, outro_s = _skip_seconds()
+    trim_intro, trim_outro = 0, 0
     if intro_s or outro_s:
+        # 跳过片头/片尾（仅剧集点播媒体清单）：直播/电影/未知标题/
+        # 片长不足时 _trim_playlist 原样返回；是否适用在 loop 侧判
+        # （查 store），剪裁本身是纯文本变换。
         try:
             from app import store as _store
             _og = picked.get("online_guid")
@@ -211,7 +426,15 @@ async def _build_playlist_body(mg: str, picked: dict, request: Request):
         except (ImportError, AttributeError, TypeError, KeyError):
             _brief = None
         if _skip_applies_to_brief(_brief):
-            text = _trim_playlist(text, intro_s, outro_s)
+            trim_intro, trim_outro = intro_s, outro_s
+    _large = text.count("#EXTINF") > _LARGE_PLAYLIST_SEGS
+    if _large:
+        text = await asyncio.to_thread(
+            _filter_trim_text, text, src_url, not _adf_off,
+            trim_intro, trim_outro)
+    else:
+        text = _filter_trim_text(text, src_url, not _adf_off,
+                                 trim_intro, trim_outro)
 
     sel_qs = ""
     if picked.get("line"):
@@ -222,9 +445,8 @@ async def _build_playlist_body(mg: str, picked: dict, request: Request):
     # 并从输出列表删除 EXT-X-KEY，彻底规避端侧 AES 兼容差异。
     decrypt_key: bytes | None = None
     explicit_iv: bytes | None = None
-    key_marker = next((ln for ln in text.splitlines()
-                       if ln.strip().startswith("#EXT-X-KEY")
-                       and "METHOD=AES-128" in ln), "")
+    key_marker = re.search(
+        r"(?m)^[ \t]*#EXT-X-KEY[^\n]*METHOD=AES-128[^\n]*$", text)
     if key_marker:
         try:
             import quality as _quality
@@ -240,70 +462,21 @@ async def _build_playlist_body(mg: str, picked: dict, request: Request):
     mm = re.search(r"#EXT-X-MEDIA-SEQUENCE:\s*(\d+)", text)
     if mm:
         media_seq = int(mm.group(1))
-    seg_index = 0
-    out_lines = []
-
-    # 先收集所有分片绝对地址（与下方输出顺序一致：URI 标签按出现序，分片行按出现序）
-    seg_urls: list[str] = []
-    for raw0 in text.splitlines():
-        ln0 = raw0.strip()
-        if ln0.startswith("#"):
-            if ln0.startswith("#EXT-X-MAP") or ln0.startswith("#EXT-X-KEY"):
-                m0 = re.search(r'URI="([^"]+)"', ln0, re.I)
-                if m0:
-                    seg_urls.append(urllib.parse.urljoin(cur, m0.group(1)))
-        elif ln0:
-            seg_urls.append(urllib.parse.urljoin(cur, ln0))
-    # 任一地址过长即整表走紧凑注册表（同表统一，避免混用）
-    use_compact = any(len(u) > _HLS_LONG_URL for u in seg_urls)
-    compact_rid = _hls_reg_put(seg_urls) if use_compact else ""
-
-    def seg_decrypt_qs() -> str:
-        from app import b64e  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
-        iv = explicit_iv if explicit_iv is not None else (
-            (media_seq + seg_index).to_bytes(16, "big"))
-        return f"dec=1&k={b64e(decrypt_key.hex())}&iv={b64e(iv.hex())}"
-
-    compact_i = 0
-    for raw in text.splitlines():
-        line = raw.strip()
-        if line.startswith("#EXT-X-KEY") and decrypt_key is not None:
-            # 服务端已解密：客户端无需也不能再拿到密钥标签
-            continue
-        if line.startswith("#EXT-X-MAP") or \
-                (line.startswith("#EXT-X-KEY") and 'URI="' in line):
-            def repl(m):
-                nonlocal compact_i
-                uri = m.group(1)
-                if compact_rid:
-                    ref = f"hls?r={compact_rid}&i={compact_i}"
-                else:
-                    ref = _seg_url(mg, urllib.parse.urljoin(cur, uri), sel_qs)
-                compact_i += 1
-                return f'URI="{ref}"'
-            raw = re.sub(r'URI="([^"]+)"', repl, line, flags=re.I)
-            out_lines.append(raw)
-        elif line.startswith("#") or not line:
-            out_lines.append(raw)
-        else:
-            if compact_rid:
-                out_lines.append(
-                    f"hls?r={compact_rid}&i={compact_i}")
-                compact_i += 1
-            else:
-                if decrypt_key is not None:
-                    parts = [p for p in (sel_qs, seg_decrypt_qs()) if p]
-                    extra = "&".join(parts)
-                else:
-                    extra = sel_qs
-                out_lines.append(_seg_url(mg, urllib.parse.urljoin(cur, line), extra))
-            seg_index += 1
+    if _large:
+        out_lines, _chain, _durations = await asyncio.to_thread(
+            _rewrite_playlist_text, text, cur, mg, sel_qs,
+            decrypt_key, explicit_iv, media_seq, _seg_url, b64e)
+    else:
+        out_lines, _chain, _durations = _rewrite_playlist_text(
+            text, cur, mg, sel_qs, decrypt_key, explicit_iv,
+            media_seq, _seg_url, b64e)
     # 登记分片顺序表供单步预取（紧凑注册表形态无 seg?u= 行，自然跳过；
-    # 网盘线不登记）。失败不影响清单本身。
+    # 网盘线不登记）。失败不影响清单本身。登记在 loop 侧完成，
+    # 线程只算纯数据（chain/durations）。
     if not picked.get("pan"):
         try:
-            segprefetch.register_chain(mg, _seg_chain_entries(out_lines))
-            _register_seg_durations(mg, out_lines)
+            segprefetch.register_chain(mg, _chain)
+            _apply_seg_durations(mg, _durations)
         except (ValueError, UnicodeDecodeError, RuntimeError):
             _log.debug("seg chain register failed", exc_info=True)
     body_out = _inject_hls_start("\n".join(out_lines) + "\n", picked)
@@ -599,17 +772,33 @@ def _skip_seconds() -> tuple[int, int]:
 
     每次实时读配置（改值即时生效，无需重启）；配置读不到/非法时
     回落 (0, 0)，绝不影响播放。"""
+    # 批B-5a：不再每清单 config.get() 整份深拷贝，只读 4 个标量键
+    # （read_many 一次锁内取齐；无 read_many 的配置替身退 read 单键，
+    # 再退 get()，语义与旧实现一致）。
     try:
         from app import config as _cfg
-        d = _cfg.get() or {}
+        read_many = getattr(_cfg, "read_many", None)
+        if callable(read_many):
+            intro_on, intro_raw, outro_on, outro_raw = read_many(
+                "skip_intro_enabled", "skip_intro_seconds",
+                "skip_outro_enabled", "skip_outro_seconds")
+        elif callable(getattr(_cfg, "read", None)):
+            intro_on = _cfg.read("skip_intro_enabled")
+            intro_raw = _cfg.read("skip_intro_seconds")
+            outro_on = _cfg.read("skip_outro_enabled")
+            outro_raw = _cfg.read("skip_outro_seconds")
+        else:
+            d = _cfg.get() or {}
+            intro_on, intro_raw = d.get("skip_intro_enabled"), \
+                d.get("skip_intro_seconds")
+            outro_on, outro_raw = d.get("skip_outro_enabled"), \
+                d.get("skip_outro_seconds")
     except (ImportError, AttributeError, TypeError, ValueError):
         return (0, 0)
     try:
         import config as cfgmod
-        intro = cfgmod.clamp_skip_seconds(d.get("skip_intro_seconds")) \
-            if d.get("skip_intro_enabled") else 0
-        outro = cfgmod.clamp_skip_seconds(d.get("skip_outro_seconds")) \
-            if d.get("skip_outro_enabled") else 0
+        intro = cfgmod.clamp_skip_seconds(intro_raw) if intro_on else 0
+        outro = cfgmod.clamp_skip_seconds(outro_raw) if outro_on else 0
     except (AttributeError, TypeError):
         _log.debug("_skip_seconds failed", exc_info=True)
         return (0, 0)

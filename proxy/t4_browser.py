@@ -36,12 +36,10 @@ class T4Browser:
         self._locks = {}
         self._slots = asyncio.Semaphore(4)
         self._dirty = False
-        try:
-            nodes = json.loads(_STATE.read_text(encoding="utf-8"))
+        nodes = statejson.read_json(_STATE, {}, want_dict=True)
+        if isinstance(nodes, dict):
             self._nodes.update((key, value) for key, value in nodes.items()
                                if isinstance(value, dict))
-        except (OSError, ValueError, AttributeError):
-            pass
         while len(self._nodes) > 2048:
             self._nodes.popitem(last=False)
 
