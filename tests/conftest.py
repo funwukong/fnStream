@@ -160,7 +160,8 @@ def _isolate_ssrf_dns(monkeypatch):
         if (h.endswith((".test", ".example", ".invalid"))
                 or h in ("example.com", "example.org", "example.net")
                 or h.endswith((".example.com", ".example.org",
-                               ".example.net"))):
+                               ".example.net"))
+                or "." not in h):
             return [(_socket.AF_INET, _socket.SOCK_STREAM,
                      _socket.IPPROTO_TCP, "",
                      ("93.184.216.34", 0))]
