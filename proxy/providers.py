@@ -255,6 +255,8 @@ def ep_is_playable(ep) -> bool:
             return True
         # 无 url 的占位集（详情未加载）计入集数判 TV，集索引
         # 仍不收（store._playable_eps 按形态/标记），懒加载补齐。
+        if str(ep.get("url") or "").startswith("poolpy://"):
+            return True  # 源池 py 集：播放时沙盒解析
         if not str(ep.get("url") or "").strip():
             return True
         return any(ep_url_shape(ep.get("url") or ""))
@@ -264,6 +266,8 @@ def ep_is_playable(ep) -> bool:
             or getattr(ep, "t4", False) or getattr(ep, "drpy", False)
             or getattr(ep, "catvod", False)
             or getattr(ep, "idj", False)):
+        return True
+    if str(getattr(ep, "url", "") or "").startswith("poolpy://"):
         return True
     if not str(getattr(ep, "url", "") or "").strip():
         return True

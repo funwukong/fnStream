@@ -4,8 +4,7 @@
 
 借鉴 AiniBox 源池：统一源表 + 健康分 + H/C/D/P 四段体检 + 体检历史、
 本地聚合目录 SQLite 采集（片名+年份合并）、本地/快照双池、导出健康
-TVBox 订阅。py 运行时不做：快照 py 线路只登记/导出，播放标暂不支持
-并给本地源反查兜底。
+TVBox 订阅。py 线路经 py_spider 沙盒子进程运行蜘蛛解析播放。
 
 数据落 state/sourcepool/：local.db（本机采集）/ snapshot.db（快照）/
 settings.json / export.json。表结构与 AiniBox 快照兼容
@@ -20,7 +19,9 @@ from __future__ import annotations
 
 import asyncio
 import gzip
+import base64
 import hashlib
+import hmac
 import io
 import json
 import os
@@ -31,6 +32,7 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
+from urllib.parse import quote, urljoin
 
 import httpx
 
@@ -369,7 +371,7 @@ def _source_view(con, row, now_ms: int) -> dict:
         "last_err": row["lastErrMsg"] or "",
         "consec_fail": int(row["consecFail"]), "videos": int(videos),
         "removed": (row["origin"] or "") == "removed",
-        "py_unsupported": row["kind"] == "py",
+        "py_unsupported": False,
     }
 
 
@@ -683,8 +685,43 @@ async def _deep_check(config, pool: str, row: dict) -> dict:
     t0 = time.monotonic()
     kind, ext_key = row["kind"], row["ext_key"]
     if kind == "py":
-        return {"ok": None, "stages": stages, "lat_ms": 0,
-                "err": "py 源暂不支持（未做 py 运行时），可用反查兜底"}
+        try:
+            home = await _py_call(row, "homeContent", [False])
+            cats = home.get("class") or []
+            rows = home.get("list") or []
+            stages["H"] = 1 if (cats or rows) else 0
+            sample = str(rows[0].get("vod_id") or "") if rows and \
+                isinstance(rows[0], dict) else ""
+            if stages["H"] == 1 and cats:
+                cat_id = str(cats[0].get("type_id") or "")
+                if cat_id:
+                    page = await _py_call(
+                        row, "categoryContent", [cat_id, "1", False, {}])
+                    prows = page.get("list") or []
+                    stages["C"] = 1 if prows else 0
+                    if prows and not sample:
+                        sample = str(prows[0].get("vod_id") or "")
+            if sample:
+                det = await _py_call(row, "detailContent", [[sample]])
+                drows = det.get("list") or []
+                stages["D"] = 1 if drows and \
+                    (drows[0].get("vod_play_url") or "") else 0
+                if stages["D"] == 1:
+                    # P 起播：detail 首集 playerContent 解直链后探活
+                    # （与 CMS 深检同口径，不再只测 H/C/D 三段）
+                    stages["P"] = await _py_probe_first_episode(
+                        row, drows[0])
+            known = [v for v in stages.values() if v in (0, 1)]
+            ok = bool(known) and all(v == 1 for v in known)
+            return {"ok": ok, "stages": stages,
+                    "lat_ms": int((time.monotonic() - t0) * 1000),
+                    "err": "" if ok else "py 四段体检未全过"}
+        except _POOL_ERRORS as exc:
+            _log.debug("py deep check failed: %s", row.get("name"),
+                       exc_info=True)
+            return {"ok": False, "stages": stages,
+                    "lat_ms": int((time.monotonic() - t0) * 1000),
+                    "err": f"{type(exc).__name__}: {exc}"[:300]}
     src = _config_source(config, ext_key) if ext_key else None
     if src is None and kind == "cms":
         src = {"id": f"pool-{row['id']}", "name": row["name"],
@@ -836,26 +873,85 @@ async def _deep_check(config, pool: str, row: dict) -> dict:
                 "err": f"{type(exc).__name__}: {exc}"[:300]}
 
 
-async def _probe_play_url(url: str) -> bool:
+async def _probe_play_url(url: str, headers: dict | None = None) -> bool:
     import netutil
+    hdrs = {"User-Agent": "Mozilla/5.0", "Range": "bytes=0-1023"}
+    hdrs.update(_clean_stream_headers(headers))
+    hdrs["Range"] = "bytes=0-1023"
     try:
         async with netutil.async_client(timeout=8) as client:
             async with client.stream(
-                    "GET", url, headers={"User-Agent": "Mozilla/5.0",
-                                         "Range": "bytes=0-1023"},
-                    timeout=8) as r:
+                    "GET", url, headers=hdrs, timeout=8) as r:
                 return r.status_code in (200, 206)
     except (OSError, ValueError, RuntimeError, TimeoutError):
         _log.debug("play url probe failed", exc_info=True)
         return False
 
 
+async def _py_probe_first_episode(row: dict, vod: dict) -> int:
+    """py 深检 P 段：detail 首集解直链（直链集直接探，非直链经
+    playerContent）后探活；解不出/探不通记 0，不冒充可播。"""
+    flags = str(vod.get("vod_play_from") or "").split("$$$")
+    groups = str(vod.get("vod_play_url") or "").split("$$$")
+    flag, ep_id = "", ""
+    for i, group in enumerate(groups):
+        for item in group.split("#"):
+            if not item.strip():
+                continue
+            _name, _, cand = item.partition("$")
+            ep_id = cand or _name
+            flag = flags[i] if i < len(flags) else ""
+            break
+        if ep_id:
+            break
+    if not ep_id:
+        return 0
+    if ep_id.startswith(("http://", "https://")):
+        return 1 if await _probe_play_url(ep_id) else 0
+    try:
+        res = await _py_call(row, "playerContent", [flag, ep_id, []])
+    except _POOL_ERRORS:
+        _log.debug("py deep playerContent failed: %s", row.get("name"),
+                   exc_info=True)
+        return 0
+    url = res.get("url")
+    if isinstance(url, list):
+        url = next((str(x) for x in url
+                    if str(x).startswith(("http://", "https://"))), "")
+    url = str(url or "")
+    if not url.startswith(("http://", "https://")):
+        return 0
+    headers = res.get("header") or res.get("headers") or {}
+    if isinstance(headers, str):
+        try:
+            headers = json.loads(headers)
+        except ValueError:
+            _log.debug("py deep header parse failed", exc_info=True)
+            headers = {}
+    ok = await _probe_play_url(
+        url, headers if isinstance(headers, dict) else {})
+    return 1 if ok else 0
+
+
 async def _fast_check(config, pool: str, row: dict) -> dict:
     import providers
     stages = {"H": -1, "C": -1, "D": -1, "P": -1}
     if row["kind"] == "py":
-        return {"ok": None, "stages": stages, "lat_ms": 0,
-                "err": "py 源暂不支持（未做 py 运行时）"}
+        t0 = time.monotonic()
+        try:
+            home = await _py_call(row, "homeContent", [False], timeout=20)
+            alive = bool(home.get("class") or home.get("list"))
+            stages["H"] = 1 if alive else 0
+            return {"ok": alive, "stages": stages,
+                    "lat_ms": int((time.monotonic() - t0) * 1000),
+                    "err": "" if alive else "py 首页无分类/无条目"}
+        except _POOL_ERRORS as exc:
+            _log.debug("py fast check failed: %s", row.get("name"),
+                       exc_info=True)
+            stages["H"] = 0
+            return {"ok": False, "stages": stages,
+                    "lat_ms": int((time.monotonic() - t0) * 1000),
+                    "err": f"{type(exc).__name__}: {exc}"[:300]}
     src = _config_source(config, row["ext_key"]) if row["ext_key"] else None
     if src is None and row["kind"] == "cms":
         src = {"id": f"pool-{row['id']}", "name": row["name"],
@@ -898,7 +994,7 @@ async def run_check(config, *, pool: str, ids: list[int] | None,
             await _yield_playback()
             view = {"id": int(row["id"]), "ext_key": row["ext_key"] or "",
                     "name": row["name"], "kind": row["kind"],
-                    "api": row["api"]}
+                    "api": row["api"], "ext": row["ext"] or ""}
             try:
                 res = await (_deep_check(config, pool, view)
                              if mode == "deep"
@@ -1092,14 +1188,35 @@ async def _script_category(src: dict, kind: str, cat_id: str, page: int):
             if t and t.title]
 
 
+def _py_titles(rows, type_name: str = "") -> list:
+    """py 蜘蛛 list 行 -> _ingest_titles 的标题形态。"""
+    import types
+    out = []
+    for v in rows or []:
+        if not isinstance(v, dict):
+            continue
+        title = str(v.get("vod_name") or v.get("name") or "").strip()
+        vod_id = str(v.get("vod_id") or v.get("id") or "").strip()
+        if not title or not vod_id:
+            continue
+        out.append(types.SimpleNamespace(
+            vod_id=vod_id, title=title,
+            year=str(v.get("vod_year") or v.get("year") or ""),
+            poster=str(v.get("vod_pic") or v.get("pic") or ""),
+            type_name=str(v.get("type_name") or type_name or ""),
+            remarks=str(v.get("vod_remarks") or v.get("remarks") or ""),
+            updated=str(v.get("vod_time") or v.get("updated") or "")))
+    return out
+
+
 async def _collect_source(config, row: dict, pages: int, progress) -> dict:
     """单源分类采集：每分类 pages 页（0=不限，封顶 MAX_PAGES）。"""
     import providers
     kind, ext_key = row["kind"], row["ext_key"]
     src = _config_source(config, ext_key) if ext_key else None
-    if src is None or not src.get("enabled", True):
+    if kind != "py" and (src is None or not src.get("enabled", True)):
         return {"name": row["name"], "items": 0, "err": "源未启用/不在配置"}
-    if src.get("adult"):
+    if (src and src.get("adult")) or int(row.get("adult") or 0):
         return {"name": row["name"], "items": 0, "err": "成人源隔离：不进聚合采集"}
     if _is_audio(row["name"]):
         return {"name": row["name"], "items": 0, "err": "听书源过滤"}
@@ -1107,7 +1224,43 @@ async def _collect_source(config, row: dict, pages: int, progress) -> dict:
     total = 0
     cats_done = 0
     try:
-        if kind == "cms":
+        if kind == "py":
+            # py 蜘蛛采集：homeContent 分类+首页条目，再逐分类翻页
+            # categoryContent；extend 经 _py_call 传给蜘蛛 init。
+            home = await _py_call(row, "homeContent", [False])
+            cats = [{"id": str(c.get("type_id") or ""),
+                     "name": str(c.get("type_name") or "")}
+                    for c in (home.get("class") or [])
+                    if isinstance(c, dict) and c.get("type_id")]
+            total += await asyncio.to_thread(
+                _ingest_titles, row["id"],
+                _py_titles(home.get("list") or []))
+            progress(row["name"], total)
+            for cat in cats[:MAX_CATS_PER_SOURCE]:
+                if _CANCEL.is_set() or total >= MAX_ITEMS_PER_SOURCE:
+                    break
+                if _is_adult_text(cat["name"]) or _is_audio("", cat["name"]):
+                    continue
+                for pg in range(1, page_cap + 1):
+                    if _CANCEL.is_set():
+                        break
+                    await _yield_playback()
+                    page = await _py_call(
+                        row, "categoryContent",
+                        [cat["id"], str(pg), False, {}])
+                    titles = _py_titles(page.get("list") or [],
+                                        type_name=cat["name"])
+                    if not titles:
+                        break
+                    total += await asyncio.to_thread(
+                        _ingest_titles, row["id"], titles,
+                        type_name=cat["name"])
+                    progress(row["name"], total)
+                    pagecount = int(page.get("pagecount") or 0)
+                    if pagecount and pg >= pagecount:
+                        break
+                cats_done += 1
+        elif kind == "cms":
             data = await _cms_get(src["api"], {"ac": "list", "pg": 1})
             cats = [{"id": str(c.get("type_id") or ""),
                      "name": str(c.get("type_name") or "")}
@@ -1255,7 +1408,9 @@ async def run_collect(config, *, ids: list[int] | None, pages: int) -> dict:
 
     async def one(row):
         view = {"id": int(row["id"]), "ext_key": row["ext_key"] or "",
-                "name": row["name"], "kind": row["kind"]}
+                "name": row["name"], "kind": row["kind"],
+                "api": row["api"], "ext": row["ext"] or "",
+                "adult": int(row["adult"] or 0)}
         async with sem:
             if _CANCEL.is_set():
                 return
@@ -1314,8 +1469,18 @@ async def run_collect(config, *, ids: list[int] | None, pages: int) -> dict:
 
 
 # ------------------------------------------------------------- 聚合浏览
+_BROWSE_SORTS = {
+    "updated": "v.lastSeen",
+    "year": "CAST(NULLIF(v.year,'') AS INTEGER)",
+    "sources": "v.srcCount",
+    "score": "best_score",
+    "title": "v.normTitle",
+}
+
+
 def browse(pool: str, *, q: str = "", cat: str = "", page: int = 1,
-           page_size: int = 48) -> dict:
+           page_size: int = 48, sort: str = "updated",
+           order: str = "desc") -> dict:
     page = max(1, int(page))
     page_size = max(1, min(120, int(page_size)))
     where = ["adult=0", "audio=0", "cat<>'ts'"]
@@ -1328,6 +1493,9 @@ def browse(pool: str, *, q: str = "", cat: str = "", page: int = 1,
         where.append("normTitle LIKE ?")
         args.append(f"%{needle}%")
     sql_where = " AND ".join(where)
+    sort = sort if sort in _BROWSE_SORTS else "updated"
+    sort_col = _BROWSE_SORTS[sort]
+    direction = "ASC" if str(order).lower() == "asc" else "DESC"
     with _LOCK, _connect(pool) as con:
         total = con.execute(
             f"SELECT COUNT(*) n FROM videos WHERE {sql_where}",
@@ -1336,7 +1504,8 @@ def browse(pool: str, *, q: str = "", cat: str = "", page: int = 1,
             f"SELECT v.*, (SELECT MAX(s.health) FROM video_sources vs "
             f"JOIN sources s ON s.id=vs.sourceId WHERE vs.vid=v.vid) "
             f"best_score FROM videos v WHERE {sql_where} "
-            f"ORDER BY v.lastSeen DESC LIMIT ? OFFSET ?",
+            f"ORDER BY ({sort_col} IS NULL) ASC, {sort_col} {direction}, "
+            f"v.lastSeen DESC LIMIT ? OFFSET ?",
             args + [page_size, (page - 1) * page_size]).fetchall()
         cats = {r["cat"]: int(r["n"]) for r in con.execute(
             "SELECT cat,COUNT(*) n FROM videos WHERE adult=0 AND audio=0 "
@@ -1351,7 +1520,8 @@ def browse(pool: str, *, q: str = "", cat: str = "", page: int = 1,
              if not _is_audio("", r["typeName"], r["cat"])
              and not _is_adult_text("", r["typeName"])]
     return {"pool": pool, "total": int(total), "page": page,
-            "page_size": page_size, "items": items, "cats": cats}
+            "page_size": page_size, "items": items, "cats": cats,
+            "sort": sort, "order": direction.lower()}
 
 
 def video_detail(pool: str, vid: str, *, allow_adult: bool = False) -> dict:
@@ -1380,13 +1550,166 @@ def video_detail(pool: str, vid: str, *, allow_adult: bool = False) -> dict:
                 "src_vod_id": r["srcVodId"], "remarks": r["remarks"],
                 "enabled": bool(r["senabled"]),
                 "score": None if score < 0 else round(score, 1),
-                "playable": r["skind"] != "py",
-                "note": "py 线路暂不支持播放，可反查本地源"
+                "playable": True,
+                "note": "py 运行时解析播放"
                         if r["skind"] == "py" else "点播回源取线路",
             })
     return {"vid": v["vid"], "title": v["title"], "year": v["year"],
             "pic": v["pic"], "cat": v["cat"], "type_name": v["typeName"],
             "remarks": v["remarks"], "lines": lines}
+
+
+# ------------------------------------------------------------- py 运行时
+async def _py_call(row: dict, method: str, args: list, *,
+                   timeout: float = 30.0) -> dict:
+    """沙盒子进程调 py 蜘蛛方法；错误转 PoolError 明示。
+
+    sources.ext 列作为 extend 传给蜘蛛 init(extend)（TVBox py 源
+    的站点配置/令牌都在 ext 里，丢了蜘蛛初始化即失败）。"""
+    import py_spider
+    try:
+        return await py_spider.call(
+            str(row.get("api") or ""), method, args,
+            extend=str(row.get("ext") or ""), timeout=timeout)
+    except py_spider.PySpiderError as exc:
+        raise PoolError(str(exc)) from exc
+
+
+def _py_source_row(pool: str, source_row_id: int) -> dict:
+    with _LOCK, _connect(pool) as con:
+        row = con.execute("SELECT * FROM sources WHERE id=?",
+                          (int(source_row_id),)).fetchone()
+    if row is None:
+        raise PoolError("py 线路源不存在")
+    return dict(row)
+
+
+_POOLPY_TTL = 6 * 3600
+
+
+def _poolpy_key() -> bytes:
+    return hashlib.sha256(
+        ("poolpy:" + export_token()).encode()).digest()
+
+
+def _poolpy_url(pool: str, source_row_id: int, flag: str,
+                ep_id: str) -> str:
+    """py 集令牌：HMAC 签名 + 6 小时过期，伪造/篡改/过期一律拒。
+
+    无签名时任何人可构造 poolpy:// 指向任意源行/集 id 让服务端
+    跑蜘蛛解析；签名密钥与 stream 代理同源（export_token 派生、
+    域分隔）。旧无签名令牌升级后失效，重新打开详情即重新签发。
+    """
+    payload = {"pool": pool, "sid": int(source_row_id),
+               "flag": flag, "id": ep_id,
+               "exp": int(time.time()) + _POOLPY_TTL}
+    raw = base64.urlsafe_b64encode(json.dumps(
+        payload, ensure_ascii=False).encode()).decode().rstrip("=")
+    sig = hmac.new(_poolpy_key(), f"poolpy.{raw}".encode(),
+                   hashlib.sha256).hexdigest()[:32]
+    return f"poolpy://{raw}.{sig}"
+
+
+def parse_poolpy_url(url: str) -> dict | None:
+    if not str(url or "").startswith("poolpy://"):
+        return None
+    body = str(url)[len("poolpy://"):]
+    raw, dot, sig = body.rpartition(".")
+    if not dot or not raw or not sig:
+        return None
+    want = hmac.new(_poolpy_key(), f"poolpy.{raw}".encode(),
+                    hashlib.sha256).hexdigest()[:32]
+    if not hmac.compare_digest(want, sig):
+        _log.debug("poolpy url signature invalid")
+        return None
+    try:
+        data = json.loads(base64.urlsafe_b64decode(
+            raw + "=" * (-len(raw) % 4)).decode())
+    except (ValueError, UnicodeDecodeError):
+        _log.debug("poolpy url parse failed", exc_info=True)
+        return None
+    if not isinstance(data, dict):
+        return None
+    try:
+        exp = int(data.get("exp") or 0)
+        sid = int(data.get("sid") or 0)
+    except (TypeError, ValueError):
+        return None
+    if exp < int(time.time()) or sid <= 0 \
+            or data.get("pool") not in ("local", "snapshot") \
+            or not isinstance(data.get("flag"), str) \
+            or not isinstance(data.get("id"), str):
+        return None
+    return data
+
+
+async def _resolve_py_line(pool: str, detail: dict, line: dict) -> dict:
+    """py 线路详情：detailContent 取选集，非直链集编码 poolpy://
+    令牌，播放时再调 playerContent 解析（不逐集预解析）。"""
+    row = _py_source_row(pool, line["source_row_id"])
+    if int(row.get("adult") or 0):
+        raise PoolError("成人源隔离：不回源播放")
+    det = await _py_call(row, "detailContent", [[line["src_vod_id"]]])
+    rows = det.get("list") or []
+    if not rows or not isinstance(rows[0], dict):
+        raise PoolError("py 回源详情为空")
+    vod = rows[0]
+    flags = str(vod.get("vod_play_from") or "").split("$$$")
+    urls = str(vod.get("vod_play_url") or "").split("$$$")
+    episodes = []
+    for i, group in enumerate(urls):
+        flag = flags[i] if i < len(flags) and flags[i] else \
+            line["source_name"]
+        for item in group.split("#"):
+            if not item.strip():
+                continue
+            name, _, ep_id = item.partition("$")
+            if not ep_id:
+                name, ep_id = "", name
+            direct = ep_id.startswith(("http://", "https://"))
+            episodes.append({
+                "line": flag, "name": name,
+                "url": ep_id if direct else _poolpy_url(
+                    pool, line["source_row_id"], flag, ep_id),
+                "direct": direct,
+                "play_url": sign_stream_url(ep_id) if direct else "",
+                "py_flag": flag, "py_id": ep_id,
+                "note": "" if direct else "py 运行时解析"})
+    if not episodes:
+        raise PoolError("py 回源详情无选集")
+    return {"playable": True,
+            "title": str(vod.get("vod_name") or detail["title"]),
+            "source_name": line["source_name"],
+            "episodes": episodes[:2000]}
+
+
+async def py_play(pool: str, source_row_id: int, flag: str,
+                  ep_id: str) -> dict:
+    """playerContent 解析单集直链（浏览器播放/飞牛点播共用）。"""
+    row = _py_source_row(pool, source_row_id)
+    if int(row.get("adult") or 0):
+        raise PoolError("成人源隔离：不回源播放")
+    res = await _py_call(row, "playerContent", [flag, ep_id, []])
+    url = res.get("url")
+    if isinstance(url, list):
+        url = next((str(x) for x in url
+                    if str(x).startswith(("http://", "https://"))), "")
+    url = str(url or "")
+    if not url.startswith(("http://", "https://")):
+        raise PoolError("py playerContent 未解出直链")
+    headers = res.get("header") or res.get("headers") or {}
+    if isinstance(headers, str):
+        try:
+            headers = json.loads(headers)
+        except ValueError:
+            _log.debug("py player header parse failed", exc_info=True)
+            headers = {}
+    headers = headers if isinstance(headers, dict) else {}
+    # 浏览器播放：防盗链 header 签进代理链接（签名覆盖，篡改拒）；
+    # 飞牛路径仍由 resolve_line 把 headers 原样带给播放链，不回退。
+    return {"url": url, "headers": headers,
+            "play_url": sign_stream_url(url, headers),
+            "parse": res.get("parse")}
 
 
 async def resolve_line(config, pool: str, vid: str,
@@ -1400,9 +1723,7 @@ async def resolve_line(config, pool: str, vid: str,
     if line is None:
         raise PoolError("线路不存在")
     if line["kind"] == "py":
-        return {"playable": False, "title": detail["title"],
-                "note": "py 线路暂不支持（未做 py 运行时），请用反查兜底",
-                "episodes": []}
+        return await _resolve_py_line(pool, detail, line)
     src = _config_source(config, line["ext_key"]) if line["ext_key"] else None
     if src is None and line["kind"] == "cms":
         with _LOCK, _connect(pool) as con:
@@ -1428,11 +1749,131 @@ async def resolve_line(config, pool: str, vid: str,
                 "name": str(getattr(ep, "title", "") or ""),
                 "url": url if url.startswith(("http://", "https://")) else "",
                 "direct": url.startswith(("http://", "https://")),
+                "play_url": (sign_stream_url(
+                                 url, getattr(ep, "headers", None))
+                             if url.startswith(("http://", "https://"))
+                             else ""),
                 "note": "" if url.startswith(("http://", "https://"))
                         else "需插件解析，请在飞牛内打开该源播放"})
     return {"playable": any(e["direct"] for e in episodes),
             "title": title.title, "source_name": line["source_name"],
             "episodes": episodes[:500]}
+
+
+# ------------------------------------------------- 浏览器内播放流代理
+_STREAM_TTL = 6 * 3600
+# 播放防盗链头白名单：蜘蛛 playerContent 返回的 header 只放行这些
+# 安全头进签名代理（Host/Range/Connection 等一律丢，防请求走私）。
+_STREAM_HEADER_WHITELIST = {
+    "referer": "Referer", "user-agent": "User-Agent",
+    "cookie": "Cookie", "origin": "Origin", "accept": "Accept",
+    "accept-language": "Accept-Language",
+}
+
+
+def _clean_stream_headers(headers) -> dict:
+    """清洗播放 header：白名单 + 去 CRLF + 限长，键名规范化。"""
+    out = {}
+    if not isinstance(headers, dict):
+        return out
+    for key, value in headers.items():
+        canon = _STREAM_HEADER_WHITELIST.get(str(key or "").strip().lower())
+        if not canon or canon in out:
+            continue
+        val = str(value or "").replace("\r", " ").replace("\n", " ") \
+            .strip()[:1024]
+        if val:
+            out[canon] = val
+    return out
+
+
+def _stream_key() -> bytes:
+    return hashlib.sha256(
+        ("pool-stream:" + export_token()).encode()).digest()
+
+
+def sign_stream_url(url: str, headers: dict | None = None) -> str:
+    """聚合选集 -> 管理台内嵌播放器代理地址（签名+过期，防盗用）。
+
+    headers（防盗链 Referer/UA/Cookie 等白名单头）编码进链接且
+    被签名覆盖，stream 端点验签后回源时带上；无 header 时与旧
+    链接格式一致。"""
+    exp = int(time.time()) + _STREAM_TTL
+    raw = base64.urlsafe_b64encode(str(url).encode()).decode().rstrip("=")
+    clean = _clean_stream_headers(headers)
+    if not clean:
+        sig = hmac.new(_stream_key(), f"{exp}.{raw}".encode(),
+                       hashlib.sha256).hexdigest()[:32]
+        return (f"/v/api/ext/sourcepool/stream?u={quote(raw)}"
+                f"&exp={exp}&sig={sig}")
+    h = base64.urlsafe_b64encode(json.dumps(
+        clean, ensure_ascii=False, sort_keys=True).encode()
+    ).decode().rstrip("=")
+    sig = hmac.new(_stream_key(), f"{exp}.{raw}.{h}".encode(),
+                   hashlib.sha256).hexdigest()[:32]
+    return (f"/v/api/ext/sourcepool/stream?u={quote(raw)}"
+            f"&exp={exp}&h={quote(h)}&sig={sig}")
+
+
+def verify_stream_url_full(raw: str, exp: str, sig: str,
+                           h: str = "") -> tuple[str, dict]:
+    """验签返回 (url, headers)；header 被签名覆盖，篡改即拒。"""
+    try:
+        exp_i = int(exp or 0)
+    except ValueError:
+        raise PoolError("播放链接无效") from None
+    if exp_i < int(time.time()):
+        raise PoolError("播放链接已过期，请重新点播回源")
+    material = f"{exp_i}.{raw}.{h}" if h else f"{exp_i}.{raw}"
+    want = hmac.new(_stream_key(), material.encode(),
+                    hashlib.sha256).hexdigest()[:32]
+    if not hmac.compare_digest(want, str(sig or "")):
+        raise PoolError("播放链接签名无效")
+    try:
+        pad = "=" * (-len(raw) % 4)
+        url = base64.urlsafe_b64decode(raw + pad).decode()
+    except (ValueError, UnicodeDecodeError):
+        raise PoolError("播放链接无效") from None
+    if not url.startswith(("http://", "https://")):
+        raise PoolError("播放链接无效")
+    headers = {}
+    if h:
+        try:
+            pad = "=" * (-len(h) % 4)
+            decoded = json.loads(
+                base64.urlsafe_b64decode(h + pad).decode())
+        except (ValueError, UnicodeDecodeError):
+            raise PoolError("播放链接无效") from None
+        headers = _clean_stream_headers(decoded)
+    return url, headers
+
+
+def verify_stream_url(raw: str, exp: str, sig: str, h: str = "") -> str:
+    return verify_stream_url_full(raw, exp, sig, h)[0]
+
+
+_URI_ATTR = re.compile(r'URI="([^"]+)"')
+
+
+def rewrite_playlist(text: str, base_url: str,
+                     headers: dict | None = None) -> str:
+    """m3u8 分片/密钥/子清单 URI 全改走签名代理（跨域/防盗链）。
+
+    headers 继承到子清单/分片/密钥的签名链接，防盗链校验在
+    每一跳都带上。"""
+    out = []
+    for line in str(text or "").splitlines():
+        stripped = line.strip()
+        if not stripped:
+            out.append(line)
+        elif stripped.startswith("#"):
+            out.append(_URI_ATTR.sub(
+                lambda m: 'URI="' + sign_stream_url(
+                    urljoin(base_url, m.group(1)), headers) + '"', line))
+        else:
+            out.append(sign_stream_url(
+                urljoin(base_url, stripped), headers))
+    return "\n".join(out) + "\n"
 
 
 async def reverse_lookup(config, title: str) -> dict:
@@ -1822,7 +2263,7 @@ async def cat_lib_detail(config, src: dict, vid: str):
     """分流库详情：按健康分逐线路回源取选集，首条可播即成详情。
 
     成人库仅成人开关开时可达（窗口/注册已门控，这里再拦一层）；
-    py 线路暂不支持跳过，全不可播回无线路标题明示不冒充可播。
+    py 线路经沙盒子进程解析，全不可播回无线路标题不冒充可播。
     """
     import providers
     cat = str(src.get("pool_cat") or "")
@@ -1864,9 +2305,11 @@ async def cat_lib_detail(config, src: dict, vid: str):
                        vid, line["source_name"], exc)
             continue
         eps = [providers.Episode(
-            title=e["name"] or f"第{i + 1}集", url=e["url"], direct=True)
+            title=e["name"] or f"第{i + 1}集", url=e["url"],
+            direct=bool(e.get("direct")))
             for i, e in enumerate(got.get("episodes") or [])
-            if e.get("direct") and e.get("url")]
+            if e.get("url") and (e.get("direct")
+                                 or e["url"].startswith("poolpy://"))]
         if eps:
             title.sources[line["source_name"]] = eps
             break
@@ -1905,10 +2348,13 @@ def export_tvbox(config, *, pool: str = "",
                 "api": _cms_api_normalize(api),
                 "searchable": 1, "quickSearch": 1, "filterable": 1})
         elif kind == "py" and api.startswith(("http://", "https://")):
-            sites.append({
+            site = {
                 "key": f"pool_py_{row['id']}", "name": row["name"],
                 "type": 3, "api": api,
-                "searchable": 1, "quickSearch": 1, "filterable": 1})
+                "searchable": 1, "quickSearch": 1, "filterable": 1}
+            if row["ext"]:
+                site["ext"] = row["ext"]
+            sites.append(site)
         else:
             excluded[kind] = excluded.get(kind, 0) + 1
     doc = {"sites": sites}

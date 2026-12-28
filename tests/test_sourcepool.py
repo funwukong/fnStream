@@ -263,10 +263,7 @@ def test_snapshot_import_rollback_dual_pool(tmp_path):
     detail = sourcepool.video_detail("snapshot", "v1")
     assert [line["kind"] for line in detail["lines"]] == ["cms", "py"]
     py_line = detail["lines"][1]
-    assert py_line["playable"] is False
-    resolved = asyncio.run(sourcepool.resolve_line(
-        _Cfg([]), "snapshot", "v1", py_line["source_row_id"]))
-    assert resolved["playable"] is False and "反查" in resolved["note"]
+    assert py_line["playable"] is True  # py 运行时已加入
     # 坏行数快照拒绝且旧库保留（回滚）
     bad = _make_snapshot(tmp_path, bad_count=True)
     with pytest.raises(sourcepool.PoolError):
@@ -481,3 +478,445 @@ def test_pool_merge_into_catalog_virtual_libs():
     if not sourcepool.adult_lib_on():
         assert sourcepool.catalog_pool_count("adult") == 0
         assert "adult" not in sourcepool.catalog_pool_counts()
+
+
+def test_pool_browser_player_stream_sign_and_rewrite(cms_server):
+    """浏览器内播放：选集带签名代理地址，清单分片改走代理，篡改拒。"""
+    from urllib.parse import parse_qs, urlparse
+    cfg = _Cfg(_sources(cms_server)[:1])
+    asyncio.run(sourcepool.run_collect(cfg, ids=None, pages=3))
+    items = sourcepool.browse("local")["items"]
+    assert items
+    detail = sourcepool.video_detail("local", items[0]["vid"])
+    line = next(x for x in detail["lines"] if x["playable"])
+    out = asyncio.run(sourcepool.resolve_line(
+        cfg, "local", items[0]["vid"], line["source_row_id"]))
+    eps = [e for e in out["episodes"] if e["direct"]]
+    assert eps and eps[0]["play_url"].startswith(
+        "/v/api/ext/sourcepool/stream?")
+    q = {k: v[0] for k, v in parse_qs(
+        urlparse(eps[0]["play_url"]).query).items()}
+    assert sourcepool.verify_stream_url(
+        q["u"], q["exp"], q["sig"], q.get("h", "")) == eps[0]["url"]
+    with pytest.raises(sourcepool.PoolError):
+        sourcepool.verify_stream_url(q["u"], q["exp"], "0" * 32,
+                                     q.get("h", ""))
+    with pytest.raises(sourcepool.PoolError):
+        sourcepool.verify_stream_url(q["u"], "1", q["sig"],
+                                     q.get("h", ""))
+    body = ('#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="key.bin"\n'
+            '#EXTINF:10,\nseg1.ts\n#EXTINF:10,\n'
+            'https://cdn.example.com/seg2.ts\n')
+    rewritten = sourcepool.rewrite_playlist(
+        body, "https://cdn.example.com/a/v.m3u8")
+    assert "seg1.ts" not in rewritten and "key.bin" not in rewritten
+    assert rewritten.count("/v/api/ext/sourcepool/stream?") == 3
+
+
+def test_pool_browse_sorting(cms_server):
+    """聚合排序：年份/更新/源数/健康分/片名与升降序。"""
+    cfg = _Cfg(_sources(cms_server)[:1])
+    asyncio.run(sourcepool.run_collect(cfg, ids=None, pages=3))
+    with sourcepool._LOCK, sourcepool._connect("local") as con:
+        con.execute("UPDATE videos SET year='2001',lastSeen=100,"
+                    "srcCount=1 WHERE title LIKE '独有%'")
+        con.execute("UPDATE videos SET year='2024',lastSeen=200,"
+                    "srcCount=9 WHERE title='同名大片'")
+        con.commit()
+    for sort in ("year", "updated", "sources", "score", "title"):
+        desc = sourcepool.browse("local", sort=sort, order="desc")
+        asc = sourcepool.browse("local", sort=sort, order="asc")
+        assert desc["sort"] == sort and desc["order"] == "desc"
+        assert asc["order"] == "asc" and asc["items"]
+    assert sourcepool.browse(
+        "local", sort="year", order="desc")["items"][0]["year"] == "2024"
+    assert sourcepool.browse(
+        "local", sort="year", order="asc")["items"][0]["year"] == "2001"
+    assert sourcepool.browse(
+        "local", sort="bogus", order="bogus")["sort"] == "updated"
+
+
+def test_py_spider_sandbox_and_resolve(tmp_path, monkeypatch):
+    """py 蜘蛛沙盒子进程真实链路：detail 选集 + player 解析 +
+    沙盒禁写缓存外/禁子进程。"""
+    import py_spider
+    script = tmp_path / "spider.py"
+    script.write_text(
+        "from base.spider import Spider as Base\n"
+        "class Spider(Base):\n"
+        "    def homeContent(self, filter):\n"
+        "        return {'class':[{'type_id':'1','type_name':'电影'}],"
+        "'list':[{'vod_id':'p1','vod_name':'快照大片'}]}\n"
+        "    def detailContent(self, ids):\n"
+        "        return {'list':[{'vod_id':ids[0],'vod_name':'快照大片',"
+        "'vod_play_from':'py线','vod_play_url':'第1集$ep1#第2集$ep2'}]}\n"
+        "    def playerContent(self, flag, id, vipFlags=None):\n"
+        "        return {'parse':0,'url':'https://cdn.example/'+id+'.m3u8',"
+        "'header':{'Referer':'https://x.example/'}}\n")
+    out = py_spider._run_sync(script, "homeContent", [False], "", 15)
+    assert out["class"][0]["type_name"] == "电影"
+    evil = tmp_path / "evil.py"
+    evil.write_text(
+        "class Spider:\n"
+        "    def init(self, extend=''): pass\n"
+        "    def homeContent(self, filter):\n"
+        "        open('/tmp/poolpy-evil','w').write('x')\n"
+        "        return {}\n")
+    with pytest.raises(py_spider.PySpiderError):
+        py_spider._run_sync(evil, "homeContent", [False], "", 15)
+    # resolve_line py 分支（_py_call 指向本地脚本子进程）
+    sourcepool.import_snapshot_bytes(_make_snapshot(tmp_path), "s.db.gz")
+    async def fake_call(row, method, args, *, timeout=30.0):
+        return py_spider._run_sync(script, method, args, "", 15)
+    monkeypatch.setattr(sourcepool, "_py_call", fake_call)
+    detail = sourcepool.video_detail("snapshot", "v1")
+    py_line = [l for l in detail["lines"] if l["kind"] == "py"][0]
+    resolved = asyncio.run(sourcepool.resolve_line(
+        _Cfg([]), "snapshot", "v1", py_line["source_row_id"]))
+    assert resolved["playable"] is True
+    assert len(resolved["episodes"]) == 2
+    assert resolved["episodes"][0]["url"].startswith("poolpy://")
+    assert sourcepool.parse_poolpy_url(
+        resolved["episodes"][0]["url"])["id"] == "ep1"
+    got = asyncio.run(sourcepool.py_play(
+        "snapshot", py_line["source_row_id"], "py线", "ep1"))
+    assert got["url"] == "https://cdn.example/ep1.m3u8"
+    assert got["play_url"].startswith("/v/api/ext/sourcepool/stream?")
+    # 防盗链 header 签进浏览器代理链接（不再丢 Referer）
+    from urllib.parse import parse_qs, urlparse
+    q = {k: v[0] for k, v in parse_qs(
+        urlparse(got["play_url"]).query).items()}
+    _url, hdrs = sourcepool.verify_stream_url_full(
+        q["u"], q["exp"], q["sig"], q.get("h", ""))
+    assert hdrs == {"Referer": "https://x.example/"}
+
+
+def _evil_spider(tmp_path, name, body):
+    import py_spider
+    path = tmp_path / f"{name}.py"
+    path.write_text(
+        "class Spider:\n"
+        "    def init(self, extend=''): pass\n"
+        "    def homeContent(self, filter):\n" + body)
+    with pytest.raises(py_spider.PySpiderError):
+        py_spider._run_sync(path, "homeContent", [False], "", 15)
+    return path
+
+
+def test_py_sandbox_bypass_regressions(tmp_path):
+    """审计实证三绕过全拒：os.open 写缓存外、os.remove 删文件、
+    ctypes 执行命令；另禁 subprocess 导入、rename 移出、输出爆。"""
+    import os as _os
+
+    import py_spider
+    # 正常蜘蛛不误杀：os/re/json/requests/base.spider + 写缓存内
+    good = tmp_path / "good.py"
+    good.write_text(
+        "import os, re, json, requests\n"
+        "from base.spider import Spider as Base\n"
+        "class Spider(Base):\n"
+        "    def init(self, extend=''):\n"
+        "        self.extend = extend\n"
+        "    def homeContent(self, filter):\n"
+        "        open('cache.txt', 'w').write('x')\n"
+        "        return {'uid': os.getuid(), 'extend': self.extend,\n"
+        "                'class': [{'type_id': '1', 'type_name': '电影'}],\n"
+        "                'list': []}\n")
+    out = py_spider._run_sync(good, "homeContent", [False], "EXT-1", 15)
+    assert out["extend"] == "EXT-1"
+    if hasattr(_os, "geteuid") and _os.geteuid() == 0:
+        assert out["uid"] == 65534  # root 父进程降权 nobody
+    # P0-1a os.open flags 写缓存外（旧钩子只看 mode 字符串被绕过）
+    target = tmp_path / "evil-osopen.txt"
+    _evil_spider(tmp_path, "evil_osopen",
+                 f"        import os\n"
+                 f"        fd = os.open({str(target)!r}, "
+                 f"os.O_WRONLY | os.O_CREAT | os.O_TRUNC)\n"
+                 f"        os.write(fd, b'x'); os.close(fd)\n"
+                 f"        return {{}}\n")
+    assert not target.exists()
+    # P0-1b os.remove 删缓存外文件
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep")
+    _evil_spider(tmp_path, "evil_remove",
+                 f"        import os\n"
+                 f"        os.remove({str(victim)!r})\n"
+                 f"        return {{}}\n")
+    assert victim.read_text() == "keep"
+    # P0-1c ctypes 调 libc 执行命令
+    marker = tmp_path / "evil-ctypes.txt"
+    _evil_spider(tmp_path, "evil_ctypes",
+                 "        import ctypes\n"
+                 f"        ctypes.CDLL('libc.so.6').system("
+                 f"b'id > {marker}')\n"
+                 "        return {}\n")
+    assert not marker.exists()
+    # subprocess/multiprocessing/pty 导入与 rename 移出同样拒
+    _evil_spider(tmp_path, "evil_subprocess",
+                 "        import subprocess\n"
+                 "        subprocess.run(['id'])\n"
+                 "        return {}\n")
+    moved = tmp_path / "evil-moved.txt"
+    _evil_spider(tmp_path, "evil_rename",
+                 "        import os\n"
+                 "        open('a.txt', 'w').write('x')\n"
+                 f"        os.rename('a.txt', {str(moved)!r})\n"
+                 "        return {}\n")
+    assert not moved.exists()
+    # 输出上限：狂刷 stdout 被父进程杀掉，不打爆主进程内存
+    _evil_spider(tmp_path, "evil_bomb",
+                 "        print('x' * 20000000)\n"
+                 "        return {}\n")
+
+
+def test_py_kernel_sandbox_bypass_regressions(tmp_path, monkeypatch):
+    """内核边界：篡改审计钩子判定集、裸 socket 连私网/主机名、
+    dir_fd 写缓存外、读缓存外文件、RPC 出口拉私网全拒；
+    正常蜘蛛 requests 经父进程 RPC 出口可用。"""
+    import py_spider
+    victim = tmp_path / "victim-kernel.txt"
+    victim.write_text("keep")
+    secret = tmp_path / "secret-kernel.txt"
+    secret.write_text("s3cret")
+    # 篡改 __main__ 全局判定集后 ctypes 执行命令（复核实证绕过）
+    marker = tmp_path / "evil-kernel-marker.txt"
+    _evil_spider(tmp_path, "evil_tamper_hook",
+                 "        import sys\n"
+                 "        m = sys.modules['__main__']\n"
+                 "        m._BLOCKED_EVENTS = frozenset()\n"
+                 "        m._BLOCKED_IMPORTS = frozenset()\n"
+                 "        m._MUTATE_ONE = frozenset()\n"
+                 "        import ctypes\n"
+                 f"        ctypes.CDLL('libc.so.6').system("
+                 f"b'id > {marker}')\n"
+                 "        return {}\n")
+    assert not marker.exists()
+    # 裸 socket 连回环 IP 与 localhost 主机名（seccomp 禁 socket）
+    _evil_spider(tmp_path, "evil_socket_ip",
+                 "        import socket\n"
+                 "        s = socket.socket()\n"
+                 "        s.connect(('127.0.0.1', 9))\n"
+                 "        return {}\n")
+    _evil_spider(tmp_path, "evil_socket_host",
+                 "        import socket\n"
+                 "        s = socket.socket()\n"
+                 "        s.connect(('localhost', 9))\n"
+                 "        return {}\n")
+    # dir_fd 相对写缓存外（Landlock 拒）
+    _evil_spider(tmp_path, "evil_dirfd",
+                 "        import os\n"
+                 f"        fd = os.open({str(tmp_path)!r}, os.O_RDONLY)\n"
+                 "        f = os.open('evil-dirfd.txt',"
+                 " os.O_WRONLY | os.O_CREAT, dir_fd=fd)\n"
+                 "        os.write(f, b'x')\n"
+                 "        return {}\n")
+    assert not (tmp_path / "evil-dirfd.txt").exists()
+    # 读缓存外文件（Landlock 只读系统目录，tmp 不在白名单）
+    _evil_spider(tmp_path, "evil_read_outside",
+                 f"        return {{'x': open({str(secret)!r}).read()}}\n")
+    # 篡改判定集后删缓存外文件仍拒，victim 完好
+    _evil_spider(tmp_path, "evil_tamper_delete",
+                 "        import sys, os\n"
+                 "        sys.modules['__main__']._MUTATE_ONE = frozenset()\n"
+                 f"        os.remove({str(victim)!r})\n"
+                 "        return {}\n")
+    assert victim.read_text() == "keep"
+    # RPC 出口拉私网恒拒（不随局域网源开关）
+    _evil_spider(tmp_path, "evil_rpc_private",
+                 "        import requests\n"
+                 "        return {'x': requests.get("
+                 "'http://127.0.0.1:9/').status_code}\n")
+    _evil_spider(tmp_path, "evil_rpc_localhost",
+                 "        import requests\n"
+                 "        return {'x': requests.get("
+                 "'http://localhost:9/').status_code}\n")
+    # 正常出口：父进程代发（注入假代发验证 RPC 通道真实链路）
+    import base64 as _b64
+    monkeypatch.setattr(
+        py_spider, "_fetch_for_spider",
+        lambda req: {"status": 200,
+                     "headers": {"Content-Type": "application/json"},
+                     "content_b64": _b64.b64encode(
+                         b'{"a": 1}').decode(),
+                     "url": req["url"]})
+    good = tmp_path / "good_rpc.py"
+    good.write_text(
+        "import requests\n"
+        "class Spider:\n"
+        "    def init(self, extend=''): pass\n"
+        "    def homeContent(self, filter):\n"
+        "        return requests.get('https://example.com/x').json()\n")
+    assert py_spider._run_sync(
+        good, "homeContent", [False], "", 15) == {"a": 1}
+
+
+def test_poolpy_token_sign_expire_tamper(monkeypatch):
+    """poolpy 令牌 HMAC+过期：篡改/伪造/过期 parse 返回 None。"""
+    url = sourcepool._poolpy_url("snapshot", 7, "py线", "ep1")
+    data = sourcepool.parse_poolpy_url(url)
+    assert data["sid"] == 7 and data["id"] == "ep1"
+    raw, _, sig = url[len("poolpy://"):].rpartition(".")
+    # 篡改签名
+    assert sourcepool.parse_poolpy_url(
+        f"poolpy://{raw}.{'0' * 32}") is None
+    # 篡改 payload（换 sid 不重签）
+    import base64 as _b64
+    forged = _b64.urlsafe_b64encode(json.dumps(
+        {"pool": "snapshot", "sid": 99, "flag": "py线", "id": "ep9",
+         "exp": 9999999999}).encode()).decode().rstrip("=")
+    assert sourcepool.parse_poolpy_url(
+        f"poolpy://{forged}.{sig}") is None
+    # 旧无签名令牌拒绝
+    assert sourcepool.parse_poolpy_url(f"poolpy://{forged}") is None
+    # 过期拒绝
+    monkeypatch.setattr(sourcepool, "_POOLPY_TTL", -10)
+    expired = sourcepool._poolpy_url("snapshot", 7, "py线", "ep1")
+    assert sourcepool.parse_poolpy_url(expired) is None
+
+
+def test_py_extend_deep_p_and_collect(monkeypatch):
+    """extend 传递（_py_call/run_check view/collect）+ 深检 P 段。"""
+    seen = {}
+
+    async def fake_call(row, method, args, *, timeout=30.0):
+        seen.setdefault("rows", []).append(dict(row))
+        seen.setdefault("methods", []).append(method)
+        if method == "homeContent":
+            return {"class": [{"type_id": "1", "type_name": "电影"}],
+                    "list": [{"vod_id": "p1", "vod_name": "深检片",
+                              "vod_year": "2024", "type_name": "电影"}]}
+        if method == "categoryContent":
+            return {"list": [{"vod_id": "p1", "vod_name": "深检片",
+                              "vod_year": "2024", "type_name": "电影"}],
+                    "pagecount": 1}
+        if method == "detailContent":
+            return {"list": [{"vod_id": "p1", "vod_name": "深检片",
+                              "vod_play_from": "py线",
+                              "vod_play_url": "第1集$ep1"}]}
+        if method == "playerContent":
+            return {"parse": 0, "url": "https://cdn.example/ep1.m3u8",
+                    "header": {"Referer": "https://x.example/"}}
+        raise AssertionError(method)
+
+    monkeypatch.setattr(sourcepool, "_py_call", fake_call)
+    probed = {}
+
+    async def fake_probe(url, headers=None):
+        probed["url"] = url
+        probed["headers"] = headers
+        return True
+
+    monkeypatch.setattr(sourcepool, "_probe_play_url", fake_probe)
+    row = {"id": 1, "ext_key": "", "name": "py源", "kind": "py",
+           "api": "https://x.example/a.py", "ext": "EXT-DEEP"}
+    out = asyncio.run(sourcepool._deep_check(_Cfg([]), "snapshot", row))
+    assert out["stages"] == {"H": 1, "C": 1, "D": 1, "P": 1}, out
+    assert out["ok"] is True
+    assert "playerContent" in seen["methods"]  # P 段真解直链
+    assert probed["url"] == "https://cdn.example/ep1.m3u8"
+    assert probed["headers"] == {"Referer": "https://x.example/"}
+    assert all(r.get("ext") == "EXT-DEEP" for r in seen["rows"])
+    # P 段探不通记 0、不冒充可播
+    async def dead_probe(url, headers=None):
+        return False
+
+    monkeypatch.setattr(sourcepool, "_probe_play_url", dead_probe)
+    out2 = asyncio.run(sourcepool._deep_check(_Cfg([]), "snapshot", row))
+    assert out2["stages"]["P"] == 0 and out2["ok"] is False
+    # collect py 分支：home/category 入库，row 带 ext
+    seen.clear()
+    res = asyncio.run(sourcepool._collect_source(
+        _Cfg([]), {**row, "adult": 0}, 1, lambda name, total: None))
+    assert res["err"] == "" and res["items"] >= 1, res
+    assert all(r.get("ext") == "EXT-DEEP" for r in seen["rows"])
+    assert sourcepool.browse("local", q="深检片")["total"] == 1
+    # run_check view 不丢 ext（快检路径）
+    with sourcepool._LOCK, sourcepool._connect("local") as con:
+        cur = con.execute(
+            "INSERT INTO sources(name,api,ext,kind,enabled) "
+            "VALUES('py源','https://x.example/a.py','EXT-CHECK','py',1)")
+        row_id = cur.lastrowid
+        con.commit()
+    seen.clear()
+    out3 = asyncio.run(sourcepool.run_check(
+        _Cfg([]), pool="local", ids=[row_id], mode="fast"))
+    assert out3["state"] == "done", out3
+    assert seen["rows"] and seen["rows"][0].get("ext") == "EXT-CHECK"
+
+
+def test_py_call_passes_extend(monkeypatch):
+    """_py_call 把 sources.ext 作为 extend 传给 py_spider.call。"""
+    import py_spider
+    captured = {}
+
+    async def fake_spider_call(api, method, args, *, extend="",
+                               timeout=30.0):
+        captured.update(api=api, method=method, extend=extend)
+        return {"class": [], "list": []}
+
+    monkeypatch.setattr(py_spider, "call", fake_spider_call)
+    asyncio.run(sourcepool._py_call(
+        {"api": "https://x.example/a.py", "ext": "EXT-9"},
+        "homeContent", [False]))
+    assert captured["extend"] == "EXT-9"
+
+
+def test_stream_header_sign_rewrite_inherit():
+    """header 进签名代理：白名单清洗、签名覆盖、重写继承。"""
+    from urllib.parse import parse_qs, urlparse
+    url = sourcepool.sign_stream_url(
+        "https://cdn.example/v.m3u8",
+        {"Referer": "https://x.example/", "Cookie": "a=b",
+         "Host": "evil.example", "Range": "bytes=0-1"})
+    q = {k: v[0] for k, v in parse_qs(urlparse(url).query).items()}
+    got_url, hdrs = sourcepool.verify_stream_url_full(
+        q["u"], q["exp"], q["sig"], q["h"])
+    assert got_url == "https://cdn.example/v.m3u8"
+    assert hdrs == {"Referer": "https://x.example/", "Cookie": "a=b"}
+    # 篡改 header 参数签名失效
+    with pytest.raises(sourcepool.PoolError):
+        sourcepool.verify_stream_url_full(
+            q["u"], q["exp"], q["sig"], q["h"][:-2] + "AA")
+    # 清单重写子清单/分片/密钥继承 header
+    body = ('#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="key.bin"\n'
+            '#EXT-X-STREAM-INF:BANDWIDTH=1\nsub.m3u8\n'
+            '#EXTINF:10,\nseg1.ts\n')
+    rewritten = sourcepool.rewrite_playlist(
+        body, "https://cdn.example/a/v.m3u8",
+        {"Referer": "https://x.example/"})
+    links = [ln for ln in rewritten.splitlines()
+             if "/stream?" in ln]
+    assert len(links) == 3
+    for ln in links:
+        link = ln.split('"')[1] if 'URI="' in ln else ln
+        lq = {k: v[0] for k, v in parse_qs(
+            urlparse(link).query).items()}
+        _u, lh = sourcepool.verify_stream_url_full(
+            lq["u"], lq["exp"], lq["sig"], lq.get("h", ""))
+        assert lh == {"Referer": "https://x.example/"}
+
+
+def test_py_script_download_ssrf_and_cache_fallback(monkeypatch):
+    """脚本下载 SSRF：内网地址拒绝；刷新失败有缓存兜底。"""
+    import py_spider
+    with pytest.raises(py_spider.PySpiderError):
+        asyncio.run(py_spider._script_path(
+            "http://127.0.0.1:9/evil.py"))
+    # 缓存兜底：safe_send 抛 SSRF/网络错时用旧缓存
+    import hashlib
+    import os as _os
+    import time as _time
+
+    import netutil
+    api = "https://x.example/a.py"
+    key = hashlib.sha256(api.encode()).hexdigest()[:24]
+    cached = py_spider._cache_dir() / f"{key}.py"
+    cached.write_text("class Spider: pass\n")
+    old = _time.time() - py_spider.SCRIPT_TTL_S - 10
+    _os.utime(cached, (old, old))
+
+    async def blocked_send(client, req, *, stream=False, **kw):
+        raise netutil.BlockedUrlError("地址解析到私网")
+
+    monkeypatch.setattr(netutil, "safe_send", blocked_send)
+    assert asyncio.run(py_spider._script_path(api)) == cached

@@ -10,6 +10,8 @@ def mode(target: dict | None) -> str:
     """Return the next resolver mode without mutating the target."""
     if not isinstance(target, dict):
         return "none"
+    if str(target.get("url") or "").startswith("poolpy://"):
+        return "poolpy"
     if target.get("drpy"):
         return "drpy"
     if target.get("pyspider"):
@@ -47,7 +49,8 @@ def needs_special_resolution(target: dict | None) -> bool:
     """Whether a target must enter a resolver before ordinary media probing."""
     if not isinstance(target, dict):
         return False
-    return bool(target.get("xsrc") or target.get("drpy") or target.get("idj")
+    return bool(str(target.get("url") or "").startswith("poolpy://")
+                or target.get("xsrc") or target.get("drpy") or target.get("idj")
                 or target.get("catvod") or target.get("spider_src"))
 
 

@@ -1293,10 +1293,12 @@ body.has-savebar .main{padding-bottom:128px}
       <div id="poolPanel-aggregate" style="display:none">
       <div class="card">
         <div class="card-title">片库聚合 <span class="hint" id="poolAggHint"></span></div>
-        <div class="hint">当前片库以顶部状态为准；本地池采集或快照池同步后在此浏览，点卡看多线路、点播回源。听书/成人已过滤，不进聚合库。</div>
+        <div class="hint">当前片库以顶部状态为准；本地池采集或快照池同步后在此浏览，点卡看多线路、点播回源后在页面内直接播放。听书/成人已过滤，不进聚合库。</div>
         <div class="pool-chips" id="poolChips"></div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
           <input type="text" id="poolBrowseQ" placeholder="搜片名" style="flex:1;min-width:140px"/>
+          <select id="poolBrowseSort" onchange="poolBrowse(1)"><option value="updated">更新时间</option><option value="year">年份</option><option value="sources">源数</option><option value="score">健康分</option><option value="title">片名</option></select>
+          <select id="poolBrowseOrder" onchange="poolBrowse(1)"><option value="desc">降序</option><option value="asc">升序</option></select>
           <select id="poolCat" style="display:none"><option value="">全部</option><option value="dy">电影</option><option value="ds">剧集</option><option value="dm">动漫</option><option value="zy">综艺</option><option value="dj">短剧</option><option value="jl">纪录片</option><option value="se">少儿</option><option value="other">其它</option></select>
           <button class="small" onclick="poolBrowse(1)">搜索片库</button>
         </div>
@@ -2307,7 +2309,7 @@ async function poolSourceDetail(id){
 function poolCatChip(c){$("poolCat").value=c;poolBrowse(1);}
 async function poolBrowse(page){
   poolPage=Math.max(1,page||1);
-  const qs=new URLSearchParams({pool:poolCur,q:$("poolBrowseQ").value.trim(),cat:$("poolCat").value,page:poolPage,page_size:48});
+  const qs=new URLSearchParams({pool:poolCur,q:$("poolBrowseQ").value.trim(),cat:$("poolCat").value,page:poolPage,page_size:48,sort:$("poolBrowseSort").value,order:$("poolBrowseOrder").value});
   const j=await jget("/v/api/ext/sourcepool/browse?"+qs,30000);
   if(j.code!==0){toast(j.msg||"片库加载失败","fail");return;}
   const d=j.data;
@@ -2334,13 +2336,38 @@ async function poolVideo(vid){
   +'<div id="poolResolveOut"></div></div>';
   $("poolVideoDetail").scrollIntoView({behavior:"smooth"});
 }
+let poolHls=null,poolEps=[];
+async function poolPlayEp(i){
+  const e=poolEps[i];if(!e)return;
+  if(!e.play_url&&e.py_id){$("poolPlayHint").textContent="py 运行时解析中…";
+    const j=await jpost("/v/api/ext/sourcepool/py-play",{pool:poolCur,source_row_id:e._sid,flag:e.py_flag,ep_id:e.py_id});
+    if(j.code!==0){$("poolPlayHint").textContent="py 解析失败："+j.msg;return;}
+    e.play_url=j.data.play_url;e.url=j.data.url;}
+  document.querySelectorAll(".pool-ep").forEach((b,j)=>b.classList.toggle("primary",j===i));
+  const v=$("poolPlayer");if(!v)return;
+  $("poolPlayHint").textContent="正在播放："+e.line+" · "+e.name;
+  if(poolHls){poolHls.destroy();poolHls=null;}
+  const url=e.play_url;
+  if(/\.m3u8/i.test(e.url)&&window.Hls&&Hls.isSupported()){
+    poolHls=new Hls({maxBufferLength:30});
+    poolHls.loadSource(url);poolHls.attachMedia(v);
+    poolHls.on(Hls.Events.ERROR,(ev,data)=>{if(data&&data.fatal)$("poolPlayHint").textContent="播放失败（"+(data.details||data.type)+"），换一集或换线路试试";});
+  }else{v.src=url;}
+  v.play().catch(()=>{});
+}
 async function poolResolve(vid,sid){
   $("poolResolveOut").innerHTML='<div class="hint">回源取线路中…</div>';
   const j=await jpost("/v/api/ext/sourcepool/resolve",{pool:poolCur,vid,source_row_id:sid});
   if(j.code!==0){$("poolResolveOut").innerHTML='<div class="hint">'+esc(j.msg)+'</div>';return;}
   const d=j.data;
-  $("poolResolveOut").innerHTML='<div class="hint">'+esc(d.note||("回源："+d.source_name))+'</div>'
-  +d.episodes.slice(0,100).map(e=>e.direct?'<div><a href="'+esc(e.url)+'" target="_blank" rel="noreferrer">'+esc(e.line)+" · "+esc(e.name)+'</a></div>':'<div class="hint">'+esc(e.line)+" · "+esc(e.name)+"（"+esc(e.note)+"）</div>").join("");
+  poolEps=d.episodes.filter(e=>(e.direct&&e.play_url)||e.py_id);poolEps.forEach(e=>{e._vid=vid;e._sid=sid;});
+  if(!poolEps.length){$("poolResolveOut").innerHTML='<div class="hint">无可播线路</div>';return;}
+  const lines=[...new Set(poolEps.map(e=>e.line))];
+  $("poolResolveOut").innerHTML='<div class="hint" id="poolPlayHint">回源：'+esc(d.source_name)+' · '+lines.length+' 条线路 · '+poolEps.length+' 集，点选集在下方播放</div>'
+  +'<video id="poolPlayer" controls playsinline style="width:100%;max-height:60vh;background:#000;border-radius:8px;margin:8px 0"></video>'
+  +lines.map(ln=>'<div class="hint" style="margin-top:8px">'+esc(ln)+'</div><div style="display:flex;gap:6px;flex-wrap:wrap">'
+    +poolEps.map((e,i)=>e.line===ln?'<button class="small pool-ep" onclick="poolPlayEp('+i+')">'+esc(e.name||("第"+(i+1)+"集"))+'</button>':"").join("")+'</div>').join("");
+  poolPlayEp(0);
 }
 async function poolReverse(title){
   $("poolResolveOut").innerHTML='<div class="hint">反查中…</div>';
@@ -6025,5 +6052,6 @@ new MutationObserver(mutations=>{
 
 init().catch(e=>{const gs=$("globalState");gs.textContent="未接管/接口不可用";gs.className="dot bad";console.error(e);});
 </script>
+<script src="/v/api/ext/sourcepool/hls.js"></script>
 </body>
 </html>

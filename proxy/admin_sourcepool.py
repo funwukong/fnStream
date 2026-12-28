@@ -14,7 +14,7 @@ import tempfile
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 import sourcepool
 from admin_common import _require_admin, _require_admin_write
@@ -143,7 +143,8 @@ async def ext_sourcepool_browse(request: Request):
             sourcepool.browse, _pool_of(q.get("pool", "")),
             q=q.get("q", ""), cat=q.get("cat", ""),
             page=int(q.get("page") or 1),
-            page_size=int(q.get("page_size") or 48))
+            page_size=int(q.get("page_size") or 48),
+            sort=q.get("sort", "updated"), order=q.get("order", "desc"))
     except ValueError as exc:
         return _err(str(exc))
     return _ok(data)
@@ -175,6 +176,104 @@ async def ext_sourcepool_resolve(request: Request):
         _log.debug("sourcepool resolve failed", exc_info=True)
         return _err(str(exc))
     return _ok(data)
+
+
+@router.post("/v/api/ext/sourcepool/py-play")
+async def ext_sourcepool_py_play(request: Request):
+    """py 单集解析：playerContent 解直链后签发浏览器播放代理。"""
+    body = await _body(request)
+    try:
+        data = await sourcepool.py_play(
+            _pool_of(str(body.get("pool") or "")),
+            int(body.get("source_row_id") or 0),
+            str(body.get("flag") or ""), str(body.get("ep_id") or ""))
+    except (ValueError, sourcepool.PoolError, RuntimeError,
+            TimeoutError, OSError) as exc:
+        _log.debug("sourcepool py-play failed", exc_info=True)
+        return _err(str(exc))
+    return _ok(data)
+
+
+@router.get("/v/api/ext/sourcepool/hls.js")
+async def ext_sourcepool_hls_js():
+    """内嵌 hls.js（Apache-2.0）：局域网离线播 m3u8，不走 CDN。"""
+    path = Path(__file__).parent / "assets" / "hls.min.js"
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return _err("播放器组件缺失", 404)
+    return Response(data, media_type="application/javascript",
+                    headers={"Cache-Control": "public, max-age=86400"})
+
+
+@router.get("/v/api/ext/sourcepool/stream")
+async def ext_sourcepool_stream(request: Request):
+    """浏览器内播放代理：签名校验后回源，m3u8 重写分片走代理。
+
+    管理台聚合页内嵌播放器用；签名由点播回源时签发（6 小时），
+    无签名/过期一律拒，不做开放代理。SSRF 逐跳校验走 netutil。
+    """
+    import httpx
+
+    import netutil
+    q = request.query_params
+    try:
+        url, play_headers = sourcepool.verify_stream_url_full(
+            q.get("u", ""), q.get("exp", ""), q.get("sig", ""),
+            q.get("h", ""))
+    except sourcepool.PoolError as exc:
+        return _err(str(exc), 403)
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                             "AppleWebKit/537.36 (KHTML, like Gecko) "
+                             "Chrome/126.0 Safari/537.36",
+               "Referer": url}
+    # 蜘蛛 playerContent 的防盗链 header（签名覆盖、白名单清洗后）
+    # 覆盖默认 UA/Referer 回源，子清单/分片重写时继续继承。
+    headers.update(play_headers)
+    if request.headers.get("range"):
+        headers["Range"] = request.headers["range"]
+    client = httpx.AsyncClient(timeout=httpx.Timeout(30.0, read=60.0),
+                               follow_redirects=False)
+    try:
+        req = client.build_request("GET", url, headers=headers)
+        resp = await netutil.safe_send(client, req, stream=True)
+    except (httpx.HTTPError, OSError, ValueError, RuntimeError) as exc:
+        await client.aclose()
+        _log.debug("sourcepool stream fetch failed", exc_info=True)
+        return _err(f"回源失败：{exc}", 502)
+    final_url = str(resp.url)
+    ctype = resp.headers.get("content-type", "")
+    is_playlist = ("mpegurl" in ctype or ".m3u8" in final_url.lower())
+    if is_playlist and resp.status_code == 200:
+        try:
+            body = await netutil.read_limited(resp, 4 * 1024 * 1024)
+        finally:
+            await resp.aclose()
+            await client.aclose()
+        text = body.decode("utf-8", "replace")
+        if "#EXTM3U" not in text[:200]:
+            return _err("回源不是有效播放清单", 502)
+        return Response(
+            sourcepool.rewrite_playlist(text, final_url, play_headers),
+            media_type="application/vnd.apple.mpegurl",
+            headers={"Cache-Control": "no-store"})
+
+    async def _gen():
+        try:
+            async for chunk in resp.aiter_raw(64 * 1024):
+                yield chunk
+        finally:
+            await resp.aclose()
+            await client.aclose()
+
+    out_headers = {"Cache-Control": "no-store"}
+    for key in ("content-length", "content-range", "accept-ranges"):
+        if resp.headers.get(key):
+            out_headers[key] = resp.headers[key]
+    return StreamingResponse(
+        _gen(), status_code=resp.status_code,
+        media_type=ctype or "application/octet-stream",
+        headers=out_headers)
 
 
 @router.post("/v/api/ext/sourcepool/reverse")

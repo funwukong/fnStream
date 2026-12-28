@@ -940,7 +940,8 @@ class Store:
                 continue
             if (e.get("direct") or e.get("resolve") or e.get("t4")
                     or e.get("drpy") or e.get("catvod")
-                    or e.get("dblib")):
+                    or e.get("dblib")
+                    or str(e.get("url") or "").startswith("poolpy://")):
                 out.append(e)
                 continue
             direct, resolvable = providers.ep_url_shape(e.get("url") or "")

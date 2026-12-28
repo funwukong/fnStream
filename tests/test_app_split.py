@@ -250,6 +250,9 @@ BASELINE_ROUTES = [
     (('GET',), '/v/api/ext/sourcepool/browse'),
     (('GET',), '/v/api/ext/sourcepool/video'),
     (('POST',), '/v/api/ext/sourcepool/resolve'),
+    (('POST',), '/v/api/ext/sourcepool/py-play'),
+    (('GET',), '/v/api/ext/sourcepool/hls.js'),
+    (('GET',), '/v/api/ext/sourcepool/stream'),
     (('POST',), '/v/api/ext/sourcepool/reverse'),
     (('POST',), '/v/api/ext/sourcepool/switch'),
     (('POST',), '/v/api/ext/sourcepool/settings'),
@@ -293,7 +296,7 @@ def test_split_modules_import_standalone():
         return sum(_count(r.original_router.routes)
                    if getattr(r, "original_router", None) is not None else 1
                    for r in rs)
-    assert _count(admin_api.admin_router.routes) == 189  # +17 源池； +1 海报诊断； 上游139 +7 zhibo 直播 +1 自定义令牌 +7 guoapp +1 订阅批量 +5 片库健康检查 +1 单脚本URL导入 +2 资源站清理/重复检测 +6 本地.db独立库（Python 站源 7 路由已下线）
+    assert _count(admin_api.admin_router.routes) == 192  # +17 源池； +1 海报诊断； 上游139 +7 zhibo 直播 +1 自定义令牌 +7 guoapp +1 订阅批量 +5 片库健康检查 +1 单脚本URL导入 +2 资源站清理/重复检测 +6 本地.db独立库（Python 站源 7 路由已下线）
     assert panmatch._pan_match is appmod._pan_match
     assert lib_inject._all_virtual_lib_guids is appmod._all_virtual_lib_guids
     assert hls_race._ensure_playable is appmod._ensure_playable

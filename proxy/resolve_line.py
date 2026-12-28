@@ -142,7 +142,7 @@ async def _ensure_playable(picked: dict, request: Request,
     # 真实流速，反而把多个插件调用排进队列拖慢起播；跳过预测直出与
     # 并行竞速，只按顺序探活当前线，失败再顺序故障切换（下方 _find_playable）。
     if (auto and _autofail_on() and _fastest_on()
-            and playback_mode(picked) != "idj"):
+            and playback_mode(picked) not in ("idj", "poolpy")):
         direct = trusted_predicted_target(picked)
         if direct is not None:
             _log.info("预测零竞速直出: 《%s》%s 选用 %s，跳过竞速",
@@ -266,6 +266,33 @@ async def _resolve_if_needed_inner(picked: dict, request: Request) -> dict:
         except (ImportError, AttributeError, TypeError, ValueError):
             _log.debug("hongguo prewarm schedule failed", exc_info=True)
     target_mode = playback_mode(picked)
+    if target_mode == "poolpy":
+        # 源池 py 集：沙盒子进程 playerContent 解析直链
+        try:
+            import sourcepool as _pool
+            token = _pool.parse_poolpy_url(picked.get("url") or "")
+            if token:
+                got = await _pool.py_play(
+                    token.get("pool") or "snapshot",
+                    int(token.get("sid") or 0),
+                    str(token.get("flag") or ""),
+                    str(token.get("id") or ""))
+                picked["url"] = got["url"]
+                if got.get("headers"):
+                    picked["headers"] = got["headers"]
+                picked["direct"] = True
+                picked["m3u8"] = bool(re.search(
+                    r"\.m3u8(\?|$)", got["url"], re.I))
+            else:
+                picked["resolve_error"] = True
+                picked["resolve_error_code"] = "poolpy_token_invalid"
+                picked["resolve_error_msg"] = "py 集令牌无效"
+        except (ValueError, RuntimeError, TimeoutError, OSError) as exc:
+            _log.debug("poolpy resolve failed", exc_info=True)
+            picked["resolve_error"] = True
+            picked["resolve_error_code"] = "poolpy_resolve_failed"
+            picked["resolve_error_msg"] = f"py 解析失败：{exc}"[:200]
+        return picked
     if target_mode == "idj":
         if not await _resolve_idj(picked):
             return picked
