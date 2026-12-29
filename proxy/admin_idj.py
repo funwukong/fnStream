@@ -15,8 +15,7 @@ from fastapi.responses import JSONResponse
 import config as cfgmod
 import providers
 import sourcehealth
-from admin_common import (_plugin_ack_gate, _require_admin_write,
-                          _sync_guoapp_live_source)
+from admin_common import _plugin_ack_gate, _require_admin_write
 from catalog import catalog
 from fnlog import get_logger
 
@@ -150,7 +149,6 @@ def _forget_deleted_idj_sources(keys) -> None:
     keys = [str(k) for k in keys if str(k or "")]
     if not keys:
         return
-    _sync_guoapp_live_source()
     for key in keys:
         providers.forget_idj_source(f"idj-{key}")
         catalog.forget_source(f"idj-{key}")
@@ -177,8 +175,8 @@ async def _delete_failed_probe_results(result: dict) -> dict:
     管理台可见删了哪些/保留原因。删除同步清理：registry/脚本/
     健康记录/config 源行（含独立库标记）由 remove_remote 清，
     这里再清独立库 home/深翻缓存、catalog 合并/分类缓存、搜索
-    聚合缓存、播放解析缓存、源健康画像，并同步 zhibo 托管直播
-    订阅与分类路由刷新（独立库卡/计数随之消失）。
+    聚合缓存、播放解析缓存、源健康画像，并刷新分类路由
+    （独立库卡/计数随之消失）。
     """
     import idj as idjmod
     results = [dict(r) for r in (result.get("results") or [])]
@@ -427,7 +425,6 @@ async def ext_idj_remote_toggle(request: Request):
             _idjmod.set_remote_enabled, str(body.get("key") or ""),
             bool(body.get("enabled"))):
         return JSONResponse({"code": 400, "msg": "未知插件或脚本未就绪"}, status_code=400)
-    _sync_guoapp_live_source()
     from app import _schedule_routes_refresh  # noqa: E402
     _schedule_routes_refresh()
     return {"code": 0, "msg": "", "data": {"ok": True}}
@@ -643,7 +640,6 @@ async def ext_sub_bulk(request: Request):
             failed.append({"name": name, "error": str(exc)[:120]})
     if deleted_keys:
         _forget_deleted_idj_sources(deleted_keys)
-    _sync_guoapp_live_source()
     from app import _schedule_routes_refresh  # noqa: E402
     _schedule_routes_refresh()
     return {"code": 0, "msg": "", "data": {

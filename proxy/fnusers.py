@@ -152,8 +152,29 @@ def _prune_expired(now: float) -> None:
         _cache.pop(k, None)
 
 
+def device_account_from_request(request) -> dict | None:
+    """设备配对中间件注入的绑定账号（request.state.device_account）。
+
+    中间件每请求已按官方库现状复核（账号删除/停用即 401 拒绝，
+    is_admin 以官方库为准），这里只认该注入值，不再看客户端
+    自带 Authorization/Cookie——设备请求身份不可由客户端伪造。"""
+    try:
+        account = getattr(request.state, "device_account", None)
+    except AttributeError:
+        return None
+    if not isinstance(account, dict) or not account.get("known") \
+            or not account.get("guid"):
+        return None
+    return {"known": True, "guid": str(account["guid"]),
+            "name": str(account.get("name") or ""),
+            "is_admin": bool(account.get("is_admin"))}
+
+
 def resolve(request) -> dict:
     """返回当前账号：{known, guid, name, is_admin}。
+
+    设备配对请求优先认中间件注入的绑定账号（见
+    device_account_from_request），不看客户端自带登录头。
 
     known=False 表示识别不了（本地/异常），调用方按默认策略处理。
 
@@ -167,6 +188,9 @@ def resolve(request) -> dict:
     TTL 语义：正缓存 300s、负缓存 30s；查库失败仍返回未知身份，
     由调用方按 fail-closed 处理。
     """
+    device_account = device_account_from_request(request)
+    if device_account is not None:
+        return device_account
     # 多候选逐个查：8005 门户 Authorization 可能不是 trim token，
     # 真 token 在 Trim-MC-token/cookie，任一命中即为该账号。
     for token in token_candidates_from_request(request):
@@ -216,7 +240,11 @@ def resolve_cached(request) -> dict | None:
     用后面的缓存定论）。无候选 token 时 resolve 本就回未知
     账号，直接定论。负缓存 TTL/正缓存 TTL 与 resolve 共用
     同一缓存与口径。resolve 被测试/外部 patch 时返回 None
-    走原路径，保证 patch 语义不变。"""
+    走原路径，保证 patch 语义不变。设备配对注入账号恒优先，
+    与 resolve 同口径，不受 patch 守门影响。"""
+    device_account = device_account_from_request(request)
+    if device_account is not None:
+        return device_account
     if globals().get("resolve") is not _RESOLVE_ORIGINAL:
         return None
     candidates = token_candidates_from_request(request)
@@ -270,3 +298,41 @@ def list_users() -> list[dict]:
     except Exception:
         _log.debug("list_users failed", exc_info=True)
         return []
+
+
+_TRIM_TOKEN_CACHE: dict[str, tuple[float, str]] = {}
+_TRIM_TOKEN_TTL = 5.0  # 设备上游注入短缓存：海报墙/分片每请求查库改 5s 一查；token 轮换最迟 5s 跟上
+
+
+def latest_trim_token(user_guid: str) -> str:
+    """现查某账号最新有效 trim token（设备配对上游注入用）。
+
+    只读官方 trimactivity.db，不落盘存储、不进日志；查不到回 ""
+    （调用方放行虚拟库链路、上游部分自然失败，不伪造）。
+    token 含空白/控制字符/分号时视为不可用，防头注入。"""
+    guid = str(user_guid or "")
+    if not guid:
+        return ""
+    _hit = _TRIM_TOKEN_CACHE.get(guid)
+    if _hit is not None and time.time() - _hit[0] < _TRIM_TOKEN_TTL:
+        return _hit[1]
+    d = _db_dir()
+    if not d:
+        return ""
+    try:
+        with _ro_connect(os.path.join(d, "trimactivity.db")) as c:
+            row = c.execute(
+                "SELECT token FROM user_token "
+                "WHERE user_guid=? AND status=1 "
+                "ORDER BY update_time DESC LIMIT 1", (guid,)).fetchone()
+    except (sqlite3.Error, OSError, ValueError, TypeError):
+        _log.debug("latest_trim_token failed", exc_info=True)
+        return ""
+    token = str(row["token"] or "").strip() if row else ""
+    if not token or len(token) > 1024 or any(
+            ch.isspace() or ord(ch) < 32 or ch in ";," for ch in token):
+        return ""
+    if len(_TRIM_TOKEN_CACHE) > 256:
+        _TRIM_TOKEN_CACHE.clear()
+    _TRIM_TOKEN_CACHE[guid] = (time.time(), token)
+    return token

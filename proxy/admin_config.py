@@ -18,7 +18,7 @@ import config as cfgmod
 import httpx
 import linepredict
 import netutil
-from admin_common import (_require_admin_write, _sync_guoapp_live_source,
+from admin_common import (_require_admin_write,
                           clean_source_id_list, clean_source_tags)
 from catalog import catalog
 from fnlog import get_logger
@@ -87,7 +87,6 @@ def _clear_runtime_caches() -> dict:
     """reset 统一清理（第 11 项）：聚合搜索/海量库/item 列表/
     mediadb 列表四处运行缓存一并失效，避免重置后旧源结果经
     SWR/短缓存继续出墙。只清可重建缓存，不动历史/收藏/标题池。
-    直播缓存由 zhibo.reset_subscriptions 自清（订阅重置路径）。
     单项失败不拖垮其余项，逐项记日志并在返回值里标明。"""
     done: dict = {}
     try:
@@ -150,7 +149,7 @@ async def ext_reset_config():
 def _reset_subscriptions_sync(config) -> dict:
     """一键重置订阅数据本体（线程内同步执行）。
 
-    只清订阅/插件/独立库/直播订阅，保留管理令牌、账号授权
+    只清订阅/插件/独立库，保留管理令牌、账号授权
     （lib_acl 等）、TMDB Key、去广告订阅（ad_rules.json）与其余
     设置。.db 独立库是用户上传文件，重置默认保留：源行快照后
     在重置后原样恢复，state/dblib 文件不动。
@@ -213,13 +212,6 @@ def _reset_subscriptions_sync(config) -> dict:
             TypeError, ValueError):
         _log.debug("reset guoapp failed", exc_info=True)
         detail["guoapp"] = {"error": "清理失败，见日志"}
-    try:
-        import zhibo as _zb
-        detail["zhibo"] = _zb.reset_subscriptions()
-    except (ImportError, OSError, RuntimeError, AttributeError,
-            TypeError, ValueError):
-        _log.debug("reset zhibo failed", exc_info=True)
-        detail["zhibo"] = {"error": "清理失败，见日志"}
     # 修 bug「一键重置漏清CMS订阅注册表」：state/subscriptions.json
     # 不清，后台刷新会把清掉的 CMS 源自动导回来。去广告订阅
     # （ad_rules.json）是保留项，不在此列。
@@ -230,10 +222,30 @@ def _reset_subscriptions_sync(config) -> dict:
             TypeError, ValueError):
         _log.debug("reset cms subscriptions failed", exc_info=True)
         detail["cms_subscriptions"] = {"error": "清理失败，见日志"}
+    # 电视直播模块已切除：重置订阅时一并清遗留直播状态文件
+    # （平时不静默删用户文件，只在用户显式重置时清）。
+    try:
+        import os as _os
+        from pathlib import Path as _Path
+        _dirs = {_Path(cfgmod._STATE).parent}
+        if _os.environ.get("FNM_STATE_DIR"):
+            _dirs.add(_Path(_os.environ["FNM_STATE_DIR"]))
+        _cleared = 0
+        for _d in _dirs:
+            for _name in ("zhibo_subscriptions.json", "zhibo_channels.json",
+                          "zhibo_epg.json", "zhibo_meta.json"):
+                try:
+                    (_d / _name).unlink()
+                    _cleared += 1
+                except FileNotFoundError:
+                    pass
+        detail["zhibo"] = {"files_cleared": _cleared}
+    except OSError:
+        _log.debug("reset legacy live files failed", exc_info=True)
+        detail["zhibo"] = {"error": "清理失败，见日志"}
     # 被删源的 store briefs 一并清（第 11 项）：不清则旧源影片
     # 仍经标题池出搜索/详情/播放，聚合 brief 里的被删源线路
-    # 同样剥掉。直播订阅已清，provider=zhibo 的频道 brief 同清
-    # （内置直播源行保留，频道数据已随 zhibo 重置失效）。
+    # 同样剥掉。provider=zhibo 的存量频道 brief 同清（模块已切除）。
     # 历史/收藏记录不动，重新订阅后同 guid 自然接回进度。
     try:
         from store import store as _store
@@ -253,7 +265,7 @@ def _reset_subscriptions_sync(config) -> dict:
 
 @router.post("/v/api/ext/config/reset-subscriptions")
 async def ext_reset_subscriptions(request: Request):
-    """一键重置订阅数据：只清订阅/插件/独立库/直播订阅，保留管理
+    """一键重置订阅数据：只清订阅/插件/独立库，保留管理
     令牌、账号授权、TMDB Key、去广告订阅与用户上传的 .db 独立库。
     须带 confirm=true（管理台二次确认后发送），防误触。"""
     from app import _schedule_routes_refresh, config  # noqa: E402
@@ -268,8 +280,7 @@ async def ext_reset_subscriptions(request: Request):
     try:
         detail = await asyncio.to_thread(
             _reset_subscriptions_sync, config)
-        # agg/catalog/item/mediadb 统一清（第 11 项）；直播缓存
-        # 已在 sync 内由 zhibo.reset_subscriptions 自清。
+        # agg/catalog/item/mediadb 统一清（第 11 项）。
         detail["caches"] = _clear_runtime_caches()
         _schedule_routes_refresh()
     except Exception as exc:  # noqa: BLE001
@@ -649,7 +660,6 @@ async def ext_set_config(request: Request):
                         _idjmod.set_remote_enabled(
                             str(_row.get("_script_key") or str(_sid)[4:]),
                             bool(_row.get("enabled")))
-                _sync_guoapp_live_source()
             await asyncio.to_thread(_sync_idj_enabled)
         except (ImportError, OSError, RuntimeError):
             _log.debug("config sources idj sync failed", exc_info=True)

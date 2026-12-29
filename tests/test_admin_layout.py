@@ -128,11 +128,11 @@ def test_overview_hierarchy():
     page = re.search(r'id="page-overview"(.*?)id="page-library"', src, re.S)
     assert page
     body = page.group(1)
-    order = ["飞流服务", "片库健康检查", "ovUpdSummary", "统计",
+    order = ["飞流服务", "设备配对", "片库健康检查", "ovUpdSummary", "统计",
              "虚拟媒体库", "界面与排序", "实时播放诊断", "运行诊断"]
     pos = [body.index(t) for t in order]
     assert pos == sorted(pos), "概览顺序应为服务/健康/版本摘要置顶"
-    assert body.count('class="card hero"') == 3
+    assert body.count('class="card hero"') == 4  # +设备配对卡
     # 版本摘要复用既有更新检查，不新增后端接口
     js = _layout_js(src)
     assert "loadUpdate(false)" in js

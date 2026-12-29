@@ -18,8 +18,9 @@ def read_raw(state: Path, restore_backup):
 
 
 def merge_sources(defaults, saved, removed, normalize, retired_id):
+    retired = {retired_id} if isinstance(retired_id, str) else set(retired_id or ())
     saved_by_id = {s.get("id"): s for s in (saved or [])
-                   if isinstance(s, dict) and s.get("id") != retired_id}
+                   if isinstance(s, dict) and s.get("id") not in retired}
     merged = []
     builtin_ids = {s.get("id") for s in defaults}
     for source in defaults:

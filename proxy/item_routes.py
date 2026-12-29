@@ -137,9 +137,6 @@ HOT_LIB_GUIDS = _AppProxy("HOT_LIB_GUIDS")
 PANSOU_LABEL = _AppProxy("PANSOU_LABEL")
 _CATALOG_WINDOW_WAIT = _AppProxy("_CATALOG_WINDOW_WAIT")
 _AI_ADULT_WINDOW_WAIT = _AppProxy("_AI_ADULT_WINDOW_WAIT")
-_live_browse_enter = _AppProxy("_live_browse_enter")
-_live_browse_leave = _AppProxy("_live_browse_leave")
-_live_browse_is_active = _AppProxy("_live_browse_is_active")
 _CHART_DETAIL_WAIT = _AppProxy("_CHART_DETAIL_WAIT")
 _CHART_FAILED_TS = _AppProxy("_CHART_FAILED_TS")
 _CHART_FAILED_TTL = _AppProxy("_CHART_FAILED_TTL")
@@ -177,7 +174,6 @@ _xlib_files_for = _AppProxy("_xlib_files_for")
 _xlib_on = _AppProxy("_xlib_on")
 _xlib_register_media = _AppProxy("_xlib_register_media")
 _xlib_season_guid = _AppProxy("_xlib_season_guid")
-_zhibo_briefs = _AppProxy("_zhibo_briefs")
 _brief_viewable = _AppProxy("_brief_viewable")
 _chart_key_open = _AppProxy("_chart_key_open")
 _denied_lib_response = _AppProxy("_denied_lib_response")
@@ -1739,34 +1735,17 @@ async def _item_list_impl_inner(request: Request):
              or body.get("parent") or body.get("guid"))
     client = _client_of(request)
     parent = body.get("parent_guid") or body.get("parent") or aguid
-    # 直播独立库首屏优先：取消影视库残留的后台翻页/探活，避免
-    # 手机退出影视后重新进入直播时被旧任务拖住。
-    _live_request = False
-    try:
-        _live_src = standalone_source_of(aguid or parent)
-        if _live_src:
-            _live_request = any(
-                str(s.get("id") or "") == _live_src
-                and str(s.get("kind") or "") == "zhibo"
-                for s in standalone_sources_active())
-    except (AttributeError, TypeError, ValueError):
-        _log.debug("live browse detection failed", exc_info=True)
-    # 直播前台标志在真正进入 zhibo 分支时设置，避免权限/其它虚拟库
-    # 早退路径遗留计数；释放只认本请求实际 enter 过（_live_entered），
-    # 检测与分支不一致时也不误减其它直播请求的计数。
-    _live_entered = False
-
-    def _release_live() -> None:
-        nonlocal _live_entered
-        if _live_entered:
-            _live_entered = False
-            _live_browse_leave()
-
+    if aguid in catalogmod.REMOVED_CATALOG_GUIDS or parent in \
+            catalogmod.REMOVED_CATALOG_GUIDS or aguid in {
+                standalone_lib_guid(s) for s in
+                ("zhibo", "drpy-huya", "drpy-douyu")}:
+        return JSONResponse({"code": 0, "msg": "", "data": {
+            "mdb_name": "", "mdb_category": "Mix", "top_dir": "",
+            "dir": "", "total": 0, "list": [], "jump_list": None}})
     # —— 媒体库可见权限 ——：子账号无权限 / 被隐藏的虚拟库直接透传官方
     # （官方不认识该 guid → 库不存在）。T4 内部节点按 T4 选片库计。
     if any(g and not _viewer_can_open_lib(request, g)
            for g in (aguid, parent)):
-        _release_live()
         return await forward_upstream(request)
 
     # —— 季 parent：线路季 guid / 普通季 guid → 该季集墙 ——
@@ -2110,7 +2089,7 @@ async def _item_list_impl_inner(request: Request):
                 # 包 Directory 线路文件夹（点开只有线路墙、详情
                 # can_play=0 无播放页）；裸 guid Movie/TV 卡点开
                 # 直达播放详情页（选集/线路菜单在详情与播放页内），
-                # 与直播频道卡同口径。旧文件夹 guid 仍兼容解析。
+                # 旧文件夹 guid 仍兼容解析。
                 row["can_play"] = 1
                 row["play_item_guid"] = b["guid"]
                 row["play_error"] = ""
@@ -2132,36 +2111,6 @@ async def _item_list_impl_inner(request: Request):
             return JSONResponse({"code": 0, "msg": "", "data": {
                 "mdb_name": lib_name, "mdb_category": "Mix", "top_dir": "",
                 "dir": "", "total": total, "list": rows,
-                "jump_list": None}})
-        if str(src.get("kind") or "") == "zhibo":
-            _live_browse_enter()
-            _live_entered = True
-            try:
-                briefs = await asyncio.to_thread(_zhibo_briefs)
-            finally:
-                _release_live()
-            page = max(1, int(body.get("page") or body.get("page_index") or 1))
-            page_size = max(1, min(int(body.get("page_size") or 22), 100))
-            offset = int(body["offset"]) if body.get("offset") is not None \
-                else (page - 1) * page_size
-            rows = []
-            for b in briefs[offset:offset + page_size]:
-                # 频道卡直达 TV 详情（选集墙每集一条线路），不再包
-                # Directory 线路墙——点线只是竞速种子、仍自动赛马，
-                # 不是「点哪条播哪条」。
-                row = inj.search_item(b)
-                row["title"] = (b.get("title") or "") + (
-                    f" ·{b['remarks']}" if b.get("remarks") else "")
-                row["ancestor_guid"] = aguid
-                row["ancestor_name"] = lib_name
-                row["ancestor_category"] = "Mix"
-                row["video_guid"] = video_guid(b["guid"])
-                _apply_marks(row)
-                rows.append(row)
-            rows = clientmod.normalize_cards(rows, client)
-            return JSONResponse({"code": 0, "msg": "", "data": {
-                "mdb_name": lib_name, "mdb_category": "Mix", "top_dir": "",
-                "dir": "", "total": len(briefs), "list": rows,
                 "jump_list": None}})
         if _is_script_lib(src):
             try:
@@ -2723,6 +2672,11 @@ async def _attach_related_async(data: dict, brief: dict) -> None:
 
 
 async def item_detail_impl(guid: str, request: Request):
+    if guid in catalogmod.REMOVED_CATALOG_GUIDS or guid in {
+            standalone_lib_guid(s) for s in
+            ("zhibo", "drpy-huya", "drpy-douyu")}:
+        return JSONResponse({"code": -6, "msg": "此媒体库不存在",
+                             "data": None})
     # —— 库可见权限 ——：guid 本身就是某虚拟库（库根/T4 节点等）时，无权打开
     # 按不存在处理（与 mdb/<guid> 的 -6 一致）。标题 guid 在此不受影响
     # （_vkey_for_guid 返回 None → 放行，标题在下面的 brief 分支里再按
@@ -2862,17 +2816,6 @@ async def item_detail_impl(guid: str, request: Request):
                 poster=_ps[0] if _ps else "", logic_type=0)
             data["posters"] = _ps[0] if _ps else ""
             data["poster_list"] = _ps
-            data["play_item_guid"] = ""
-            data["play_error"] = ""
-            return JSONResponse({"code": 0, "msg": "", "data": data})
-        if str(src.get("kind") or "") == "zhibo":
-            import zhibo as _zb
-            n = _zb.total()
-            data = inj._base_item(
-                guid=guid, type="MediaDB", title=standalone_lib_name(src),
-                can_play=1, number_of_episodes=n, local_number_of_episodes=n,
-                ancestor_guid="", ancestor_name="", ancestor_category="",
-                poster="", logic_type=0)
             data["play_item_guid"] = ""
             data["play_error"] = ""
             return JSONResponse({"code": 0, "msg": "", "data": data})

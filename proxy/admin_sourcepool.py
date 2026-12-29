@@ -88,6 +88,22 @@ async def ext_sourcepool_toggle(request: Request):
     return _ok(data)
 
 
+@router.post("/v/api/ext/sourcepool/delete-source")
+async def ext_sourcepool_delete_source(request: Request):
+    """删快照池源（写端点令牌门守门）；本地池源拒绝，防与 config 脱节。"""
+    from app import config
+    body = await _body(request)
+    if str(body.get("pool") or "") != "snapshot":
+        return _err("只能删除快照池源；本地池源请在资源站删除")
+    try:
+        data = await asyncio.to_thread(
+            sourcepool.delete_snapshot_source, config,
+            int(body.get("id") or 0))
+    except (ValueError, sourcepool.PoolError) as exc:
+        return _err(str(exc))
+    return _ok(data)
+
+
 @router.post("/v/api/ext/sourcepool/recover")
 async def ext_sourcepool_recover(request: Request):
     from app import config
@@ -160,6 +176,92 @@ async def ext_sourcepool_video(request: Request):
             request.query_params.get("vid", ""))
     except sourcepool.PoolError as exc:
         return _err(str(exc), 404)
+    return _ok(data)
+
+
+@router.get("/v/api/ext/sourcepool/integrity")
+async def ext_sourcepool_integrity(request: Request):
+    """缺集/重复/失效线路体检报告（只读，管理令牌）。"""
+    await _require_admin(request)
+    try:
+        data = await asyncio.to_thread(
+            sourcepool.integrity_report,
+            _pool_of(request.query_params.get("pool", "")))
+    except (ValueError, sourcepool.PoolError) as exc:
+        return _err(str(exc))
+    return _ok(data)
+
+
+@router.get("/v/api/ext/sourcepool/pending-corrections")
+async def ext_sourcepool_pending_corrections(request: Request):
+    """待确认纠错：其它类 typeName 分布 + 同名疑似重复。"""
+    await _require_admin(request)
+    try:
+        data = await asyncio.to_thread(
+            sourcepool.pending_corrections,
+            _pool_of(request.query_params.get("pool", "")))
+    except (ValueError, sourcepool.PoolError) as exc:
+        return _err(str(exc))
+    return _ok(data)
+
+
+@router.post("/v/api/ext/sourcepool/correct-cat")
+async def ext_sourcepool_correct_cat(request: Request):
+    body = await _body(request)
+    try:
+        data = await asyncio.to_thread(
+            sourcepool.correct_cat,
+            _pool_of(str(body.get("pool") or "")),
+            vid=str(body.get("vid") or ""),
+            type_name=str(body.get("type_name") or ""),
+            cat=str(body.get("cat") or ""),
+            type_scope="type_name" in body)
+    except (ValueError, sourcepool.PoolError) as exc:
+        return _err(str(exc))
+    from app import config
+    data["cat_libs"] = await asyncio.to_thread(
+        sourcepool.sync_category_libs, config)
+    return _ok(data)
+
+
+@router.post("/v/api/ext/sourcepool/merge-videos")
+async def ext_sourcepool_merge_videos(request: Request):
+    body = await _body(request)
+    try:
+        data = await asyncio.to_thread(
+            sourcepool.merge_videos,
+            _pool_of(str(body.get("pool") or "")),
+            str(body.get("from_vid") or ""),
+            str(body.get("to_vid") or ""))
+    except (ValueError, sourcepool.PoolError) as exc:
+        return _err(str(exc))
+    return _ok(data)
+
+
+@router.post("/v/api/ext/sourcepool/split-line")
+async def ext_sourcepool_split_line(request: Request):
+    body = await _body(request)
+    try:
+        data = await asyncio.to_thread(
+            sourcepool.split_line,
+            _pool_of(str(body.get("pool") or "")),
+            str(body.get("vid") or ""),
+            int(body.get("source_row_id") or 0),
+            str(body.get("src_vod_id") or ""))
+    except (ValueError, sourcepool.PoolError) as exc:
+        return _err(str(exc))
+    return _ok(data)
+
+
+@router.post("/v/api/ext/sourcepool/remove-correction")
+async def ext_sourcepool_remove_correction(request: Request):
+    body = await _body(request)
+    try:
+        data = await asyncio.to_thread(
+            sourcepool.remove_correction,
+            str(body.get("kind") or ""), str(body.get("key") or ""))
+    except (ValueError, sourcepool.PoolError) as exc:
+        return _err(str(exc))
     return _ok(data)
 
 
@@ -326,6 +428,12 @@ async def ext_sourcepool_settings(request: Request):
             _log.debug("export_min_score parse failed", exc_info=True)
     if "cat_libs_enabled" in body:
         patch["cat_libs_enabled"] = bool(body["cat_libs_enabled"])
+    if isinstance(body.get("cat_standalone"), list):
+        patch["cat_standalone"] = [str(c) for c in body["cat_standalone"]]
+    if isinstance(body.get("cat_merge"), list):
+        patch["cat_merge"] = [str(c) for c in body["cat_merge"]]
+    if isinstance(body.get("line_rules"), dict):
+        patch["line_rules"] = body["line_rules"]
     if "collect_pages" in body:
         try:
             patch["collect_pages"] = max(
@@ -348,14 +456,16 @@ async def ext_sourcepool_snapshot_url(request: Request):
         return _err("快照地址需以 http(s):// 开头")
     if sourcepool.task_busy():
         return _err("已有源池任务在运行，先等它结束或点停止", 409)
-    _managed_task(sourcepool.download_snapshot(url),
+    from app import config
+    _managed_task(sourcepool.download_snapshot(url, config),
                   name="sourcepool-snapshot")
     return _ok({"started": True})
 
 
 @router.post("/v/api/ext/sourcepool/snapshot-upload")
 async def ext_sourcepool_snapshot_upload(request: Request):
-    filename = str(request.query_params.get("filename") or "snapshot.db.gz")
+    filename = str(request.query_params.get("filename")
+                   or sourcepool.SNAPSHOT_FILENAME)
     declared = request.headers.get("content-length") or ""
     if declared.isdigit() and int(declared) > sourcepool.MAX_SNAPSHOT_BYTES:
         return _err("快照超过 300MB 上限，未导入")
@@ -373,8 +483,9 @@ async def ext_sourcepool_snapshot_upload(request: Request):
         if written == 0:
             return _err("上传内容为空")
         data = await asyncio.to_thread(tmp.read_bytes)
+        from app import config
         result = await asyncio.to_thread(
-            sourcepool.import_snapshot_bytes, data, filename)
+            sourcepool.import_snapshot_bytes, data, filename, config)
         return _ok(result)
     except sourcepool.PoolError as exc:
         return _err(str(exc))

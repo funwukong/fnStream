@@ -148,7 +148,6 @@ def test_admin_set_standalone_auto_enables(monkeypatch):
     monkeypatch.setattr(appmod, "config", FakeCfg())
     monkeypatch.setattr(appmod, "_schedule_routes_refresh", lambda: None)
     import admin_source
-    monkeypatch.setattr(admin_source, "_sync_guoapp_live_source", lambda: None)
     import idj as idjmod
     monkeypatch.setattr(idjmod, "set_remote_enabled",
                         lambda k, on: calls.append(("registry", k, on)) or True)

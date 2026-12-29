@@ -556,7 +556,7 @@ def _warm_playlist(mg: str, picked: dict, request: Request) -> None:
     """点击播放时后台预热默认线路播放列表（单飞，真正取 main 时并入同一任务）。"""
     from app import _get_playlist_cached  # noqa: E402,F401 延迟导入：避免与 app.py 循环导入
     if picked.get("t4") or picked.get("zhibo"):
-        # 直播地址固定、点哪条播哪条：不预热、不检测，播放时直连原地址。
+        # T4 不预热；存量直播已切除同样不预热。
         return
     key = _playlist_cache_key(picked)
     hit = _PLAYLIST_CACHE.get(key)

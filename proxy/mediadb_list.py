@@ -171,7 +171,6 @@ _schedule_catalog_card_warm = _app_name("_schedule_catalog_card_warm")
 _schedule_routes_refresh = _app_name("_schedule_routes_refresh")
 _xlib_active_cats = _app_name("_xlib_active_cats")
 _xlib_cat = _app_name("_xlib_cat")
-_zhibo_briefs = _app_name("_zhibo_briefs")
 any_virtual_lib_enabled = _app_name("any_virtual_lib_enabled")
 catalog_enabled = _app_name("catalog_enabled")
 charts_enabled = _app_name("charts_enabled")
@@ -298,9 +297,14 @@ def _mediadb_list_cache_key(viewer: dict) -> tuple:
     _ordered = tuple(_MEDIADB_CFG_KEYS) + (
         "standalone_cat_libs_enabled", "standalone_cat_libs_max",
         "lib_acl_viewer")
+    # 只查已加载模块：未加载说明本进程还没导入/切池，代际恒 0，
+    # 不为缓存键在首页热路径首请 import 源池（实测 +0.1s）。
+    import sys as _sys
+    _pool = _sys.modules.get("sourcepool")
+    pool_gen = _pool.pool_generation() if _pool is not None else 0
     fingerprint = hashlib.sha256(repr((
         tuple(relevant.get(k) for k in _ordered),
-        sources_fp, _mediadb_blocked_fingerprint(),
+        sources_fp, _mediadb_blocked_fingerprint(), pool_gen,
     )).encode("utf-8")).hexdigest()[:16]
     return (scope, getattr(cfg_obj, "revision", None), fingerprint)
 
@@ -360,6 +364,11 @@ _MEDIADB_SUM_CACHE_TTL_S = 10.0
 _MEDIADB_SUM_CACHE_MAX = 16
 _MEDIADB_SUM_CACHE: dict[tuple, tuple] = {}
 _MEDIADB_SUM_INFLIGHT: dict[tuple, asyncio.Task] = {}
+# mediadb/list 冷缓存构造单飞（Issue #31：两个飞牛影视同时打开
+# 各自全量构造虚拟库卡，海报/独立库预暖翻倍，弱 NAS 上卡死/闪退）。
+# 同缓存键并发只构造一次，其余搭车等同一结果（隔离拷贝后返回）。
+_MEDIADB_BUILD_INFLIGHT: dict[tuple, asyncio.Task] = {}
+_MEDIADB_BUILD_SEM: tuple | None = None  # (loop, Semaphore(1)) 限峰
 _MEDIADB_SUM_GENERATION = 0  # 主动失效代际：失效前起飞的计算不回填
 
 # mediadb/list 字节上限（批C 优化6）：此前只有 64 条条数上限，
@@ -486,6 +495,36 @@ def _invalidate_mediadb_list_cache() -> None:
     _invalidate_mediadb_sum_cache()
 
 
+async def _build_mediadb_cards_singleflight(request, viewer: dict,
+                                            key: tuple) -> dict:
+    """同键并发构造合并为一次（Issue #31 双开闪退）。
+
+    首个请求起飞构造并回填缓存；并发同键请求 shield 等同一
+    任务（任一客户端断开不取消构造），各自拿隔离拷贝，合并
+    步骤改卡不互相污染。构造失败原样抛出给全部等待者，
+    不缓存错误，下次请求可重试。"""
+    task = _MEDIADB_BUILD_INFLIGHT.get(key)
+    if task is None:
+        async def _build():
+            # 不同账号双开也串行构造限峰（单次预算 0.8s，
+            # 排队最长约一个预算，不翻倍打海报/预暖）。
+            global _MEDIADB_BUILD_SEM
+            loop = asyncio.get_running_loop()
+            if _MEDIADB_BUILD_SEM is None \
+                    or _MEDIADB_BUILD_SEM[0] is not loop:
+                _MEDIADB_BUILD_SEM = (loop, asyncio.Semaphore(1))
+            async with _MEDIADB_BUILD_SEM[1]:
+                built = await _app_name(
+                    "_build_mediadb_virtual_cards")(request, viewer)
+            _mediadb_list_cache_put(key, built)
+            return built
+        task = asyncio.ensure_future(_build())
+        _MEDIADB_BUILD_INFLIGHT[key] = task
+        task.add_done_callback(
+            lambda _t, k=key: _MEDIADB_BUILD_INFLIGHT.pop(k, None))
+    return _copy_mediadb_built(await asyncio.shield(task))
+
+
 def _schedule_mediadb_refresh(request, viewer: dict, key: tuple) -> bool:
     """SWR 后台刷新：同键单飞，构造成功回填缓存，失败保留旧值。
 
@@ -501,8 +540,7 @@ def _schedule_mediadb_refresh(request, viewer: dict, key: tuple) -> bool:
 
     async def _refresh():
         try:
-            built = await _app_name("_build_mediadb_virtual_cards")(request, viewer)
-            _mediadb_list_cache_put(key, built)
+            await _build_mediadb_cards_singleflight(request, viewer, key)
             _MEDIADB_REFRESH_FAIL.pop(key, None)
         except (RuntimeError, ValueError, KeyError, TypeError, OSError):
             _MEDIADB_REFRESH_FAIL[key] = time.monotonic()
@@ -633,12 +671,11 @@ def _sync_card_posters_batch(jobs: list) -> list:
 
     jobs 为 (卡片, 源行, 分类或 None)；分类非空走
     standalone_cat_posters，None 且 dblib 走 dblib.posters，
-    zhibo 走 _zhibo_briefs（整批只取一次）。返回与 jobs 同序的
+    返回与 jobs 同序的
     原始海报引用列表（inj._poster 由调用方在 loop 内统一过）。
     单卡失败只空它自己（此前一卡抛错整页构造失败回退上游）。
     """
     out: list[list] = []
-    zhibo_ps = None
     for _card, src, cat in jobs:
         try:
             if cat is not None:
@@ -651,11 +688,8 @@ def _sync_card_posters_batch(jobs: list) -> list:
                 import sourcepool as _pool
                 _items, _n = _pool.cat_lib_window(src, 0, 8)
                 out.append([t.poster for t in _items if t.poster])
-            else:  # zhibo 混合卡
-                if zhibo_ps is None:
-                    zhibo_ps = [b["poster"] for b in _zhibo_briefs()
-                                if b.get("poster")][:8]
-                out.append(list(zhibo_ps))
+            else:
+                out.append([])
         except (AttributeError, TypeError, ValueError, KeyError,
                 OSError, RuntimeError, ImportError):
             _log.debug("mediadb sync card poster batch failed: %s/%s",
@@ -702,7 +736,7 @@ async def _build_mediadb_virtual_cards(request: Request, viewer: dict) -> dict:
     """构造虚拟库卡片（不含官方本地库）：并行海报 + ACL 过滤 +
     自定义排序 + 置顶分组。返回可直接进短缓存的结构。
 
-    卡片顺序/置顶/ACL/红果计数/ai_adult 自愈/直播库注入与原串行
+    卡片顺序/置顶/ACL/红果计数/ai_adult 自愈与原串行
     实现一致，只改海报获取的并发与预算、榜单刷新移出请求路径。
     """
     poster_jobs: list[tuple[dict, object, str]] = []
@@ -724,7 +758,7 @@ async def _build_mediadb_virtual_cards_inner(request: Request, viewer: dict,
     # 按分类建库计划（默认关恒空）：{sid: [cat]}，超上限源回退混合卡。
     cat_plan, _cat_dropped = _standalone_libs.standalone_cat_plan(standalone)
     inserts: list[dict] = []
-    # 脚本/dblib 分类卡与 dblib/zhibo 混合卡的同步海报：先收集
+    # 脚本/dblib 分类卡与 dblib 混合卡的同步海报：先收集
     # 占位卡，整批一次 to_thread 填充（见 _run_sync_card_poster_jobs）。
     sync_poster_jobs: list = []
 
@@ -816,7 +850,7 @@ async def _build_mediadb_virtual_cards_inner(request: Request, viewer: dict,
                         cat, scope=scope, limit=8, deadline=deadline),
                         f"mediadb-card-poster:standalone-cat:{scope}:{cat}"))
             continue
-        if str(s.get("kind") or "") in ("dblib", "zhibo"):
+        if str(s.get("kind") or "") == "dblib":
             card = _card(standalone_lib_guid(scope), standalone_lib_name(s),
                          "Mix")
             sync_poster_jobs.append((card, s, None))
@@ -956,15 +990,116 @@ async def _build_mediadb_virtual_cards_inner(request: Request, viewer: dict,
             "anchor": vlibsmod.lib_anchor(), "inserted": len(inserts)}
 
 
+
+# mediadb/list 官方上游段预算与陈旧缓存（修 bug「mediadb/list
+# 间歇 8 秒超时」）：此前先无预算透传官方（上游 client 超时
+# 120s），官方忙/冷时整接口挂住，客户端 8s 连接超时连发重试
+# 放大拥塞；虚拟库段本已有短缓存/SWR/单飞。现官方段同账号
+# 单飞 + 3s 预算，超时先回上次成功本地库列表（陈旧 ≤300s）
+# + 虚拟库，后台上游任务继续跑完回填缓存；无陈旧则只回
+# 虚拟库（既有官方失败兜底口径）。未知身份不缓存不单飞，
+# 防识别失败时跨账号串本地库列表。
+_MEDIADB_UPSTREAM_BUDGET_S = 3.0
+_MEDIADB_UPSTREAM_STALE_S = 300.0
+_MEDIADB_UPSTREAM_CACHE: dict[tuple, tuple[float, dict]] = {}
+_MEDIADB_UPSTREAM_INFLIGHT: dict[tuple, asyncio.Task] = {}
+_mediadb_diag = {"upstream_ok": 0, "upstream_timeout": 0,
+                 "upstream_stale_hit": 0, "upstream_singleflight_join": 0,
+                 "upstream_last_ms": 0, "upstream_max_ms": 0}
+
+
+def mediadb_diag() -> dict:
+    """mediadb/list 上游段诊断（脱敏计数/耗时，无账号信息）。"""
+    return {**_mediadb_diag,
+            "upstream_budget_s": _MEDIADB_UPSTREAM_BUDGET_S,
+            "upstream_cached_scopes": len(_MEDIADB_UPSTREAM_CACHE)}
+
+
+def _mediadb_scope(viewer: dict) -> tuple | None:
+    guid = str((viewer or {}).get("guid") or "")
+    if (viewer or {}).get("known") and guid:
+        return ("known", guid, bool(viewer.get("is_admin")))
+    return None
+
+
+async def _mediadb_upstream_payload(request, viewer: dict):
+    """取官方 mediadb/list payload（预算/单飞/陈旧缓存见上）。
+
+    返回 payload dict 或 None（官方失败且无陈旧，调用方走
+    虚拟库兜底）。"""
+    scope = _mediadb_scope(viewer)
+
+    async def _fetch():
+        started = time.monotonic()
+        upstream = await forward_upstream(request)
+        payload = await _json_from_upstream(upstream)
+        ms = int((time.monotonic() - started) * 1000)
+        _mediadb_diag["upstream_last_ms"] = ms
+        _mediadb_diag["upstream_max_ms"] = max(
+            _mediadb_diag["upstream_max_ms"], ms)
+        if isinstance(payload, dict) and payload.get("code") == 0 \
+                and isinstance(payload.get("data"), list):
+            _mediadb_diag["upstream_ok"] += 1
+            if scope is not None:
+                if len(_MEDIADB_UPSTREAM_CACHE) > 64:
+                    _MEDIADB_UPSTREAM_CACHE.clear()
+                _MEDIADB_UPSTREAM_CACHE[scope] = (
+                    time.monotonic(), copy.deepcopy(payload))
+        return payload
+
+    if scope is None:
+        try:
+            return await asyncio.wait_for(
+                _fetch(), timeout=_MEDIADB_UPSTREAM_BUDGET_S)
+        except asyncio.TimeoutError:
+            _mediadb_diag["upstream_timeout"] += 1
+            return None
+    task = _MEDIADB_UPSTREAM_INFLIGHT.get(scope)
+    if task is None:
+        task = asyncio.ensure_future(_fetch())
+        _MEDIADB_UPSTREAM_INFLIGHT[scope] = task
+        task.add_done_callback(
+            lambda _t, k=scope: _MEDIADB_UPSTREAM_INFLIGHT.pop(k, None))
+    else:
+        _mediadb_diag["upstream_singleflight_join"] += 1
+    try:
+        return await asyncio.wait_for(
+            asyncio.shield(task), timeout=_MEDIADB_UPSTREAM_BUDGET_S)
+    except asyncio.TimeoutError:
+        _mediadb_diag["upstream_timeout"] += 1
+        hit = _MEDIADB_UPSTREAM_CACHE.get(scope)
+        if hit is not None and \
+                time.monotonic() - hit[0] < _MEDIADB_UPSTREAM_STALE_S:
+            _mediadb_diag["upstream_stale_hit"] += 1
+            _log.warning(
+                "mediadb/list upstream over %.1fs budget, "
+                "serving stale local libs age=%.0fs",
+                _MEDIADB_UPSTREAM_BUDGET_S,
+                time.monotonic() - hit[0])
+            return copy.deepcopy(hit[1])
+        _log.warning(
+            "mediadb/list upstream over %.1fs budget, no stale cache",
+            _MEDIADB_UPSTREAM_BUDGET_S)
+        return None
+    except Exception:
+        _log.debug("mediadb upstream fetch failed", exc_info=True)
+        hit = _MEDIADB_UPSTREAM_CACHE.get(scope)
+        if hit is not None and \
+                time.monotonic() - hit[0] < _MEDIADB_UPSTREAM_STALE_S:
+            _mediadb_diag["upstream_stale_hit"] += 1
+            return copy.deepcopy(hit[1])
+        return None
+
 async def mediadb_list_impl(request: Request):
-    upstream = await forward_upstream(request)
     # 热门四库与海量四库各有独立开关；两类都关时才完全不注入（单源独立库
     # 仍应展示，故这里只判断“聚合四库”开关）。
     if not any_virtual_lib_enabled():
-        return upstream
+        return await forward_upstream(request)
     # 当前账号（用于按账号显隐；识别失败按默认开关处理，管理员始终可见）
     viewer = fnusersmod.resolve(request)
-    payload = await _json_from_upstream(upstream)
+    # 官方段带预算/单飞/陈旧缓存（见 _mediadb_upstream_payload），
+    # 不再无预算等官方 120s 超时拖住整接口。
+    payload = await _mediadb_upstream_payload(request, viewer)
     dbs = payload.get("data") if payload else None
     vlib_guids = _all_virtual_lib_guids()
     # 官方该接口偶发鉴权/抖动失败（TV 端会整体“加载失败”）。只要拿到过有效列表，
@@ -978,13 +1113,12 @@ async def mediadb_list_impl(request: Request):
                 or _can_open_lib_or_cat(request, d.get("guid"))]
         if len(kept) != len(dbs):
             payload["data"] = kept
-            return JSONResponse(payload)
-        return upstream
+        return JSONResponse(payload)
     if not isinstance(dbs, list):
         if not (payload and payload.get("code") == 0):
             dbs = []  # 官方失败：以我们的虚拟库兜底
         else:
-            return upstream
+            return JSONResponse(payload)
     try:
         # 短缓存只缓存虚拟库构造结果（按账号 scope 分键），官方本地库
         # 列表每请求新鲜合并，官方个人数据不进缓存、不会串号。
@@ -997,9 +1131,10 @@ async def mediadb_list_impl(request: Request):
             if built is not None:
                 _schedule_mediadb_refresh(request, viewer, cache_key)
             else:
-                built = await _app_name("_build_mediadb_virtual_cards")(request, viewer)
-                # 构造成功才入缓存：异常走下方兜底返回上游，错误不缓存。
-                _mediadb_list_cache_put(cache_key, built)
+                # 冷缓存单飞：双开同键只构造一次（Issue #31），
+                # 构造成功才入缓存，异常走下方兜底、错误不缓存。
+                built = await _build_mediadb_cards_singleflight(
+                    request, viewer, cache_key)
         pinned, rest = built["pinned"], built["rest"]
         placement = built["placement"]
         # 置顶与相对本地库的位置：front=之前；back=之后；after=插到指定本地库之后。
@@ -1042,7 +1177,9 @@ async def mediadb_list_impl(request: Request):
     except Exception as exc:
         _log.warning("inject virtual mediadb failed: client=%s err=%s",
                      _client_of(request).kind, exc)
-        return upstream
+        if isinstance(payload, dict):
+            return JSONResponse(payload)
+        return JSONResponse({"code": 0, "msg": "", "data": []})
 
 
 async def mdb_detail_impl(guid: str, request: Request):
@@ -1053,6 +1190,11 @@ async def mdb_detail_impl(guid: str, request: Request):
     """
     # —— 媒体库可见权限 ——：无权看到的库按不存在处理，直接回 -6，不暴露该库存在。
     # T4 选片库也在虚拟库集合里，同样受限。分类库按父独立库判定。
+    if guid in catalogmod.REMOVED_CATALOG_GUIDS or guid in {
+            standalone_lib_guid(s) for s in
+            ("zhibo", "drpy-huya", "drpy-douyu")}:
+        return JSONResponse({"code": -6, "msg": "此媒体库不存在",
+                             "data": None})
     if not _can_open_lib_or_cat(request, guid):
         return JSONResponse({"code": -6, "msg": "此媒体库不存在", "data": None})
 
@@ -1175,20 +1317,6 @@ async def mdb_detail_impl(guid: str, request: Request):
                 "auto_scrap_subtitle": 0, "include_adult": False,
                 "subtitle_lan": "zh-CN",
                 "poster": posters[0] if posters else "",
-                "poster_type": 0, "posters": posters, "view_type": 0,
-                "last_update_time": 0, "sort_num": 0,
-                "auto_progress_thumb": 0, "skip_filesize": 0,
-                "prefer_local_nfo": 0, "refresh_disabled": True,
-            }
-            return JSONResponse({"code": 0, "msg": "", "data": payload})
-        if str(src.get("kind") or "") == "zhibo":
-            posters = [inj._poster(b["poster"]) for b in await asyncio.to_thread(_zhibo_briefs)
-                       if b.get("poster")][:8]
-            payload = {
-                "guid": guid, "name": standalone_lib_name(src),
-                "category": "Mix", "dir_list": [], "lan": "zh-CN",
-                "auto_scrap_subtitle": 0, "include_adult": False,
-                "subtitle_lan": "zh-CN", "poster": posters[0] if posters else "",
                 "poster_type": 0, "posters": posters, "view_type": 0,
                 "last_update_time": 0, "sort_num": 0,
                 "auto_progress_thumb": 0, "skip_filesize": 0,
@@ -1377,10 +1505,6 @@ def _sum_counts_sync(standalone, charts_on, catalog_on, welfare_on,
         if str(s.get("kind") or "") == "dblib":
             import dblib as _dblib
             _add(standalone_lib_guid(scope), _dblib.count(s), key)
-            continue
-        if str(s.get("kind") or "") == "zhibo":
-            import zhibo as _zb
-            _add(standalone_lib_guid(scope), _zb.total(), key)
             continue
         if str(s.get("kind") or "") == "poolcat":
             import sourcepool as _pool

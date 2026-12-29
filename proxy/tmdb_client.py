@@ -51,15 +51,28 @@ async def lookup(title, year=None, kind='movie', *, api_key='', language='zh-CN'
                 r.raise_for_status(); rows=(r.json() or {}).get('results') or []
             # 标题相似度校验防错配：取第一条不校验时中文描述性
             # 标题会配到毫不相干的片。低于阈值视为无匹配。
-            scored=[(_title_score(title,r),r) for r in rows if isinstance(r,dict)]
+            def _conf(r):
+                # 匹配置信度：标题归一相似度为主，年份差惩罚防同名错图；
+                # 年份差>1 且标题非全等直接淘汰。
+                s=_title_score(title,r)
+                if year:
+                    rd=str(r.get('release_date') or r.get('first_air_date') or '')
+                    ry=int(rd[:4]) if rd[:4].isdigit() else 0
+                    if ry:
+                        diff=abs(ry-int(year))
+                        if diff>1 and s<1.0: return 0.0
+                        s-=0.15*diff
+                return s
+            scored=[(_conf(r),r) for r in rows if isinstance(r,dict)]
             scored=[x for x in scored if x[0]>=0.55]
-            best=max(scored,key=lambda x:x[0])[1] if scored else None
+            best_score,best=max(scored,key=lambda x:x[0]) if scored else (0.0,None)
             if not best: _CACHE[key]=(time.time(),None,_FAIL_TTL); return None
             data={'tmdb_id':best.get('id'),'original_title':best.get('original_title') or best.get('original_name'),
                   'original_language':best.get('original_language'),'overview':best.get('overview') or '',
                   'poster':image_url(best.get('poster_path')),'backdrop':image_url(best.get('backdrop_path')),
                   'vote_average':best.get('vote_average') or 0,'vote_count':best.get('vote_count') or 0,
-                  'release_date':best.get('release_date') or best.get('first_air_date') or ''}
+                  'release_date':best.get('release_date') or best.get('first_air_date') or '',
+                  'confidence':round(float(best_score),3)}
             _CACHE[key]=(time.time(),data,0); _CACHE.move_to_end(key)
             while len(_CACHE)>1000: _CACHE.popitem(last=False)
             return data

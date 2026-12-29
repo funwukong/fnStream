@@ -600,7 +600,13 @@ async def _serve_online_poster(tok_path: str, request: Request) -> Response:
         import poster_proxy as _pp_neg
         # 多候选依次试：主图负缓存/抓取失败不直接占位，试同名
         # 他源图/台标兜底候选，任一成功即出图并回填主 key 缓存。
+        # 修 bug「海报全超时-多候选串行预算叠加」：主图+3候选各有
+        # 3s 预算串行叠到 12s 级，客户端判超时。候选总墙钟封顶
+        # 3.5s，超限直接占位+后台回填，不再逐个等满。
+        _cand_deadline = time.monotonic() + 3.5
         for cand_url in [u] + [c for c in poster_cands if c != u]:
+            if time.monotonic() > _cand_deadline:
+                break
             if cand_url == u:
                 cand_clean, cand_extra = u, _poster_extra
             else:

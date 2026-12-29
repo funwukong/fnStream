@@ -195,14 +195,6 @@ def test_poster_redirect_to_private_rejected(monkeypatch, tmp_path):
     assert hit is None and reason == "fetch_fail"
 
 
-def test_logo_prewarm_private_skipped():
-    calls = []
-    stats = poster_proxy.prewarm_posters(
-        ["http://127.0.0.1/logo.png"],
-        fetcher=lambda url, headers: calls.append(url))
-    assert calls == [] and stats["skipped"] == 1
-
-
 def test_seg_url_private_placeholder(monkeypatch):
     import play_proxy
     out = play_proxy._seg_url("mg1", "http://192.168.1.5/seg0.ts")
@@ -302,8 +294,6 @@ def test_reset_subscriptions_sync_purges_deleted_briefs(monkeypatch):
         reset_all_plugins=lambda: {"plugins_cleared": 1}))
     monkeypatch.setitem(sys.modules, "guoapp", types.SimpleNamespace(
         reset_catalog=lambda: {"catalog_cleared": True}))
-    monkeypatch.setitem(sys.modules, "zhibo", types.SimpleNamespace(
-        reset_subscriptions=lambda: {"files_cleared": 1}))
     monkeypatch.setitem(sys.modules, "subscriptions",
                         types.SimpleNamespace(
                             reset_all=lambda: {"subscriptions_cleared": 1}))
@@ -312,7 +302,7 @@ def test_reset_subscriptions_sync_purges_deleted_briefs(monkeypatch):
     detail = admin_config._reset_subscriptions_sync(FakeConfig())
     assert detail["sources_removed"] == 2
     assert detail["store_briefs_removed"] == 7
-    # 被删源 + 直播频道 brief；保留的内置/.db 不清
+    # 被删源 + 存量直播频道 brief；保留的内置/.db 不清
     assert purged["ids"] == {"custom1", "idj-k1", "zhibo"}
     assert detail["dblib_kept"] == 1
 

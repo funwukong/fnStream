@@ -144,7 +144,6 @@ def test_catalog_probe_uninstalled_persisted(monkeypatch, tmp_path):
     saved = guoapp.catalog_health()
     assert saved["a"]["ok"] is True and saved["b"]["reason"] == "403 拦截"
     # status 未装行带检测结果
-    monkeypatch.setattr(guoapp, "sync_live_source", lambda: {})
     monkeypatch.setattr(idj, "health_snapshot", lambda: {})
     mods = {m["id"]: m for m in guoapp.status()["modules"]}
     assert mods["a"]["health"]["ok"] is True
@@ -215,7 +214,6 @@ def test_sub_bulk_actions(monkeypatch):
     import admin_idj
     monkeypatch.setattr(admin_idj, "_forget_deleted_idj_sources",
                         lambda keys: calls.append(("forget", tuple(keys))))
-    monkeypatch.setattr(admin_idj, "_sync_guoapp_live_source", lambda: None)
     import app as appmod
     monkeypatch.setattr(appmod, "_schedule_routes_refresh", lambda: None)
 

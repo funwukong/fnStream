@@ -168,7 +168,7 @@ async def _stream_list_impl(guid: str, request: Request):
         sl["video_streams"][0]["bps"] = quals[0]["bitrate"]
         sl["qualities"] = quals
         sl["cloud_storage_info"] = None
-    # 真实时长（resume3-duration）：直播固定地址不探测（duration 保持 0）；
+    # 真实时长（resume3-duration）：
     # 修 bug「播放菜单为时长同步等2秒」：只读已缓存时长（CMS/集记录/
     # _PLAYLIST_CACHE），未命中立即回 0，绝不在菜单关键路径等 playlist
     # 单飞任务；后台预热（函数末尾 _warm_playlist）抓到清单后由
@@ -1380,13 +1380,9 @@ async def media_range(mg: str, request: Request):
         return await forward_upstream_streaming(request)
     if target.get("t4"):
         return await t4_range(mg, request)
-    # zhibo 直连：原始线路 URL 直接 302 给客户端，不经转发/重写。
     if target.get("zhibo"):
-        import zhibo as _zb
-        _raw = _zb.direct_play_url(target)
-        if _raw:
-            return RedirectResponse(_raw, status_code=302,
-                                    headers={"Cache-Control": "no-store"})
+        return Response("电视直播模块已移除", status_code=410,
+                        headers={"Cache-Control": "no-store"})
     # .db 直连播放：动态判定（源行开关）或 brief 烘焙标记命中，
     # 原地址直接 302 给客户端，不经代理转发/重写（仅 http(s)）。
     if _apply_dblib_direct(target) and str(
@@ -1515,6 +1511,9 @@ async def play_play(request: Request):
     if not base_target:
         _log_play_miss("play/play", mg, "media_unresolved")
         return await forward_upstream(request)
+    if base_target.get("zhibo"):
+        return JSONResponse({"code": -1, "msg": "电视直播模块已移除",
+                             "data": None}, status_code=410)
     if base_target.get("t4"):
         try:
             target = _t4_selected_target(mg, base_target, body, request)
@@ -1628,11 +1627,6 @@ async def play_play(request: Request):
                                     "index": target["index"]})
     else:
         q = urllib.parse.urlencode({"line": target["line"], "index": target["index"]})
-    # zhibo 直连：播放地址直接给原始线路 URL，不经转发/重写、不预热。
-    _zhibo_raw = ""
-    if target.get("zhibo"):
-        import zhibo as _zb
-        _zhibo_raw = _zb.direct_play_url(target)
     # .db 直连播放：原始 m3u8/mp4 直给客户端，绕过 preset/HLS
     # 代理/去广告/竞速/占位，也不预热；iOS 转封装同样不介入；
     # 动态判定或烘焙标记均认，仅 http(s) 原地址。
@@ -1643,10 +1637,6 @@ async def play_play(request: Request):
     if _dblib_raw:
         play_link = _dblib_raw
         wrapper = "HLS" if re.search(r"\.m3u8(\?|$)", _dblib_raw, re.I) \
-            else "MP4"
-    elif _zhibo_raw:
-        play_link = _zhibo_raw
-        wrapper = "HLS" if re.search(r"\.m3u8(\?|$)", _zhibo_raw, re.I) \
             else "MP4"
     elif is_hls:
         play_link = f"{ONLINE_PREFIX}/{mg}/preset.m3u8?{q}"
@@ -2020,7 +2010,7 @@ async def play_record(request: Request):
         _ep = store.get_episode(ig) or {}
         _brief = store.get_title_by_guid(_ep.get("online_guid", ""))
     if _brief is not None and (_brief.get("locator") or {}).get("kind") == "zhibo":
-        # 直播不记续播进度、不进继续观看；本地吞掉不上报官方库。
+        # 存量直播不记续播进度、不进继续观看；本地吞掉不上报官方库。
         return JSONResponse({"code": 0, "msg": "", "data": True})
     if ig and (store.get_title_by_guid(ig) or store.get_episode(ig)
                or chart_cache.is_chart_guid(ig)):
@@ -2358,17 +2348,12 @@ def _apply_dblib_direct(target: dict | None) -> bool:
 
 
 def _pick_episode(mg: str, request: Request) -> dict | None:
-    """选集目标 + 直播全局 UA 注入（线路自带 UA 不覆盖）。
-
-    providers 已按「线路 > 全局」注入 headers；这里再补一层
-    当前全局设置，覆盖改 UA 后未刷新的收藏/历史 brief。
-    """
+    """选集目标；存量直播目标一律拒绝（模块已切除）。"""
     target = _pick_episode_inner(mg, request)
+    if target is not None and target.get("zhibo"):
+        return None
     if target is not None:
         _apply_dblib_direct(target)
-    if target is not None and target.get("zhibo"):
-        import zhibo as _zb
-        return _zb.inject_global_ua(target)
     return target
 
 

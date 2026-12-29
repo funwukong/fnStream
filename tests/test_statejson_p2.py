@@ -219,7 +219,7 @@ def test_no_state_writer_bypasses_atomic_layer():
     migrated = ["adfilter", "catalog_routes", "chartbind", "charts", "drpy",
                 "follow", "guoapp", "healthcheck", "hgdj", "hongguo_engine",
                 "hot", "idj", "skip_marks", "subscriptions", "t4_browser",
-                "updater", "xlib", "zhibo", "pan", "panali", "panuc",
+                "updater", "xlib", "pan", "panali", "panuc",
                 "catvod", "catalog_dense"]
     pat = re.compile(r"\.with_suffix\(\"[^\\\"]*\.tmp\"\)|\+ \"\.tmp\"")
     offenders = []

@@ -38,12 +38,15 @@ def test_explicit_type_boundaries():
     cases = {
         "热门短剧": "shortdrama", "美剧": "overseas", "动漫": "anime",
         "综艺": "variety", "纪录片": "documentary", "4K电影": "uhd",
-        "AI漫剧": "ai_comic", "体育": "sports", "直播": "live",
+        "AI漫剧": "ai_comic", "体育": "sports",
         "少儿": "kids", "京剧": "opera", "音乐": "music", "TED": "ted",
     }
     for type_name, expected in cases.items():
         assert catalog.classify(type_name) == expected
         assert libfilter.catalog_cat_for_type(type_name) == expected
+    # 直播已切除：classify 不建路由，libfilter 返回切除标记。
+    assert catalog.classify("直播") is None
+    assert libfilter.catalog_cat_for_type("直播") == "live"
 
 
 def test_shortdrama_parent_is_inherited_by_leaf():

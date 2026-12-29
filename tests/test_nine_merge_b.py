@@ -130,7 +130,6 @@ def test_reset_subscriptions_keeps_token_acl_tmdb_dblib(
         monkeypatch, tmp_path):
     import admin_config
     import subscriptions as subs
-    import zhibo
     from config import config as cfg
 
     idj = _isolate_idj(monkeypatch, tmp_path)
@@ -175,16 +174,15 @@ def test_reset_subscriptions_keeps_token_acl_tmdb_dblib(
     assert after["admin_token"] == "keep-me-token"
     assert after["lib_acl"] == {"user1": ["__online__"]}
     assert after["tmdb_api_key"] == "keep-tmdb"
-    assert after["zhibo_subscriptions"] == []
+    assert "zhibo_subscriptions" not in after
     ids = [s["id"] for s in after["sources"]]
     assert "custom1" not in ids and "idj-k1" not in ids
     # .db 独立库默认保留（源行原样恢复）
     assert "dblib-abc" in ids
     assert detail["dblib_kept"] == 1
-    # 用户独立库标记清掉（内置直播源 standalone 是初始状态除外，
-    # .db 保留行除外）
+    # 用户独立库标记清掉（.db 保留行除外）
     assert [s["id"] for s in after["sources"]
-            if s.get("standalone") and s.get("kind") not in ("zhibo", "dblib")
+            if s.get("standalone") and s.get("kind") != "dblib"
             ] == []
     # CMS 注册表已清：后台刷新不再把源自动导回来
     assert detail["cms_subscriptions"] == {"subscriptions_cleared": 2}
@@ -198,7 +196,7 @@ def test_reset_subscriptions_keeps_token_acl_tmdb_dblib(
     res = asyncio.run(subs.refresh_due(
         _refresh, now=time.time() + 2 * 86400))
     assert res["total"] == 0 and called == []
-    # 直播落盘已清、去广告保留
+    # 遗留直播落盘已清、去广告保留
     assert not list((tmp_path / "state").glob("zhibo_*.json"))
     assert ad_rules.read_text(encoding="utf-8") == '{"keep": true}'
     assert detail["zhibo"]["files_cleared"]

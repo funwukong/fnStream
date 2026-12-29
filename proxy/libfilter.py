@@ -65,9 +65,9 @@
 5. 其余扩展分类库（uhd/shortdrama/overseas/ai_comic/ted/adult）
    **不从类型名推断**（类型名→扩展分类没有可靠规则，
    强行推断会错放），改走 ``catalog_route`` 路由门（见规则 3）。
-   例外是体育/直播/少儿/戏曲/音乐五类：``catalog.classify()``
+   例外是体育/少儿/戏曲/音乐四类：``catalog.classify()``
    有明确的关键词表（_SPORTS_KW 等），``catalog_cat_for_type``
-   按同一口径从类型名推断，与 classify 的判定顺序一致（新五类
+   按同一口径从类型名推断，与 classify 的判定顺序一致（新四类
    先于 anime/variety/documentary）。
    另：类型名含“纪录片”此前被 ``_MOVIE_CAT_WORDS`` 命中归入
    ``catalog:movie``，现 ``catalog_cat_for_type`` 先判纪录片词，
@@ -110,7 +110,7 @@ _MOVIE_CAT_WORDS = ("电影", "影片", "剧情片", "动作片", "喜剧片", "
                     "科幻片", "恐怖片", "动画电影")
 _DOC_WORDS = ("纪录片", "纪录", "纪实")
 
-# cat-wiring 新增五类（与 catalog.py 的 _SPORTS_KW / _LIVE_KW / _KIDS_KW /
+# cat-wiring 新增四类（与 catalog.py 的 _SPORTS_KW / _KIDS_KW /
 # _OPERA_KW / _MUSIC_KW 同源，改动须同步；tests/test_catalog_wiring.py
 # 对一组探针类型名断言 catalog_cat_for_type 与 catalog.classify() 一致）。
 # 音乐用小写匹配（"MV"/"mv" 都认），与 classify 的 nl 写法一致。
@@ -130,7 +130,7 @@ _KNOWN_CATALOG_CATS = frozenset((
     "movie", "tv", "anime", "variety", "documentary", "uhd",
     "shortdrama", "overseas", "ai_comic", "ted", "adult", "ai_adult",
     "jp_adult", "domestic", "europe_adult",
-    "sports", "live", "kids", "opera", "music"))
+    "sports", "kids", "opera", "music"))
 
 # 福利 cat：归属上是否决门而非并集门（见 brief_lib_keys）。
 _WELFARE_CATS = frozenset((
@@ -139,16 +139,17 @@ _WELFARE_CATS = frozenset((
 
 def catalog_cat_for_type(type_name: str) -> str:
     """类型名 → 聚合分类库 cat（movie/tv/anime/variety/documentary /
-    sports/live/kids/opera/music 之一）。
+    sports/kids/opera/music 之一；直播类型返回 "live" 仅作切除判定，
+    不对应任何库）。
 
     与 inject.hot_category 同规则，仅两处有意分歧：类型名含“纪录片”
     归 documentary 而非 movie（hot_category 的四分类里没有纪录片库，
     仍归 movie；搜索过滤侧有 catalog:documentary 这张库）；体育/
-    直播/少儿/戏曲/音乐五类按 catalog.classify() 的关键词口径归入
-    新分类库（hot_category 里没有这五张库，仍按四分类回退）。
-    顺序与 classify() 一致：新五类先于 anime/variety/documentary
-    判定（“音乐纪录片”归 music、“少儿动画”归 kids、“电视直播”归
-    live，不被后者吸走）；其余扩展分类（uhd/shortdrama/overseas/
+    少儿/戏曲/音乐四类按 catalog.classify() 的关键词口径归入
+    新分类库（hot_category 里没有这四张库，仍按四分类回退）。
+    顺序与 classify() 一致：新四类先于 anime/variety/documentary
+    判定（“音乐纪录片”归 music、“少儿动画”归 kids，不被后者吸走）；
+    直播类型先判 "live" 作切除标记，不进任何库；其余扩展分类（uhd/shortdrama/overseas/
     ai_comic/ted/adult）仍不从类型名推断，走 catalog_route。
     """
     typ = (type_name or "").strip()
@@ -195,9 +196,14 @@ def brief_lib_keys(brief: dict) -> set[str]:
         sid = str(locator.get("source_id") or "")
         return {f"standalone:{sid}"} if sid else set()
     if isinstance(locator, dict) and locator.get("kind") == "zhibo":
-        # 直播频道与影视库隔离：唯一归属独立「直播频道」库，
-        # 不因 type_name="直播" 泄漏进 catalog:live 分类库。
-        return {"standalone:zhibo"}
+        # 电视直播模块已切除：存量频道 brief 无归属，搜索/详情隐藏。
+        return set()
+    if str(brief.get("catalog_cat") or "") == "live" or str(
+            (brief.get("catalog_route") or {}).get("cat")
+            if isinstance(brief.get("catalog_route"), dict) else "") == "live":
+        return set()  # 存量直播分类路由已切除
+    if any(w in str(brief.get("type_name") or "") for w in _LIVE_WORDS):
+        return set()  # 直播类型标题不进任何影视库
 
     # 来源分类路由门（P0-6）：cat 有效即另加一张分类库；缺失/非法/为空
     # 时 route_cat 为 ""，只走类型名映射（旧缓存回退现有行为）。
@@ -229,7 +235,7 @@ def brief_lib_keys(brief: dict) -> set[str]:
     except Exception:
         explicit_welfare = False
     normal_type_cats = {"movie", "tv", "anime", "variety", "documentary",
-                       "sports", "live", "kids", "opera", "music",
+                       "sports", "kids", "opera", "music",
                        "shortdrama", "overseas", "ai_comic", "ted"}
     if (not explicit_welfare and explicit_type_cat in normal_type_cats
             and route_cat in {

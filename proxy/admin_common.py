@@ -97,6 +97,13 @@ async def _require_admin_write(request: Request):
     其余方法须带有效管理令牌。"""
     if request.url.path == "/v/api/ext/admin/login":
         return None
+    if request.method == "POST" and request.url.path in (
+            "/v/api/ext/device/pair", "/v/api/ext/device/tmdb"):
+        # tmdb 补全：设备令牌鉴权在中间件+端点内完成，
+        # 不用管理令牌（安卓不保存管理令牌）。
+        # 设备配对换令牌：无管理令牌，凭管理员生成的配对码 +
+        # 错码限频守门（device_pairing）；仅此确切路径/方法放行。
+        return None
     if request.url.path == "/v/api/ext/admin/token/display":
         # 显示安装生成的随机令牌：端点内校验未被修改过才返回。
         return None
@@ -222,12 +229,3 @@ def clean_source_tags(raw, known: set) -> dict:
             out[sid_s] = cleaned
     return out
 
-
-def _sync_guoapp_live_source() -> None:
-    """存量已装 guoapp zhibo 补登记直播托管订阅；公开构建无此模块时跳过。"""
-    try:
-        import guoapp as _guo
-        _guo.sync_live_source()
-    except (ImportError, AttributeError, TypeError, ValueError,
-            OSError, RuntimeError):
-        _log.debug("guoapp zhibo live sync failed", exc_info=True)

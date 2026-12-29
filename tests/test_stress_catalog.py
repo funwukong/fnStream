@@ -287,4 +287,5 @@ def test_build_routes_tail_stress():
     assert len(movie) == n_src * 2
     # 独立源每类叶子齐全
     assert new_routes["s0:movie"]
-    assert leaf_counts["movie"] == n_src * (n_leaf // len(cats))
+    assert leaf_counts["movie"] == n_src * sum(
+        1 for j in range(n_leaf) if cats[j % len(cats)] == "movie")

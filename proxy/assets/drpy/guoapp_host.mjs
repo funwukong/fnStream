@@ -223,7 +223,7 @@ function preserveIntegers(text) {
 function makeHost(site) {
   // host.source 是模块 id 本身（dramaId=source:sid、chapterId=
   // source:sid:key，模块靠 split(":")[1] 还原 sid）；此前拼成
-  // guoapp:guoapp:<id> 多一层，zhibo 多线路/剧果分集校验全错位。
+  // guoapp:guoapp:<id> 多一层，多线路/剧果分集校验全错位。
   const source = String(site.guoapp_module_id
     || String(site.id || "module").replace(/^guoapp:/, ""));
   const host = {
@@ -489,7 +489,7 @@ function streamHeaders(media, variant) {
 function mapPlay(media) {
   if (!media || typeof media !== "object") return { streams: [] };
   // 主线路（media.url）必须排第一，variants 是备用线；此前有
-  // variants 时只取 variants，最优主线路被丢掉（zhibo 多线路中招）。
+  // variants 时只取 variants，最优主线路被丢掉（多线路中招）。
   const variants = [media].concat(
     Array.isArray(media.variants) ? media.variants : []);
   const streams = [];

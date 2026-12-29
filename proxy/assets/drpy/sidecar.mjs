@@ -247,7 +247,7 @@ async function asyncReq(url, obj = {}) {
       }
     }
     // drpy2 request() 语义：字符串 body 且未指定 Content-Type 时默认表单类型；
-    // 缺了它斗鱼搜索等接口不解析 body 参数（返回“搜索词为空”）。
+    // 缺了它部分搜索接口不解析 body 参数（返回“搜索词为空”）。
     if (body != null && body !== "" && method !== "GET" && method !== "HEAD"
       && !Object.keys(headers).some((k) => k.toLowerCase() === "content-type")) {
       headers["Content-Type"] = "application/x-www-form-urlencoded; charset=utf-8";
@@ -286,7 +286,7 @@ async function asyncReq(url, obj = {}) {
 function hostSyncReq(url, obj = {}) {
   const o = { ...(obj || {}) };
   // drpy2 request() 语义：字符串 body 且未指定 Content-Type 时默认表单类型
-  //（斗鱼搜索等接口靠它解析 body 参数，缺了返回“搜索词为空”）。
+  //（部分搜索接口靠它解析 body 参数，缺了返回“搜索词为空”）。
   const method = String(o.method || "GET").toUpperCase();
   const headers = { ...(o.headers || {}) };
   if (method !== "GET" && method !== "HEAD" && typeof o.body === "string" && o.body

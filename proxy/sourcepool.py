@@ -32,7 +32,7 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
-from urllib.parse import quote, urljoin
+from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
 import httpx
 
@@ -42,6 +42,16 @@ from fnlog import get_logger
 _log = get_logger("sourcepool")
 
 _LOCK = threading.RLock()
+_POOL_GENERATION = 0  # 分流代际：导入/切池/分流开关变化 +1，库卡缓存入键
+
+
+def pool_generation() -> int:
+    return _POOL_GENERATION
+
+
+def _bump_pool_generation() -> None:
+    global _POOL_GENERATION
+    _POOL_GENERATION += 1
 AUTO_DISABLE_FAILS = 20
 DEFAULT_PAGES = 3
 MAX_PAGES = 100            # 0=不限页的 NAS 预算封顶（防单源翻爆）
@@ -50,6 +60,10 @@ MAX_ITEMS_PER_SOURCE = 30000
 COLLECT_CONCURRENCY = 4     # 采集并行源数（串行 48 源要等几十分钟）
 COLLECT_SOURCE_BUDGET_S = 240.0  # 单源采集预算，超时跳过已采保留
 MAX_SNAPSHOT_BYTES = 300 * 1024 * 1024
+# 同步快照文件名：新名 fnstream_*，旧名 ainibox_* 兼容（存量地址/每日
+# 同步不失效；任一名 404 时自动换另一名同目录重试，成功后保存实际地址）
+SNAPSHOT_FILENAME = "fnstream_source_pool.db.gz"
+LEGACY_SNAPSHOT_FILENAME = "ainibox_source_pool.db.gz"
 EXPORT_MIN_SCORE = 60
 
 _AUDIO_KW = ("听书", "有声", "听you", "音频", "播客", "podcast", "小说")
@@ -66,7 +80,10 @@ CAT_LABELS = {"": "全部", "dy": "电影", "ds": "剧集", "dm": "动漫",
 # 隔离口径不变；听书（ts/audio）不分流。
 CAT_LIBS = {"dj": "源池·短剧", "ds": "源池·剧集", "dm": "源池·动漫",
             "dy": "源池·电影", "zy": "源池·综艺", "se": "源池·少儿",
-            "jl": "源池·纪录片", "adult": "源池·成人"}
+            "jl": "源池·纪录片", "other": "源池·其它",
+            "adult": "源池·成人"}
+# 可分流进现有虚拟库卡的分类（other 无对应虚拟库，只能独立库）
+CAT_MERGEABLE = ("dj", "ds", "dm", "dy", "zy", "se", "jl", "adult")
 POOLCAT_KIND = "poolcat"
 # 源池分类 -> 现有虚拟库卡（catalog 大类）：数据分流进现有卡，
 # 不再建「源池·分类」独立库卡（库卡太多，池田 2026-12-27 定）。
@@ -106,30 +123,194 @@ _DEFAULT_SETTINGS = {
     "export_min_score": EXPORT_MIN_SCORE,
     "export_token": "",
     "collect_pages": DEFAULT_PAGES,
-    "cat_libs_enabled": True,       # 聚合分类分流到现有虚拟库卡
+    "cat_libs_enabled": True,       # 旧全局分流开关（兼容存量，见 cat_merge）
+    "cat_standalone": [],           # 勾选作为独立库的分类
+    "cat_merge": list(CAT_MERGEABLE),  # 勾选分流到虚拟库的分类
     "last_snapshot_sync": 0,
     "last_auto_check": 0,
     "last_export_at": 0,
     "auto_disabled": [],            # [{id,name,at}] 一键恢复用
+    "snapshot_deleted_sources": [],  # 快照池已删源墓碑[{name,kind,api}]
+    # 纠错映射（借鉴 MoviePilot 识别纠错持久化）：人工改分类/合并/
+    # 拆分存 settings，换快照/再采集自动套用，不随快照换库丢失。
+    "type_cat_map": {},             # {typeName: cat} 整类纠错
+    "video_cat_map": {},            # {vid: cat} 单片纠错
+    "merge_map": {},                # {normTitle|year: {vid,title,year}}
+    "split_map": {},                # {源身份哈希: {vid,title,year,cat}}
+    # 线路优选规则（借鉴 MoviePilot 选种规则组）：只排源池详情
+    # 线路顺序并给解释分，不碰 HLS 竞速核心。
+    "line_rules": {"health": 60, "latency": 15, "avail": 10,
+                   "quality": 10, "fresh": 5},
 }
+# 可纠错到的分类（成人/听书隔离不靠纠错放宽，不在此列）
+CORRECTABLE_CATS = ("dy", "ds", "dm", "zy", "dj", "jl", "se", "other")
+_LINE_RULE_KEYS = ("health", "latency", "avail", "quality", "fresh")
 
 
 def settings() -> dict:
     raw = statejson.read_json(state_dir() / "settings.json",
                               default={}, want_dict=True) or {}
     out = dict(_DEFAULT_SETTINGS)
+    out["cat_standalone"] = []
+    out["cat_merge"] = list(CAT_MERGEABLE)
     out.update({k: v for k, v in raw.items() if k in _DEFAULT_SETTINGS})
     if out["active_pool"] not in ("local", "snapshot"):
         out["active_pool"] = "local"
+    # 存量兼容：旧版只有全局 cat_libs_enabled、无 cat_merge 时，
+    # 关=全部分类不分流，开=全部分流（与旧行为一致）。
+    if "cat_merge" not in raw and not raw.get("cat_libs_enabled", True):
+        out["cat_merge"] = []
+    out["cat_standalone"] = _clean_cats(out.get("cat_standalone"))
+    out["cat_merge"] = [c for c in _clean_cats(out.get("cat_merge"))
+                        if c in CAT_MERGEABLE]
+    out["cat_libs_enabled"] = bool(out["cat_merge"])
+    out["snapshot_deleted_sources"] = _clean_deleted_sources(
+        out.get("snapshot_deleted_sources"))
+    out["type_cat_map"] = _clean_cat_map(out.get("type_cat_map"), 500, allow_empty=True)
+    out["video_cat_map"] = _clean_cat_map(out.get("video_cat_map"), 2000)
+    out["merge_map"] = _clean_merge_map(out.get("merge_map"))
+    out["split_map"] = _clean_split_map(out.get("split_map"))
+    out["line_rules"] = _clean_line_rules(out.get("line_rules"))
     return out
+
+
+def _clean_cats(value) -> list:
+    if not isinstance(value, (list, tuple)):
+        return []
+    seen = []
+    for c in value:
+        c = str(c or "")
+        if c in CAT_LIBS and c not in seen:
+            seen.append(c)
+    return seen
+
+
+def _clean_deleted_sources(value) -> list:
+    if not isinstance(value, (list, tuple)):
+        return []
+    out, seen = [], set()
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        key = (str(item.get("name") or ""), str(item.get("kind") or ""),
+               str(item.get("api") or ""))
+        if not any(key) or key in seen:
+            continue
+        seen.add(key)
+        out.append({"name": key[0], "kind": key[1], "api": key[2]})
+    return out[:500]
+
+
+def _clean_cat_map(value, cap: int, *, allow_empty: bool = False) -> dict:
+    if not isinstance(value, dict):
+        return {}
+    out = {}
+    for k, v in value.items():
+        key = str(k or "").strip()[:80]
+        cat = str(v or "")
+        if (key or allow_empty) and cat in CORRECTABLE_CATS \
+                and key not in out:
+            out[key] = cat
+        if len(out) >= cap:
+            break
+    return out
+
+
+def _clean_merge_map(value) -> dict:
+    if not isinstance(value, dict):
+        return {}
+    out = {}
+    for k, v in value.items():
+        if not isinstance(v, dict):
+            continue
+        key = str(k or "")[:160]
+        vid = str(v.get("vid") or "")[:64]
+        if key and vid and key not in out:
+            out[key] = {"vid": vid,
+                        "title": str(v.get("title") or "")[:120],
+                        "year": str(v.get("year") or "")[:4]}
+        if len(out) >= 1000:
+            break
+    return out
+
+
+def _clean_split_map(value) -> dict:
+    if not isinstance(value, dict):
+        return {}
+    out = {}
+    for k, v in value.items():
+        if not isinstance(v, dict):
+            continue
+        key = str(k or "")[:64]
+        vid = str(v.get("vid") or "")[:64]
+        cat = str(v.get("cat") or "other")
+        if key and vid and key not in out:
+            out[key] = {"vid": vid,
+                        "title": str(v.get("title") or "")[:120],
+                        "year": str(v.get("year") or "")[:4],
+                        "cat": cat if cat in CORRECTABLE_CATS else "other"}
+        if len(out) >= 1000:
+            break
+    return out
+
+
+def _clean_line_rules(value) -> dict:
+    out = dict(_DEFAULT_SETTINGS["line_rules"])
+    if isinstance(value, dict):
+        for k in _LINE_RULE_KEYS:
+            try:
+                out[k] = max(0.0, min(100.0, float(value.get(k, out[k]))))
+            except (TypeError, ValueError):
+                _log.debug("line rule parse failed key=%s", k,
+                           exc_info=True)
+    if sum(out.values()) <= 0:      # 全 0 无排序意义，回默认
+        out = dict(_DEFAULT_SETTINGS["line_rules"])
+    return out
+
+
+def line_rules() -> dict:
+    return settings()["line_rules"]
+
+
+def cat_standalone_set() -> set:
+    return set(settings().get("cat_standalone") or [])
+
+
+def cat_merge_set() -> set:
+    return set(settings().get("cat_merge") or [])
 
 
 def save_settings(patch: dict) -> dict:
     with _LOCK:
         cur = settings()
+        changed = False
         for k, v in (patch or {}).items():
             if k in _DEFAULT_SETTINGS:
+                if k in ("active_pool", "cat_libs_enabled",
+                         "cat_standalone", "cat_merge", "type_cat_map",
+                         "video_cat_map", "merge_map", "split_map") \
+                        and cur.get(k) != v:
+                    changed = True
                 cur[k] = v
+        # 旧全局开关写入（无 cat_merge 同批）映射为全分流/全不分流
+        if "cat_libs_enabled" in patch and "cat_merge" not in patch:
+            cur["cat_merge"] = (list(CAT_MERGEABLE)
+                                if patch["cat_libs_enabled"] else [])
+            changed = True
+        cur["cat_standalone"] = _clean_cats(cur.get("cat_standalone"))
+        cur["cat_merge"] = [c for c in _clean_cats(cur.get("cat_merge"))
+                            if c in CAT_MERGEABLE]
+        cur["cat_libs_enabled"] = bool(cur["cat_merge"])
+        cur["snapshot_deleted_sources"] = _clean_deleted_sources(
+            cur.get("snapshot_deleted_sources"))
+        cur["type_cat_map"] = _clean_cat_map(cur.get("type_cat_map"), 500, allow_empty=True)
+        cur["video_cat_map"] = _clean_cat_map(
+            cur.get("video_cat_map"), 2000)
+        cur["merge_map"] = _clean_merge_map(cur.get("merge_map"))
+        cur["split_map"] = _clean_split_map(cur.get("split_map"))
+        cur["line_rules"] = _clean_line_rules(cur.get("line_rules"))
+        if changed:
+            _bump_pool_generation()
         state_dir().mkdir(parents=True, exist_ok=True)
         statejson.atomic_write_json(state_dir() / "settings.json", cur)
         return cur
@@ -188,9 +369,28 @@ CREATE INDEX IF NOT EXISTS idx_vs_vid ON video_sources(vid);
 CREATE INDEX IF NOT EXISTS idx_vs_sid ON video_sources(sourceId);
 """
 _EXTRA_COLS = {"sources": (("ext_key", "TEXT NOT NULL DEFAULT ''"),
-                           ("adult", "INTEGER NOT NULL DEFAULT 0")),
+                           ("adult", "INTEGER NOT NULL DEFAULT 0"),
+                           ("avgLat", "INTEGER NOT NULL DEFAULT -1"),
+                           ("avail24", "REAL NOT NULL DEFAULT -1"),
+                           ("lastOk", "INTEGER NOT NULL DEFAULT -1"),
+                           ("consecFail", "INTEGER NOT NULL DEFAULT 0")),
                "videos": (("adult", "INTEGER NOT NULL DEFAULT 0"),
-                          ("audio", "INTEGER NOT NULL DEFAULT 0"))}
+                          ("audio", "INTEGER NOT NULL DEFAULT 0"),
+                          ("pic", "TEXT NOT NULL DEFAULT ''"),
+                          ("typeName", "TEXT NOT NULL DEFAULT ''"),
+                          ("remarks", "TEXT NOT NULL DEFAULT ''"),
+                          ("vodTime", "TEXT NOT NULL DEFAULT ''"),
+                          ("lastSeen", "INTEGER NOT NULL DEFAULT 0"),
+                          ("firstSeen", "INTEGER NOT NULL DEFAULT 0")),
+               "video_sources": (("title", "TEXT NOT NULL DEFAULT ''"),
+                                 ("pic", "TEXT NOT NULL DEFAULT ''"),
+                                 ("remarks", "TEXT NOT NULL DEFAULT ''"),
+                                 ("vodTime", "TEXT NOT NULL DEFAULT ''"),
+                                 ("detail", "TEXT NOT NULL DEFAULT ''"),
+                                 ("detailAt",
+                                  "INTEGER NOT NULL DEFAULT 0"),
+                                 ("lastSeen",
+                                  "INTEGER NOT NULL DEFAULT 0"))}
 
 
 def _connect(pool: str, *, create: bool = True) -> sqlite3.Connection:
@@ -211,6 +411,18 @@ def _connect(pool: str, *, create: bool = True) -> sqlite3.Connection:
         con.execute("CREATE INDEX IF NOT EXISTS idx_sources_ext "
                     "ON sources(ext_key)")
         con.commit()
+    return con
+
+
+def _read_connect(pool: str) -> sqlite3.Connection:
+    """只读连接（压测优化）：聚合浏览/详情不再持全局 _LOCK 串行，
+    WAL 下多读者并发；库文件不存在时走旧建库路径回空结果。
+    快照换库是原子 replace，已打开的只读连接读旧文件不撕裂。"""
+    p = db_path(pool)
+    if not p.exists():
+        return _connect(pool)
+    con = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=30)
+    con.row_factory = sqlite3.Row
     return con
 
 
@@ -441,11 +653,16 @@ def overview(config_sources: list[dict], *, pool: str = "",
                 "active_pool", "snapshot_url", "snapshot_auto_daily",
                 "auto_check_minutes", "export_min_score", "collect_pages",
                 "last_snapshot_sync", "last_auto_check", "last_export_at",
-                "cat_libs_enabled")},
+                "cat_libs_enabled", "cat_standalone", "cat_merge",
+                "line_rules")},
             "auto_disabled": st["auto_disabled"], "task": task_status(),
             "snapshot_exists": db_path("snapshot").exists(),
             "cat_libs": {"counts": cat_lib_counts(pool),
                          "names": CAT_LIBS,
+                         "standalone": sorted(cat_standalone_set()),
+                         "merge": sorted(cat_merge_set()),
+                         "mergeable": list(CAT_MERGEABLE),
+                         "active_pool": active_pool(),
                          "adult_on": adult_lib_on()},
 
             "cats": CAT_LABELS}
@@ -1072,6 +1289,92 @@ def toggle_source(config, pool: str, source_id: int, enabled: bool) -> dict:
             "config_synced": synced}
 
 
+def _delete_source_rows(con, source_id: int) -> dict:
+    """删源行+体检+片源关联；无剩余线路的影片一并删，共享影片更新
+    srcCount。调用方持 _LOCK 并负责 commit/墓碑/缓存刷新。"""
+    sid = int(source_id)
+    vids = [r[0] for r in con.execute(
+        "SELECT DISTINCT vid FROM video_sources WHERE sourceId=?", (sid,))]
+    links = con.execute(
+        "DELETE FROM video_sources WHERE sourceId=?", (sid,)).rowcount
+    checks = con.execute(
+        "DELETE FROM checks WHERE sourceId=?", (sid,)).rowcount
+    orphans = 0
+    for vid in vids:
+        cur = con.execute(
+            "DELETE FROM videos WHERE vid=? AND NOT EXISTS "
+            "(SELECT 1 FROM video_sources WHERE vid=?)", (vid, vid))
+        if cur.rowcount:
+            orphans += 1
+        else:
+            con.execute(
+                "UPDATE videos SET srcCount=(SELECT COUNT(DISTINCT "
+                "sourceId) FROM video_sources WHERE vid=?) WHERE vid=?",
+                (vid, vid))
+    con.execute("DELETE FROM sources WHERE id=?", (sid,))
+    return {"links": int(links or 0), "checks": int(checks or 0),
+            "orphan_videos": orphans, "affected_videos": len(vids)}
+
+
+def _apply_snapshot_tombstones(con) -> int:
+    """快照换库后重删已删源（墓碑按 name+kind+api 稳定键匹配，
+    快照数字 id 变化不受影响）；同步 meta 行数防下次校验误报。"""
+    deleted = settings().get("snapshot_deleted_sources") or []
+    if not deleted:
+        return 0
+    keys = {(d["name"], d["kind"], d["api"]) for d in deleted}
+    rows = con.execute("SELECT id,name,kind,api FROM sources").fetchall()
+    n = 0
+    for row in rows:
+        if (row["name"], row["kind"], row["api"]) in keys:
+            _delete_source_rows(con, int(row["id"]))
+            n += 1
+    if n:
+        _sync_meta_counts(con)
+    return n
+
+
+def _sync_meta_counts(con) -> None:
+    for table in ("sources", "videos", "video_sources"):
+        cnt = con.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+        con.execute("INSERT INTO meta(k,v) VALUES(?,?) "
+                    "ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                    (table, str(int(cnt))))
+
+
+def delete_snapshot_source(config, source_id: int) -> dict:
+    """删除快照池单个源：源行/体检/线路全删，独占影片删、共享影片
+    保留其它线路；墓碑持久化，下次上传/同步同源自动再删不复活。
+    本地池源不在此删（去资源站删，避免登记行与 config 脱节）。"""
+    if task_busy():
+        raise PoolError("已有源池任务在运行，先等它结束或点停止再删除")
+    with _LOCK, _connect("snapshot") as con:
+        row = con.execute("SELECT * FROM sources WHERE id=?",
+                          (int(source_id),)).fetchone()
+        if row is None:
+            raise PoolError("快照池源不存在（可能已删除）")
+        key = {"name": row["name"], "kind": row["kind"], "api": row["api"]}
+        stats = _delete_source_rows(con, int(source_id))
+        _sync_meta_counts(con)
+        con.commit()
+    deleted = settings().get("snapshot_deleted_sources") or []
+    if key not in deleted:
+        save_settings({"snapshot_deleted_sources": deleted + [key]})
+    _bump_pool_generation()
+    cat_libs = None
+    if config is not None:
+        try:
+            cat_libs = sync_category_libs(config)
+            refresh_export_file(config)
+        except (OSError, RuntimeError, TypeError, ValueError,
+                AttributeError, sqlite3.Error):
+            _log.debug("delete snapshot source refresh failed",
+                       exc_info=True)
+    return {"id": int(source_id), "name": key["name"], **stats,
+            "cat_libs": cat_libs,
+            "catalog_counts": catalog_pool_counts()}
+
+
 def recover_auto_disabled(config) -> dict:
     st = settings()
     done = []
@@ -1108,6 +1411,38 @@ def cat_of(type_name: str) -> str:
     return "other"
 
 
+# ----------------------------------------------------- 纠错映射（3）
+_CORR_CACHE: dict = {"key": None, "data": None}
+
+
+def corrections() -> dict:
+    """纠错映射（按 settings 文件 mtime 缓存，采集逐条查不读盘）。"""
+    path = state_dir() / "settings.json"
+    try:
+        st = path.stat()
+        key = (str(path), st.st_mtime_ns, st.st_size)
+    except OSError:
+        key = (str(path), 0, 0)
+    if _CORR_CACHE["key"] == key and _CORR_CACHE["data"] is not None:
+        return _CORR_CACHE["data"]
+    s = settings()
+    data = {k: s[k] for k in ("type_cat_map", "video_cat_map",
+                              "merge_map", "split_map")}
+    _CORR_CACHE.update(key=key, data=data)
+    return data
+
+
+def _split_key(name: str, kind: str, api: str, src_vod_id: str) -> str:
+    return hashlib.md5(
+        f"{name}|{kind}|{api}|{src_vod_id}".encode()).hexdigest()
+
+
+def _corrected_cat(type_name: str, vid: str, corr: dict) -> str:
+    return (corr["video_cat_map"].get(vid)
+            or corr["type_cat_map"].get(str(type_name or "").strip())
+            or cat_of(type_name))
+
+
 def upsert_video(con, *, source_id: int, src_vod_id: str, title: str,
                  year: str = "", pic: str = "", type_name: str = "",
                  remarks: str = "", vod_time: str = "",
@@ -1121,12 +1456,40 @@ def upsert_video(con, *, source_id: int, src_vod_id: str, title: str,
     now = _now_ms()
     is_adult = 1 if adult or _is_adult_text("", type_name) else 0
     is_audio = 1 if audio or _is_audio("", type_name) else 0
+    cat = cat_of(type_name)
+    cat_forced = False
+    if not is_adult and not is_audio:
+        corr = corrections()
+        merged = corr["merge_map"].get(f"{norm_title(title)}|{year}")
+        if merged and merged["vid"] != vid:
+            vid = merged["vid"]
+            title = merged["title"] or title
+            year = merged["year"] or year
+        if corr["split_map"]:
+            srow = con.execute(
+                "SELECT name,kind,api FROM sources WHERE id=?",
+                (int(source_id),)).fetchone()
+            if srow is not None:
+                hit = corr["split_map"].get(_split_key(
+                    srow["name"], srow["kind"], srow["api"],
+                    str(src_vod_id)))
+                if hit:
+                    vid = hit["vid"]
+                    title = hit["title"] or title
+                    year = hit["year"] or year
+                    cat = hit["cat"]
+                    cat_forced = True
+        if not cat_forced:
+            fixed = _corrected_cat(type_name, vid, corr)
+            cat_forced = fixed != cat
+            cat = fixed
     con.execute(
         "INSERT INTO videos(vid,title,normTitle,year,pic,cat,typeName,"
         "remarks,vodTime,srcCount,lastSeen,firstSeen,adult,audio) "
         "VALUES(?,?,?,?,?,?,?,?,?,0,?,?,?,?) "
         "ON CONFLICT(vid) DO UPDATE SET "
-        "pic=CASE WHEN videos.pic='' THEN excluded.pic ELSE videos.pic END,"
+        + ("cat=excluded.cat," if cat_forced else "")
+        + "pic=CASE WHEN videos.pic='' THEN excluded.pic ELSE videos.pic END,"
         "typeName=CASE WHEN videos.typeName='' THEN excluded.typeName "
         "ELSE videos.typeName END,"
         "remarks=CASE WHEN excluded.remarks<>'' THEN excluded.remarks "
@@ -1134,7 +1497,7 @@ def upsert_video(con, *, source_id: int, src_vod_id: str, title: str,
         "adult=MAX(videos.adult,excluded.adult),"
         "audio=MAX(videos.audio,excluded.audio)",
         (vid, title, norm_title(title), year, str(pic or ""),
-         cat_of(type_name), str(type_name or ""), str(remarks or ""),
+         cat, str(type_name or ""), str(remarks or ""),
          str(vod_time or ""), now, now, is_adult, is_audio))
     con.execute(
         "INSERT INTO video_sources(vid,sourceId,srcVodId,title,pic,remarks,"
@@ -1162,6 +1525,461 @@ def _ingest_titles(source_row_id: int, titles, *, type_name: str = "",
                 n += 1
         con.commit()
     return n
+
+
+def _refresh_src_count(con, vid: str) -> None:
+    con.execute(
+        "UPDATE videos SET srcCount=(SELECT COUNT(DISTINCT sourceId) "
+        "FROM video_sources WHERE vid=?) WHERE vid=?", (vid, vid))
+
+
+def apply_corrections(pool: str) -> dict:
+    """把纠错映射套到一个池的存量数据（换快照/改映射后调用）。
+
+    成人/听书行不套：纠错不能把隔离内容带进聚合，也不能把
+    普通片误合并进成人。合并目标不存在时跳过不删别名。"""
+    if pool == "snapshot" and not db_path(pool).exists():
+        return {"pool": pool, "type_cat": 0, "video_cat": 0,
+                "merged": 0, "split": 0}
+    corr = corrections()
+    out = {"pool": pool, "type_cat": 0, "video_cat": 0,
+           "merged": 0, "split": 0}
+    if not any(corr.values()):
+        return out
+    with _LOCK, _connect(pool) as con:
+        for type_name, cat in corr["type_cat_map"].items():
+            cur = con.execute(
+                "UPDATE videos SET cat=? WHERE typeName=? AND cat<>? "
+                "AND adult=0 AND audio=0", (cat, type_name, cat))
+            out["type_cat"] += max(0, cur.rowcount)
+        for vid, cat in corr["video_cat_map"].items():
+            cur = con.execute(
+                "UPDATE videos SET cat=? WHERE vid=? AND cat<>? "
+                "AND adult=0 AND audio=0", (cat, vid, cat))
+            out["video_cat"] += max(0, cur.rowcount)
+        for key, target in corr["merge_map"].items():
+            norm, _, year = key.rpartition("|")
+            canon = con.execute(
+                "SELECT vid FROM videos WHERE vid=? AND adult=0 "
+                "AND audio=0", (target["vid"],)).fetchone()
+            if canon is None:
+                continue
+            aliases = [r["vid"] for r in con.execute(
+                "SELECT vid FROM videos WHERE normTitle=? AND year=? "
+                "AND vid<>? AND adult=0 AND audio=0",
+                (norm, year, target["vid"]))]
+            for alias in aliases:
+                con.execute(
+                    "INSERT OR IGNORE INTO video_sources"
+                    "(vid,sourceId,srcVodId,title,pic,remarks,vodTime,"
+                    "detail,detailAt,lastSeen) SELECT ?,sourceId,srcVodId,"
+                    "title,pic,remarks,vodTime,detail,detailAt,lastSeen "
+                    "FROM video_sources WHERE vid=?",
+                    (target["vid"], alias))
+                con.execute("DELETE FROM video_sources WHERE vid=?",
+                            (alias,))
+                con.execute("DELETE FROM videos WHERE vid=?", (alias,))
+                out["merged"] += 1
+            if aliases:
+                _refresh_src_count(con, target["vid"])
+        if corr["split_map"]:
+            rows = con.execute(
+                "SELECT vs.*,s.name sname,s.kind skind,s.api sapi,"
+                "v.title vtitle,v.year vyear,v.pic vpic,v.cat vcat,"
+                "v.typeName vtype,v.remarks vremarks,v.vodTime vtime,"
+                "v.lastSeen vlast,v.firstSeen vfirst "
+                "FROM video_sources vs JOIN sources s ON s.id=vs.sourceId "
+                "JOIN videos v ON v.vid=vs.vid "
+                "WHERE v.adult=0 AND v.audio=0").fetchall()
+            touched = set()
+            for r in rows:
+                hit = corr["split_map"].get(_split_key(
+                    r["sname"], r["skind"], r["sapi"], r["srcVodId"]))
+                if not hit or hit["vid"] == r["vid"]:
+                    continue
+                now = _now_ms()
+                con.execute(
+                    "INSERT INTO videos(vid,title,normTitle,year,pic,cat,"
+                    "typeName,remarks,vodTime,srcCount,lastSeen,firstSeen,"
+                    "adult,audio) VALUES(?,?,?,?,?,?,?,?,?,0,?,?,0,0) "
+                    "ON CONFLICT(vid) DO UPDATE SET cat=excluded.cat",
+                    (hit["vid"], hit["title"] or r["vtitle"],
+                     norm_title(hit["title"] or r["vtitle"]),
+                     hit["year"] or r["vyear"], r["vpic"], hit["cat"],
+                     r["vtype"], r["vremarks"], r["vtime"],
+                     r["vlast"] or now, r["vfirst"] or now))
+                con.execute(
+                    "INSERT OR IGNORE INTO video_sources"
+                    "(vid,sourceId,srcVodId,title,pic,remarks,vodTime,"
+                    "detail,detailAt,lastSeen) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (hit["vid"], r["sourceId"], r["srcVodId"], r["title"],
+                     r["pic"], r["remarks"], r["vodTime"], r["detail"],
+                     r["detailAt"], r["lastSeen"]))
+                con.execute("DELETE FROM video_sources WHERE id=?",
+                            (r["id"],))
+                touched.update((r["vid"], hit["vid"]))
+                out["split"] += 1
+            for vid in touched:
+                _refresh_src_count(con, vid)
+                con.execute(
+                    "DELETE FROM videos WHERE vid=? AND NOT EXISTS "
+                    "(SELECT 1 FROM video_sources WHERE vid=?)",
+                    (vid, vid))
+        con.commit()
+    if any(out[k] for k in ("type_cat", "video_cat", "merged", "split")):
+        _bump_pool_generation()
+    return out
+
+
+def _apply_corrections_all() -> list:
+    return [apply_corrections(p) for p in ("local", "snapshot")]
+
+
+def _video_row(pool: str, vid: str):
+    with _LOCK, _connect(pool) as con:
+        return con.execute(
+            "SELECT * FROM videos WHERE vid=?", (str(vid),)).fetchone()
+
+
+def correct_cat(pool: str, *, vid: str = "", type_name: str = "",
+                cat: str, type_scope: bool = False) -> dict:
+    """人工改分类：单片或整类，存映射并立即套两池存量。"""
+    if cat not in CORRECTABLE_CATS:
+        raise PoolError("分类只能改到电影/剧集/动漫/综艺/短剧/"
+                        "纪录片/少儿/其它")
+    s = settings()
+    if vid:
+        row = _video_row(pool, vid)
+        if row is None:
+            raise PoolError("影片不存在")
+        if int(row["adult"]) or int(row["audio"]):
+            raise PoolError("成人/听书隔离内容不做纠错")
+        s["video_cat_map"][str(vid)] = cat
+        save_settings({"video_cat_map": s["video_cat_map"]})
+        scope = f"单片「{row['title']}」"
+    elif str(type_name or "").strip() or type_scope:
+        # type_name 可为空串（其它类里无原始分类名的一堆），
+        # type_scope 明示这是整类纠错而非缺参。
+        key = str(type_name or "").strip()[:80]
+        s["type_cat_map"][key] = cat
+        save_settings({"type_cat_map": s["type_cat_map"]})
+        scope = f"整类「{type_name or '（空）'}」"
+    else:
+        raise PoolError("缺 vid 或 type_name")
+    return {"ok": True, "scope": scope, "cat": cat,
+            "applied": _apply_corrections_all(),
+            "corrections": corrections()}
+
+
+def merge_videos(pool: str, from_vid: str, to_vid: str) -> dict:
+    """人工合并：from 的线路并入 to，映射持久化防再采集拆回。"""
+    if not from_vid or not to_vid or from_vid == to_vid:
+        raise PoolError("合并需两个不同影片")
+    src, dst = _video_row(pool, from_vid), _video_row(pool, to_vid)
+    if src is None or dst is None:
+        raise PoolError("合并影片不存在（须在同一池）")
+    if int(src["adult"]) or int(src["audio"]) or int(dst["adult"]) \
+            or int(dst["audio"]):
+        raise PoolError("成人/听书隔离内容不做合并")
+    s = settings()
+    key = f"{src['normTitle']}|{src['year']}"
+    s["merge_map"][key] = {"vid": str(to_vid), "title": dst["title"],
+                           "year": dst["year"]}
+    save_settings({"merge_map": s["merge_map"]})
+    return {"ok": True, "from_title": src["title"],
+            "to_title": dst["title"],
+            "applied": _apply_corrections_all(),
+            "corrections": corrections()}
+
+
+def split_line(pool: str, vid: str, source_row_id: int,
+               src_vod_id: str) -> dict:
+    """人工拆分：把一条线路拆成独立影片，映射持久化防再采集并回。"""
+    row = _video_row(pool, vid)
+    if row is None:
+        raise PoolError("影片不存在")
+    if int(row["adult"]) or int(row["audio"]):
+        raise PoolError("成人/听书隔离内容不做拆分")
+    with _LOCK, _connect(pool) as con:
+        line = con.execute(
+            "SELECT vs.*,s.name sname,s.kind skind,s.api sapi,"
+            "(SELECT COUNT(*) FROM video_sources WHERE vid=?) n "
+            "FROM video_sources vs JOIN sources s ON s.id=vs.sourceId "
+            "WHERE vs.vid=? AND vs.sourceId=? AND vs.srcVodId=?",
+            (str(vid), str(vid), int(source_row_id),
+             str(src_vod_id))).fetchone()
+    if line is None:
+        raise PoolError("线路不存在")
+    if int(line["n"]) < 2:
+        raise PoolError("只有一条线路，拆分无意义")
+    key = _split_key(line["sname"], line["skind"], line["sapi"],
+                     str(src_vod_id))
+    new_vid = "v" + hashlib.md5(f"split|{key}".encode()).hexdigest()[:20]
+    s = settings()
+    s["split_map"][key] = {
+        "vid": new_vid, "title": line["title"] or row["title"],
+        "year": row["year"],
+        "cat": row["cat"] if row["cat"] in CORRECTABLE_CATS else "other"}
+    save_settings({"split_map": s["split_map"]})
+    return {"ok": True, "new_vid": new_vid,
+            "title": s["split_map"][key]["title"],
+            "applied": _apply_corrections_all(),
+            "corrections": corrections()}
+
+
+def remove_correction(kind: str, key: str) -> dict:
+    """删一条纠错映射。改分类类立即按原 typeName 回派；
+    合并/拆分类只停未来套用，已合并/拆分存量不自动还原。"""
+    field = {"type": "type_cat_map", "video": "video_cat_map",
+             "merge": "merge_map", "split": "split_map"}.get(kind)
+    if not field or not key:
+        raise PoolError("纠错类型或键不正确")
+    s = settings()
+    if key not in s[field]:
+        raise PoolError("纠错映射不存在")
+    del s[field][key]
+    save_settings({field: s[field]})
+    reverted = 0
+    if kind in ("type", "video"):
+        for pool in ("local", "snapshot"):
+            if pool == "snapshot" and not db_path(pool).exists():
+                continue
+            with _LOCK, _connect(pool) as con:
+                if kind == "type":
+                    rows = con.execute(
+                        "SELECT vid,typeName FROM videos WHERE typeName=? "
+                        "AND adult=0 AND audio=0", (key,)).fetchall()
+                else:
+                    rows = con.execute(
+                        "SELECT vid,typeName FROM videos WHERE vid=? "
+                        "AND adult=0 AND audio=0", (key,)).fetchall()
+                for r in rows:
+                    # 单片映射还在时不回派（整类删除不覆盖单片纠错）
+                    if kind == "type" and r["vid"] in s["video_cat_map"]:
+                        continue
+                    con.execute("UPDATE videos SET cat=? WHERE vid=?",
+                                (cat_of(r["typeName"]), r["vid"]))
+                    reverted += 1
+                con.commit()
+        if reverted:
+            _bump_pool_generation()
+    return {"ok": True, "kind": kind, "key": key,
+            "reverted": reverted, "corrections": corrections()}
+
+
+def pending_corrections(pool: str, limit: int = 30) -> dict:
+    """待确认列表：其它类 typeName 分布 + 同名不同年疑似重复。"""
+    limit = max(1, min(100, int(limit)))
+    with _LOCK, _connect(pool) as con:
+        other_types = [
+            {"type_name": r["typeName"] or "", "count": int(r["n"]),
+             "suggest_cat": cat_of(r["typeName"])}
+            for r in con.execute(
+                "SELECT typeName,COUNT(*) n FROM videos WHERE cat='other' "
+                "AND adult=0 AND audio=0 GROUP BY typeName "
+                "ORDER BY n DESC LIMIT ?", (limit,))]
+        dup_groups = []
+        for r in con.execute(
+                "SELECT normTitle,COUNT(*) n,COUNT(DISTINCT year) years "
+                "FROM videos WHERE adult=0 AND audio=0 AND normTitle<>'' "
+                "GROUP BY normTitle HAVING n>1 ORDER BY n DESC LIMIT ?",
+                (limit,)):
+            items = [{"vid": x["vid"], "title": x["title"],
+                      "year": x["year"], "cat": x["cat"],
+                      "src_count": int(x["srcCount"])}
+                     for x in con.execute(
+                         "SELECT vid,title,year,cat,srcCount FROM videos "
+                         "WHERE normTitle=? AND adult=0 AND audio=0 "
+                         "ORDER BY srcCount DESC LIMIT 8",
+                         (r["normTitle"],))]
+            dup_groups.append({"norm_title": r["normTitle"],
+                               "count": int(r["n"]), "items": items})
+    return {"pool": pool, "other_types": other_types,
+            "dup_groups": dup_groups, "corrections": corrections()}
+
+
+# ------------------------------------------- 缺集/重复体检（5）
+_EP_PATTERNS = (
+    re.compile(r"更新至第?\s*(\d{1,4})\s*集"),
+    re.compile(r"全\s*(\d{1,4})\s*集"),
+    re.compile(r"第\s*(\d{1,4})\s*集"),
+    re.compile(r"(\d{1,4})\s*集全"),
+)
+
+
+def episode_count(remarks: str) -> int:
+    """备注集数解析（更新至第X集/全X集/第X集）；无集数回 0。"""
+    text = str(remarks or "")
+    for pat in _EP_PATTERNS:
+        m = pat.search(text)
+        if m:
+            return int(m.group(1))
+    return 0
+
+
+def integrity_report(pool: str, limit: int = 50) -> dict:
+    """聚合完整性体检：缺集（备注集数差）/重复/失效线路占比。
+
+    集数只来自备注（详情选集不缓存），差值是「线路间集数不一致」
+    的证据、不是逐集清单；报告明示口径，不冒充逐集核对。"""
+    limit = max(1, min(200, int(limit)))
+    with _LOCK, _connect(pool) as con:
+        total = int(con.execute(
+            "SELECT COUNT(*) n FROM videos WHERE adult=0 AND audio=0 "
+            "AND cat<>'ts'").fetchone()["n"])
+        links = int(con.execute(
+            "SELECT COUNT(*) n FROM video_sources vs JOIN videos v "
+            "ON v.vid=vs.vid WHERE v.adult=0 AND v.audio=0"
+        ).fetchone()["n"])
+        dead_links = int(con.execute(
+            "SELECT COUNT(*) n FROM video_sources vs "
+            "JOIN videos v ON v.vid=vs.vid "
+            "JOIN sources s ON s.id=vs.sourceId "
+            "WHERE v.adult=0 AND v.audio=0 AND (s.enabled=0 "
+            "OR s.lastOk=0 OR (s.health>=0 AND s.health<30))"
+        ).fetchone()["n"])
+        orphan = int(con.execute(
+            "SELECT COUNT(*) n FROM videos v WHERE v.adult=0 "
+            "AND v.audio=0 AND NOT EXISTS (SELECT 1 FROM video_sources "
+            "vs WHERE vs.vid=v.vid)").fetchone()["n"])
+        no_pic = int(con.execute(
+            "SELECT COUNT(*) n FROM videos WHERE adult=0 AND audio=0 "
+            "AND pic=''").fetchone()["n"])
+        no_year = int(con.execute(
+            "SELECT COUNT(*) n FROM videos WHERE adult=0 AND audio=0 "
+            "AND year=''").fetchone()["n"])
+        other = int(con.execute(
+            "SELECT COUNT(*) n FROM videos WHERE adult=0 AND audio=0 "
+            "AND cat='other'").fetchone()["n"])
+        # 缺集：同片多线路备注集数不一致（剧集/动漫/短剧/综艺）
+        ep_rows = con.execute(
+            "SELECT v.vid,v.title,v.year,v.cat,v.remarks vremarks,"
+            "vs.remarks sremarks,s.name sname FROM videos v "
+            "JOIN video_sources vs ON vs.vid=v.vid "
+            "JOIN sources s ON s.id=vs.sourceId "
+            "WHERE v.adult=0 AND v.audio=0 "
+            "AND v.cat IN ('ds','dm','dj','zy') "
+            "AND (v.remarks LIKE '%集%' OR vs.remarks LIKE '%集%')"
+        ).fetchall()
+        # 重复：同名多条 / 同源同片多线路
+        dup_name = [
+            {"norm_title": r["normTitle"], "count": int(r["n"]),
+             "years": r["years"] or ""}
+            for r in con.execute(
+                "SELECT normTitle,COUNT(*) n,"
+                "GROUP_CONCAT(DISTINCT year) years FROM videos "
+                "WHERE adult=0 AND audio=0 AND normTitle<>'' "
+                "GROUP BY normTitle HAVING n>1 ORDER BY n DESC LIMIT ?",
+                (limit,))]
+        dup_name_total = int(con.execute(
+            "SELECT COUNT(*) n FROM (SELECT 1 FROM videos "
+            "WHERE adult=0 AND audio=0 AND normTitle<>'' "
+            "GROUP BY normTitle HAVING COUNT(*)>1)").fetchone()["n"])
+        dup_lines = [
+            {"vid": r["vid"], "title": r["title"],
+             "source_name": r["sname"], "lines": int(r["n"])}
+            for r in con.execute(
+                "SELECT vs.vid,v.title,s.name sname,COUNT(*) n "
+                "FROM video_sources vs JOIN videos v ON v.vid=vs.vid "
+                "JOIN sources s ON s.id=vs.sourceId "
+                "WHERE v.adult=0 AND v.audio=0 "
+                "GROUP BY vs.vid,vs.sourceId HAVING n>1 "
+                "ORDER BY n DESC LIMIT ?", (limit,))]
+        dup_lines_total = int(con.execute(
+            "SELECT COUNT(*) n FROM (SELECT 1 FROM video_sources vs "
+            "JOIN videos v ON v.vid=vs.vid WHERE v.adult=0 AND v.audio=0 "
+            "GROUP BY vs.vid,vs.sourceId HAVING COUNT(*)>1)"
+        ).fetchone()["n"])
+    by_vid: dict = {}
+    for r in ep_rows:
+        eps = {episode_count(r["vremarks"]),
+               episode_count(r["sremarks"])} - {0}
+        if not eps:
+            continue
+        item = by_vid.setdefault(r["vid"], {
+            "vid": r["vid"], "title": r["title"], "year": r["year"],
+            "cat": r["cat"], "counts": set(), "lines": []})
+        item["counts"].update(eps)
+        item["lines"].append({"source_name": r["sname"],
+                              "episodes": max(eps)})
+    gaps = []
+    for item in by_vid.values():
+        counts = sorted(item["counts"])
+        if len(counts) > 1 and counts[-1] - counts[0] >= 2:
+            gaps.append({"vid": item["vid"], "title": item["title"],
+                         "year": item["year"], "cat": item["cat"],
+                         "min_episodes": counts[0],
+                         "max_episodes": counts[-1],
+                         "gap": counts[-1] - counts[0],
+                         "lines": item["lines"][:8]})
+    gaps.sort(key=lambda x: -x["gap"])
+    return {
+        "pool": pool,
+        "summary": {
+            "videos": total, "links": links, "dead_links": dead_links,
+            "dead_link_ratio": (round(dead_links / links, 4)
+                                if links else 0),
+            "orphan_videos": orphan, "no_pic": no_pic,
+            "no_year": no_year, "other_cat": other,
+            "gap_videos": len(gaps), "dup_name_groups": dup_name_total,
+            "dup_line_groups": dup_lines_total},
+        "episode_gaps": gaps[:limit],
+        "dup_names": dup_name, "dup_lines": dup_lines,
+        "note": "缺集按备注集数（更新至第X集/全X集）比对线路差值，"
+                "详情选集未缓存，不逐集核对；失效线路=停用/最近失败/"
+                "健康分<30 的源所挂线路。",
+    }
+
+
+# ------------------------------------------- 线路优选规则（6）
+def _quality_of(text: str) -> tuple:
+    t = str(text or "").upper()
+    for kw, score, label in (("4K", 100, "4K"), ("2160", 100, "2160P"),
+                             ("1080", 85, "1080P"), ("720", 70, "720P"),
+                             ("HD", 60, "HD"), ("高清", 60, "高清"),
+                             ("480", 35, "480P"), ("标清", 35, "标清")):
+        if kw in t:
+            return score, label
+    return 50, "画质未知"
+
+
+def line_rule_score(*, health, avg_lat_ms, avail24, remarks: str,
+                    last_seen_ms: int, enabled: bool,
+                    rules: dict | None = None) -> dict:
+    """线路规则分+解释：各维 0-100 按权重归一，未测维按中性 50
+    并明示，不把未测冒充好/坏。停用线路直接沉底。"""
+    rules = _clean_line_rules(rules) if rules else line_rules()
+    health_v = 50.0 if health is None or float(health) < 0 \
+        else max(0.0, min(100.0, float(health)))
+    lat = int(avg_lat_ms or -1)
+    latency_v = 50.0 if lat < 0 else max(
+        0.0, min(100.0, 100.0 - lat / 30.0))   # 0ms=100，3000ms=0
+    avail_v = 50.0 if avail24 is None or float(avail24) < 0 else \
+        max(0.0, min(100.0, float(avail24) * 100))
+    quality_v, quality_label = _quality_of(remarks)
+    seen_s = _ts_s(last_seen_ms)
+    age_days = max(0.0, (time.time() - seen_s) / 86400) if seen_s else 999
+    fresh_v = max(0.0, 100.0 - age_days * 2)   # 50 天衰减到 0
+    parts = {"health": health_v, "latency": latency_v, "avail": avail_v,
+             "quality": float(quality_v), "fresh": fresh_v}
+    total_w = sum(rules[k] for k in _LINE_RULE_KEYS) or 1.0
+    score = sum(parts[k] * rules[k] for k in _LINE_RULE_KEYS) / total_w
+    if not enabled:
+        score -= 1000
+    reasons = [
+        f"健康{health_v:.0f}" + ("(未测)" if health is None
+                                 or float(health) < 0 else ""),
+        f"延迟{lat}ms" if lat >= 0 else "延迟未测",
+        f"可用{avail_v:.0f}%" if avail24 is not None
+        and float(avail24) >= 0 else "可用未测",
+        quality_label,
+        f"{age_days:.0f}天前更新" if seen_s else "更新时间未知",
+    ]
+    if not enabled:
+        reasons.append("已停用沉底")
+    return {"rule_score": round(score, 1),
+            "rule_parts": {k: round(v, 1) for k, v in parts.items()},
+            "rule_reason": " · ".join(reasons)}
 
 
 async def _script_category(src: dict, kind: str, cat_id: str, page: int):
@@ -1496,7 +2314,7 @@ def browse(pool: str, *, q: str = "", cat: str = "", page: int = 1,
     sort = sort if sort in _BROWSE_SORTS else "updated"
     sort_col = _BROWSE_SORTS[sort]
     direction = "ASC" if str(order).lower() == "asc" else "DESC"
-    with _LOCK, _connect(pool) as con:
+    with _read_connect(pool) as con:
         total = con.execute(
             f"SELECT COUNT(*) n FROM videos WHERE {sql_where}",
             args).fetchone()["n"]
@@ -1525,7 +2343,7 @@ def browse(pool: str, *, q: str = "", cat: str = "", page: int = 1,
 
 
 def video_detail(pool: str, vid: str, *, allow_adult: bool = False) -> dict:
-    with _LOCK, _connect(pool) as con:
+    with _read_connect(pool) as con:
         v = con.execute("SELECT * FROM videos WHERE vid=?",
                         (str(vid),)).fetchone()
         if v is None or int(v["audio"]) or v["cat"] == "ts" \
@@ -1533,16 +2351,29 @@ def video_detail(pool: str, vid: str, *, allow_adult: bool = False) -> dict:
                 or (not allow_adult and (int(v["adult"])
                     or _is_adult_text("", v["typeName"]))):
             raise PoolError("影片不存在或已隔离（成人/听书不进聚合库）")
+        # 旧快照可能缺 avgLat/avail24 等列：探列后缺列按未测处理，
+        # 不让线路规则把详情整页打挂。
+        scols = {r[1] for r in con.execute("PRAGMA table_info(sources)")}
+        lat_expr = "s.avgLat" if "avgLat" in scols else "-1"
+        avail_expr = "s.avail24" if "avail24" in scols else "-1"
+        rules = line_rules()
         lines = []
         for r in con.execute(
                 "SELECT vs.*,s.name sname,s.kind skind,s.health score,"
-                "s.enabled senabled,s.ext_key ext_key,s.adult sadult "
+                "s.enabled senabled,s.ext_key ext_key,s.adult sadult,"
+                f"{lat_expr} avg_lat,{avail_expr} avail24 "
                 "FROM video_sources vs JOIN sources s ON s.id=vs.sourceId "
-                "WHERE vs.vid=? ORDER BY s.health DESC", (str(vid),)):
+                "WHERE vs.vid=?", (str(vid),)):
             if _is_audio(r["sname"]) or (int(r["sadult"])
                                          and not allow_adult):
                 continue
             score = float(r["score"])
+            ruled = line_rule_score(
+                health=score, avg_lat_ms=int(r["avg_lat"]),
+                avail24=float(r["avail24"]),
+                remarks=f"{r['remarks']} {r['title']}",
+                last_seen_ms=int(r["lastSeen"] or 0),
+                enabled=bool(r["senabled"]), rules=rules)
             lines.append({
                 "source_row_id": int(r["sourceId"]),
                 "source_name": r["sname"], "kind": r["skind"],
@@ -1550,13 +2381,21 @@ def video_detail(pool: str, vid: str, *, allow_adult: bool = False) -> dict:
                 "src_vod_id": r["srcVodId"], "remarks": r["remarks"],
                 "enabled": bool(r["senabled"]),
                 "score": None if score < 0 else round(score, 1),
+                "avg_lat_ms": int(r["avg_lat"]),
+                "avail24": (None if float(r["avail24"]) < 0
+                            else round(float(r["avail24"]), 3)),
+                **ruled,
                 "playable": True,
                 "note": "py 运行时解析播放"
                         if r["skind"] == "py" else "点播回源取线路",
             })
+        lines.sort(key=lambda x: (-x["rule_score"],
+                                  -(x["score"] or -1),
+                                  x["source_name"]))
     return {"vid": v["vid"], "title": v["title"], "year": v["year"],
             "pic": v["pic"], "cat": v["cat"], "type_name": v["typeName"],
-            "remarks": v["remarks"], "lines": lines}
+            "remarks": v["remarks"], "lines": lines,
+            "line_rules": rules}
 
 
 # ------------------------------------------------------------- py 运行时
@@ -1643,19 +2482,79 @@ def parse_poolpy_url(url: str) -> dict | None:
     return data
 
 
+def _py_detail_rows(det: dict) -> list:
+    """detailContent 返回形态归一：list / result / data / 单 vod dict。"""
+    if not isinstance(det, dict):
+        return []
+    for key in ("list", "result", "data"):
+        value = det.get(key)
+        if isinstance(value, list):
+            return [v for v in value if isinstance(v, dict)]
+        if isinstance(value, dict) and (
+                value.get("vod_play_url") or value.get("vod_name")):
+            return [value]
+    if det.get("vod_play_url") or det.get("vod_name"):
+        return [det]
+    return []
+
+
 async def _resolve_py_line(pool: str, detail: dict, line: dict) -> dict:
     """py 线路详情：detailContent 取选集，非直链集编码 poolpy://
-    令牌，播放时再调 playerContent 解析（不逐集预解析）。"""
+    令牌，播放时再调 playerContent 解析（不逐集预解析）。
+
+    快照 srcVodId 是采集时旧 id，源站换 id 后 detailContent 回空；
+    空时按片名 searchContent 反查同名新 id 再试一次（只认归一
+    同名，不串片）。仍空则把蜘蛛 print 的异常尾巴带进报错，
+    不再只报「详情为空」无从定责。"""
     row = _py_source_row(pool, line["source_row_id"])
     if int(row.get("adult") or 0):
         raise PoolError("成人源隔离：不回源播放")
     det = await _py_call(row, "detailContent", [[line["src_vod_id"]]])
-    rows = det.get("list") or []
-    if not rows or not isinstance(rows[0], dict):
-        raise PoolError("py 回源详情为空")
+    rows = _py_detail_rows(det)
+    if not rows:
+        log_tail = str(det.get("_spider_log") or "").strip()
+        title = str(detail.get("title") or "").strip()
+        found_id = ""
+        if title:
+            try:
+                found = await _py_call(
+                    row, "searchContent", [title, False, "1"])
+            except PoolError:
+                _log.debug("py search fallback 3-arg failed",
+                           exc_info=True)
+                try:
+                    found = await _py_call(
+                        row, "searchContent", [title, False])
+                except PoolError:
+                    _log.debug("py search fallback failed",
+                               exc_info=True)
+                    found = {}
+            want = norm_title(title)
+            for item in _py_detail_rows(found):
+                name = str(item.get("vod_name") or item.get("name")
+                           or "")
+                cand = str(item.get("vod_id") or item.get("id") or "")
+                if cand and cand != str(line["src_vod_id"]) \
+                        and norm_title(name) == want:
+                    found_id = cand
+                    break
+        if found_id:
+            det = await _py_call(row, "detailContent", [[found_id]])
+            rows = _py_detail_rows(det)
+            log_tail = str(det.get("_spider_log") or log_tail).strip()
+        if not rows:
+            suffix = f"（蜘蛛日志：{log_tail[-200:]}）" if log_tail \
+                else ""
+            raise PoolError(f"py 回源详情为空{suffix}")
     vod = rows[0]
-    flags = str(vod.get("vod_play_from") or "").split("$$$")
-    urls = str(vod.get("vod_play_url") or "").split("$$$")
+    play_from = vod.get("vod_play_from") or ""
+    play_url = vod.get("vod_play_url") or ""
+    if isinstance(play_from, list):
+        play_from = "$$$".join(str(x) for x in play_from)
+    if isinstance(play_url, list):
+        play_url = "$$$".join(str(x) for x in play_url)
+    flags = str(play_from).split("$$$")
+    urls = str(play_url).split("$$$")
     episodes = []
     for i, group in enumerate(urls):
         flag = flags[i] if i < len(flags) and flags[i] else \
@@ -1949,7 +2848,8 @@ def validate_snapshot(path: Path) -> dict:
         con.close()
 
 
-def import_snapshot_bytes(data: bytes, filename: str = "") -> dict:
+def import_snapshot_bytes(data: bytes, filename: str = "",
+                          config=None) -> dict:
     """上传/下载快照落盘：解压→校验→备份旧库→原子换库→重开核对回滚。"""
     if not data:
         raise PoolError("快照内容为空")
@@ -1976,7 +2876,17 @@ def import_snapshot_bytes(data: bytes, filename: str = "") -> dict:
         with _LOCK:
             had_old = target.exists()
             if had_old:
+                # 先 checkpoint 旧库 WAL 再换文件：残留 -wal 会被套到
+                # 新库上（删源后重传同快照，旧 WAL 把新源又删掉）
+                try:
+                    with _connect("snapshot") as old_con:
+                        old_con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                except sqlite3.Error:
+                    _log.debug("snapshot wal checkpoint failed",
+                               exc_info=True)
                 shutil.copy2(target, backup)
+                for suffix in ("-wal", "-shm"):
+                    Path(str(target) + suffix).unlink(missing_ok=True)
             try:
                 os.replace(tmp, target)
                 # 补本地列（ext_key/adult/audio）并标记成人/听书
@@ -1995,12 +2905,42 @@ def import_snapshot_bytes(data: bytes, filename: str = "") -> dict:
                 elif target.exists():
                     target.unlink()
                 raise PoolError(f"快照换库失败已回滚：{exc}") from exc
+        with _LOCK, _connect("snapshot") as con:
+            tombstoned = _apply_snapshot_tombstones(con)
+            con.commit()
+        # 纠错映射套新快照（改分类/合并/拆分不随换库丢失）；
+        # 合并会删别名行，meta 行数须同步防下次校验误报。
+        corrected = apply_corrections("snapshot")
+        if any(corrected[k] for k in
+               ("type_cat", "video_cat", "merged", "split")):
+            with _LOCK, _connect("snapshot") as con:
+                _sync_meta_counts(con)
+                con.commit()
+            recheck = validate_snapshot(target)
+        if tombstoned:
+            recheck = validate_snapshot(target)
         save_settings({"active_pool": "snapshot",
                        "last_snapshot_sync": time.time()})
+        _bump_pool_generation()
+        # 上传/更新后立即分流到虚拟库：登记/启用 poolcat 行，
+        # 不等管理台 overview 或 60s 定时同步（此前详情/搜索
+        # 可能因 poolcat 行仍停用而落空，库卡计数靠缓存过期）。
+        cat_libs = None
+        if config is not None:
+            try:
+                cat_libs = sync_category_libs(config)
+            except (OSError, RuntimeError, TypeError, ValueError,
+                    AttributeError, sqlite3.Error):
+                _log.debug("snapshot cat libs sync failed",
+                           exc_info=True)
         return {"ok": True, "counts": recheck["counts"],
+                "cat_libs": cat_libs,
+                "catalog_counts": catalog_pool_counts(),
                 "meta": {k: recheck["meta"].get(k, "") for k in
                          ("snapshot_version", "exported_at", "generator")},
-                "backup": bool(had_old), "pool": "snapshot"}
+                "backup": bool(had_old), "pool": "snapshot",
+                "tombstoned_sources": tombstoned,
+                "corrections_applied": corrected}
     finally:
         try:
             tmp.unlink(missing_ok=True)
@@ -2008,7 +2948,24 @@ def import_snapshot_bytes(data: bytes, filename: str = "") -> dict:
             _log.debug("snapshot tmp cleanup failed", exc_info=True)
 
 
-async def download_snapshot(url: str) -> dict:
+def snapshot_url_candidates(url: str) -> list[str]:
+    """快照同步地址候选：原地址优先；文件名是新/旧快照名时，同目录
+    另一名作兼容兜底（旧名 ainibox_* 与新名 fnstream_* 互换，保留
+    query/fragment）。其它文件名不猜测，只试原地址。"""
+    url = str(url or "").strip()
+    parts = urlsplit(url)
+    base = parts.path.rsplit("/", 1)[-1]
+    pair = {SNAPSHOT_FILENAME: LEGACY_SNAPSHOT_FILENAME,
+            LEGACY_SNAPSHOT_FILENAME: SNAPSHOT_FILENAME}
+    if base not in pair:
+        return [url]
+    alt_path = parts.path[:len(parts.path) - len(base)] + pair[base]
+    alt = urlunsplit((parts.scheme, parts.netloc, alt_path,
+                      parts.query, parts.fragment))
+    return [url, alt]
+
+
+async def download_snapshot(url: str, config=None) -> dict:
     url = str(url or "").strip()
     if not url.startswith(("http://", "https://")):
         raise PoolError("快照地址需以 http(s):// 开头")
@@ -2016,21 +2973,33 @@ async def download_snapshot(url: str) -> dict:
         return {"started": False, "reason": "已有源池任务在运行"}
     try:
         import netutil
-        chunks, total = [], 0
+        candidates = snapshot_url_candidates(url)
+        chunks, total, used_url = [], 0, ""
         async with netutil.async_client(timeout=120) as client:
-            async with client.stream("GET", url, timeout=120) as r:
-                if r.status_code != 200:
-                    raise PoolError(f"快照下载 HTTP {r.status_code}")
-                async for chunk in r.aiter_bytes():
-                    total += len(chunk)
-                    if total > MAX_SNAPSHOT_BYTES:
-                        raise PoolError("快照超过 300MB 上限")
-                    chunks.append(chunk)
-                    if _CANCEL.is_set():
-                        raise PoolError("已取消")
-        save_settings({"snapshot_url": url})
+            for idx, cand in enumerate(candidates):
+                async with client.stream("GET", cand, timeout=120) as r:
+                    if r.status_code in (404, 410) \
+                            and idx + 1 < len(candidates):
+                        continue  # 新/旧文件名互换兼容，再试同目录另一名
+                    if r.status_code != 200:
+                        raise PoolError(f"快照下载 HTTP {r.status_code}")
+                    async for chunk in r.aiter_bytes():
+                        total += len(chunk)
+                        if total > MAX_SNAPSHOT_BYTES:
+                            raise PoolError("快照超过 300MB 上限")
+                        chunks.append(chunk)
+                        if _CANCEL.is_set():
+                            raise PoolError("已取消")
+                    used_url = cand
+                    break
+        if not used_url:
+            raise PoolError(
+                "快照下载 HTTP 404（新名 "
+                f"{SNAPSHOT_FILENAME} 与旧名 "
+                f"{LEGACY_SNAPSHOT_FILENAME} 均不存在）")
+        save_settings({"snapshot_url": used_url})
         result = await asyncio.to_thread(
-            import_snapshot_bytes, b"".join(chunks), url)
+            import_snapshot_bytes, b"".join(chunks), used_url, config)
         _task_progress(1, "快照已更新并切到快照池")
         return _task_end("done", result)
     except asyncio.CancelledError:
@@ -2042,13 +3011,22 @@ async def download_snapshot(url: str) -> dict:
                          f"{type(exc).__name__}: {exc}"[:300])
 
 
-def switch_pool(pool: str) -> dict:
+def switch_pool(pool: str, config=None) -> dict:
     if pool not in ("local", "snapshot"):
         raise PoolError("pool 须为 local/snapshot")
     if pool == "snapshot" and not db_path("snapshot").exists():
         raise PoolError("尚无快照池，先填地址更新或上传 .db.gz")
     save_settings({"active_pool": pool})
-    return {"active_pool": pool}
+    _bump_pool_generation()
+    cat_libs = None
+    if config is not None:
+        try:
+            cat_libs = sync_category_libs(config)
+        except (OSError, RuntimeError, TypeError, ValueError,
+                AttributeError, sqlite3.Error):
+            _log.debug("switch pool cat libs sync failed", exc_info=True)
+    return {"active_pool": pool, "cat_libs": cat_libs,
+            "catalog_counts": catalog_pool_counts()}
 
 
 
@@ -2100,14 +3078,17 @@ def cat_lib_counts(pool: str = "") -> dict:
 
 
 def sync_category_libs(config) -> dict:
-    """把聚合分类登记为 poolcat 源行（standalone=False）。
+    """把聚合分类登记为 poolcat 源行。
 
-    数据分流进现有虚拟库卡，不再出「源池·分类」独立库卡；
-    源行只作详情回源定位。关分流或成人开关关时对应行
-    enabled=False（不分流、数据保留）。空分类不启用。
+    每分类两个独立勾选：cat_standalone=出「源池·分类」独立库卡，
+    cat_merge=分流进现有虚拟库卡，两者可同勾（两边都有）也可都
+    不勾（不出库、数据保留）。跟随当前激活池。成人另受福利开关
+    门控，空分类不启用。
     """
     counts = cat_lib_counts()
-    on = bool(settings().get("cat_libs_enabled", True))
+    standalone = cat_standalone_set()
+    merge = cat_merge_set()
+    on = bool(merge)
     adult_on = adult_lib_on(config)
     sources = config.all_sources()
     by_id = {str(s.get("id") or ""): s for s in sources}
@@ -2115,11 +3096,13 @@ def sync_category_libs(config) -> dict:
     libs = []
     for cat, name in CAT_LIBS.items():
         sid = f"poolcat-{cat}"
-        enabled = bool(on and counts.get(cat, 0) > 0
+        enabled = bool((cat in standalone or cat in merge)
+                       and counts.get(cat, 0) > 0
                        and (cat != "adult" or adult_on))
         row = {"id": sid, "name": name, "api": f"poolcat://{cat}",
                "kind": POOLCAT_KIND, "pool_cat": cat,
-               "standalone": False, "enabled": enabled,
+               "standalone": cat in standalone,
+               "pool_merge": cat in merge, "enabled": enabled,
                "adult": cat == "adult"}
         old = by_id.get(sid)
         if old is None:
@@ -2129,10 +3112,13 @@ def sync_category_libs(config) -> dict:
             old.update(row)
             changed = True
         libs.append({"cat": cat, "name": name, "count": counts.get(cat, 0),
-                     "enabled": enabled, "adult": cat == "adult"})
+                     "enabled": enabled, "adult": cat == "adult",
+                     "standalone": cat in standalone,
+                     "merge": cat in merge})
     if changed:
         config.set_sources(sources)
     return {"enabled": on, "adult_on": adult_on, "libs": libs,
+            "standalone": sorted(standalone), "merge": sorted(merge),
             "pool": active_pool()}
 
 
@@ -2156,7 +3142,7 @@ def cat_lib_window(src: dict, offset: int, limit: int, *,
     cat = str(src.get("pool_cat") or "")
     if cat not in CAT_LIBS or not src.get("enabled", True):
         return [], 0
-    if not settings().get("cat_libs_enabled", True):
+    if cat not in cat_standalone_set() and cat not in cat_merge_set():
         return [], 0
     if cat == "adult" and not adult_lib_on():
         return [], 0
@@ -2203,18 +3189,24 @@ def _pool_src_for_catalog(ccat: str) -> dict | None:
 
 
 def catalog_pool_count(ccat: str) -> int:
-    """现有虚拟库卡应并入的源池条数（成人福利关恒 0）。"""
+    """现有虚拟库卡应并入的源池条数（未勾分流/成人福利关恒 0）。"""
+    cat = CATALOG_TO_POOL.get(str(ccat or ""))
+    if not cat or cat not in cat_merge_set():
+        return 0
     src = _pool_src_for_catalog(ccat)
     return cat_lib_count(src) if src else 0
 
 
 def catalog_pool_counts() -> dict:
     """{catalog大类: 源池条数}，一次分组扫描。"""
-    if not settings().get("cat_libs_enabled", True):
+    merge = cat_merge_set()
+    if not merge:
         return {}
     counts = cat_lib_counts()
     out = {}
     for cat, ccat in POOL_TO_CATALOG.items():
+        if cat not in merge:
+            continue
         if cat == "adult" and not adult_lib_on():
             continue
         if counts.get(cat, 0):
@@ -2224,7 +3216,10 @@ def catalog_pool_counts() -> dict:
 
 def catalog_pool_window(ccat: str, offset: int, limit: int, *,
                         keyword: str = "") -> tuple[list, int]:
-    """虚拟库卡窗口的源池段：当前池对应分类分页。"""
+    """虚拟库卡窗口的源池段：当前池对应分类分页（未勾分流恒空）。"""
+    cat = CATALOG_TO_POOL.get(str(ccat or ""))
+    if not cat or cat not in cat_merge_set():
+        return [], 0
     src = _pool_src_for_catalog(ccat)
     if not src:
         return [], 0
@@ -2423,7 +3418,7 @@ async def periodic_loop(config, stop: asyncio.Event) -> None:
             if st.get("snapshot_auto_daily") and st.get("snapshot_url") \
                     and not task_busy() and \
                     now - float(st.get("last_snapshot_sync") or 0) >= 86400:
-                await download_snapshot(str(st["snapshot_url"]))
+                await download_snapshot(str(st["snapshot_url"]), config)
         except asyncio.CancelledError:
             raise
         except (OSError, ValueError, RuntimeError, TimeoutError) as exc:

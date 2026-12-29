@@ -398,8 +398,6 @@ def test_idj_handlers_persist_off_event_loop(monkeypatch):
     monkeypatch.setattr(appmod.config, "set_standalone",
                         _thread_recorder(seen, "standalone", (True, "ok")))
     monkeypatch.setattr(idjmod, "set_remote_enabled", lambda k, on: True)
-    monkeypatch.setattr(admin_idj, "_sync_guoapp_live_source",
-                        lambda: None)
     monkeypatch.setattr(appmod, "_schedule_routes_refresh", lambda: None)
     monkeypatch.setattr(appmod, "_agg_cache_clear", lambda: None)
 

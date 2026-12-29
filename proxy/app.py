@@ -199,13 +199,6 @@ from standalone_libs import (_PAN_LINKSTART_RE, _PAN_PROVIDERS, _pan_match,
     _catalog_poster_metrics,
     _schedule_catalog_card_warm,
     standalone_lib_name,
-    _sync_guoapp_live_source,
-    _zhibo_active,
-    _ZHIBO_BRIEFS_LOCK,
-    _copy_zhibo_brief,
-    _zhibo_briefs,
-    _ZHIBO_REFRESHING,
-    _zhibo_kick_refresh,
     _PanUnsupported,
     charts_enabled,
     catalog_enabled,
@@ -290,10 +283,7 @@ from browse_probe import (
     _browse_probe_worker,
     _browse_probe_task_done,
     _schedule_browse_probe,
-    _LIVE_BROWSE_LOCK,
-    _live_browse_enter,
-    _live_browse_leave,
-    _live_browse_is_active)
+)
 from item_routes import (_ensure_resume_duration, _IDJ_DETAIL_FUT,
     _AI_ADULT_WINDOW_WAIT_DEFAULT as _AI_ADULT_WINDOW_WAIT,
     _catalog_window_wait,
@@ -824,10 +814,6 @@ _BROWSE_PROBE_CONCURRENCY = 2       # 全局探活并发上限（见下，全 wo
 _BROWSE_PROBE_PER_LINE_TIMEOUT = 3.0  # 单线探测超时（秒，载入慢优化：慢线不值得等）
 _BROWSE_PROBE_BUDGET = 3.0          # 单次浏览探活总预算（秒）：12s 预算真机全超时烧满拖前台
 _BROWSE_PROBE_TASKS: set[asyncio.Task] = set()  # 在途浏览探活任务（仅跟踪，不作他用）
-# 直播前台优先计数（唯一真源在本模块：browse_probe/item_routes 经
-# app 动态读写，直接写 appmod._LIVE_BROWSE_ACTIVE 即生效；逻辑见
-# browse_probe._live_browse_enter/leave/is_active）。
-_LIVE_BROWSE_ACTIVE = 0
 # 全局预算（全面分析第一批⑥）：此前每个列表请求各起一个 worker、
 # 各带一份 3 路信号量，连续翻页/多端浏览时探活并发无界叠加，与
 # 播放抢 ext 连接与源站带宽。现三道全局闸，播放优先：

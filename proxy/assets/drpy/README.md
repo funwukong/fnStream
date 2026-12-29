@@ -112,22 +112,6 @@ stdout 每行一个响应：
   `https://resource-cdn.tuxiaobei.com/video/6d/c1/6dc1c72f…mp4`，`curl -I` 返回
   `HTTP/2 200 / content-type: video/mp4`。
 
-**虎牙 huya（直播）**
-- `home`：4 分类 + 完整 filters；`category("8",1)` 120 个直播间（标题/封面/人气/主播）；
-  `category("1",1)` 120 个；带筛选 `extend={"cateId":"1663"}` 也正常（走 jinja2 URL 模板）。
-- `homeVod`：非空（homeUrl 返回直播间）。
-- **play 受限（上游规则问题，非本运行时缺陷）**：`huya.js` 的 lazy 里
-  `input.match(/\/ (\d + ) / )` 正则被插入了空格（上游镜像
-  `git.yylx.win/.../虎牙.js` 原文同样如此），匹配房间号必失败，回退返回播放页 URL。
-  已手工验证其后的 `mp.huya.com/...profileRoom` 接口与签名逻辑依赖的
-  `request/md5/base64Decode` 均正常，接口能返回带 `wsSecret` 的真实 flv/hls 地址；
-  修正正则（`/\/(\d+)/`）后即可由本运行时直接产出直播流。
-
-**斗鱼 douyu（直播）**
-- `home`：9 个分类；`homeVod`：44 个直播间；`category("yl",1)`：8 条（limit=8）；
-  `search("游戏")`：20 条（POST 规则）。
-- `play`：规则 `lazy:""`（无免嗅），返回播放页 URL，由播放器端嗅探——这是该规则的设计行为。
-
 > 注：txbei 的 `homeVod`（首页推荐）当前为 0 条，原因是站点首页改版后不再包含规则里的
 > `.pic-list.list-box` 选择器（线上页面实测已无该 class），属规则过期；点播验收走
 > category（JSON 接口）完整通过。搜索个别词（如 “儿歌”）站点本身返回 0 条，属服务端结果，
@@ -141,7 +125,6 @@ stdout 每行一个响应：
    `proxy_rule` 的站点不支持。
 3. **OCR 验证码（`OcrApi`）不支持**：需要过验证码的站点会失败。
 4. **存储为进程内内存**：`local`/`$cache` 不落盘，sidecar 重启即失效（无持久化 Cookie）。
-5. **引擎内 QuickJS 特有 API**：以三个目标站点实际用到的为准；个别冷门 drpyS 宿主 API
+5. **引擎内 QuickJS 特有 API**：以目标站点实际用到的为准；个别冷门 drpyS 宿主 API
    （如 JSEncrypt 前端 RSA、特殊 DOM `rr()` 序列化）给了 noop/兜底，命中冷门规则的站点
    可能报错——错误会原样进入对应响应的 `error` 字段，不影响其它请求。
-6. 直播 play 的真实出流取决于各站规则自身的免嗅质量（见上文虎牙上游正则问题）。

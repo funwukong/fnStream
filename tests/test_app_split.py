@@ -243,12 +243,19 @@ BASELINE_ROUTES = [
     (('GET',), '/v/api/ext/sourcepool/overview'),
     (('GET',), '/v/api/ext/sourcepool/source'),
     (('POST',), '/v/api/ext/sourcepool/toggle'),
+    (('POST',), '/v/api/ext/sourcepool/delete-source'),
     (('POST',), '/v/api/ext/sourcepool/recover'),
     (('POST',), '/v/api/ext/sourcepool/check'),
     (('POST',), '/v/api/ext/sourcepool/collect'),
     (('POST',), '/v/api/ext/sourcepool/cancel'),
     (('GET',), '/v/api/ext/sourcepool/browse'),
     (('GET',), '/v/api/ext/sourcepool/video'),
+    (('GET',), '/v/api/ext/sourcepool/integrity'),
+    (('GET',), '/v/api/ext/sourcepool/pending-corrections'),
+    (('POST',), '/v/api/ext/sourcepool/correct-cat'),
+    (('POST',), '/v/api/ext/sourcepool/merge-videos'),
+    (('POST',), '/v/api/ext/sourcepool/split-line'),
+    (('POST',), '/v/api/ext/sourcepool/remove-correction'),
     (('POST',), '/v/api/ext/sourcepool/resolve'),
     (('POST',), '/v/api/ext/sourcepool/py-play'),
     (('GET',), '/v/api/ext/sourcepool/hls.js'),
@@ -260,6 +267,13 @@ BASELINE_ROUTES = [
     (('POST',), '/v/api/ext/sourcepool/snapshot-upload'),
     (('GET',), '/v/api/ext/sourcepool/export-info'),
     (('GET',), '/v/api/ext/sourcepool/export.json'),
+    # 设备配对（admin_device）：pair 换令牌 + 管理端点
+    (('POST',), '/v/api/ext/device/pair'),
+    (('GET',), '/v/api/ext/device/accounts'),
+    (('POST',), '/v/api/ext/device/code'),
+    (('GET',), '/v/api/ext/device/devices'),
+    (('POST',), '/v/api/ext/device/revoke'),
+    (('POST',), '/v/api/ext/device/tmdb'),
     # v1.2.28：Web 版虚拟库 user/getData 本地拦截（必须在 catch_all 之前）
     (('POST',), '/v/api/v1/user/getData'),
     (('DELETE', 'GET', 'HEAD', 'OPTIONS', 'PATCH', 'POST', 'PUT'), '/{full_path:path}'),
@@ -296,7 +310,7 @@ def test_split_modules_import_standalone():
         return sum(_count(r.original_router.routes)
                    if getattr(r, "original_router", None) is not None else 1
                    for r in rs)
-    assert _count(admin_api.admin_router.routes) == 192  # +17 源池； +1 海报诊断； 上游139 +7 zhibo 直播 +1 自定义令牌 +7 guoapp +1 订阅批量 +5 片库健康检查 +1 单脚本URL导入 +2 资源站清理/重复检测 +6 本地.db独立库（Python 站源 7 路由已下线）
+    assert _count(admin_api.admin_router.routes) == 205  # +5 设备配对； +24 源池（含快照池源删除/纠错/完整性/线路规则）； +1 海报诊断； 上游139 +7 zhibo 直播 +1 自定义令牌 +7 guoapp +1 订阅批量 +5 片库健康检查 +1 单脚本URL导入 +2 资源站清理/重复检测 +6 本地.db独立库（Python 站源 7 路由已下线）
     assert panmatch._pan_match is appmod._pan_match
     assert lib_inject._all_virtual_lib_guids is appmod._all_virtual_lib_guids
     assert hls_race._ensure_playable is appmod._ensure_playable

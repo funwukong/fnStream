@@ -87,8 +87,7 @@ def test_watchdog_survives_callback_and_usage_errors(monkeypatch):
 def test_register_defaults_covers_big_caches():
     memguard.register_defaults()
     for name in ("standalone_cache", "line_state", "seg_ok_cache",
-                 "seg_tee", "store", "item_list", "mediadb", "pansou",
-                 "zhibo"):
+                 "seg_tee", "store", "item_list", "mediadb", "pansou"):
         assert name in memguard._TRIMS
 
 

@@ -17,8 +17,7 @@ import features
 import healthcheck
 import providers
 import sourcehealth
-from admin_common import (_require_admin, _require_admin_write,
-                          _sync_guoapp_live_source)
+from admin_common import _require_admin, _require_admin_write
 from catalog import catalog
 from fnlog import get_logger
 
@@ -121,13 +120,11 @@ async def ext_source_standalone(request: Request):
         # 库不联动停用。
         await asyncio.to_thread(config.set_source_enabled, sid, True)
     if on and target and str(target.get("kind") or "") == "idj":
-        # registry 启用位同步，避免统一列表与独立库状态分叉
-        # （guoapp zhibo 直播源同理）。
+        # registry 启用位同步，避免统一列表与独立库状态分叉。
         try:
             import idj as _idjmod
             await asyncio.to_thread(
                 _idjmod.set_remote_enabled, str(sid)[4:], True)
-            await asyncio.to_thread(_sync_guoapp_live_source)
         except (ImportError, OSError, RuntimeError):
             _log.debug("standalone enable sync failed: %s", sid,
                        exc_info=True)
@@ -207,7 +204,6 @@ async def ext_source_delete(request: Request):
             _store.forget_provider, str(body.get("id") or ""))
     except (ImportError, AttributeError, RuntimeError, ValueError):
         _log.debug("source delete forget brief failed", exc_info=True)
-    _sync_guoapp_live_source()
     _agg_cache_clear()
     _schedule_routes_refresh()
     return {"code": 0, "msg": "deleted"}

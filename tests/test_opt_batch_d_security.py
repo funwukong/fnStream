@@ -437,10 +437,9 @@ def test_follow_and_chartbind_quarantine(tmp_path, monkeypatch):
     _assert_quarantined(cp)
 
 
-def test_charts_hot_zhibo_quarantine(tmp_path, monkeypatch):
+def test_charts_hot_quarantine(tmp_path, monkeypatch):
     import charts
     import hot
-    import zhibo
     for mod, cls_name in ((charts, "ChartCache"), (hot, "HotCache")):
         p = tmp_path / f"{mod.__name__}.json"
         p.write_text(TRUNCATED)
@@ -458,21 +457,6 @@ def test_charts_hot_zhibo_quarantine(tmp_path, monkeypatch):
             obj._index = {}
         obj.load()
         _assert_quarantined(p)
-    # zhibo subs（用户数据）
-    monkeypatch.setattr(zhibo, "_subs_path",
-                        lambda: tmp_path / "zhibo_subscriptions.json")
-    monkeypatch.setattr(zhibo, "_load_meta_locked", lambda: None)
-    monkeypatch.setattr(zhibo, "_rebuild_epg_locked", lambda: None)
-    monkeypatch.setattr(zhibo, "_bump_data_version_locked", lambda: None)
-    monkeypatch.setattr(zhibo, "_cleanup_legacy_cache", lambda: None)
-    (tmp_path / "zhibo_subscriptions.json").write_text(TRUNCATED)
-    old_loaded = zhibo._cache["loaded"]
-    zhibo._cache["loaded"] = False
-    try:
-        zhibo._load_disk_locked()
-    finally:
-        zhibo._cache["loaded"] = old_loaded
-    _assert_quarantined(tmp_path / "zhibo_subscriptions.json")
 
 
 # --------------------------------------------------------------- 9b 日志封顶

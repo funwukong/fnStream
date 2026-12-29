@@ -176,10 +176,15 @@ def _fetch_for_spider(req: dict) -> dict:
                if str(k).lower() not in
                ("host", "content-length", "connection")}
     timeout = min(max(float(req.get("timeout") or 15), 1.0), 30.0)
+    allow_redirects = req.get("allow_redirects", True) is not False
+    # verify=False 只关 TLS 证书校验（IP 域名源常态），SSRF 私网
+    # 逐跳校验与 peer IP 复核照常，不随之放行。
+    verify = req.get("verify", True) is not False
     try:
         _assert_public_host(url)
         import netutil
         with httpx.Client(timeout=timeout, trust_env=False,
+                          verify=verify,
                           follow_redirects=False) as client:
             request = client.build_request(
                 method, url, headers=headers,
@@ -198,8 +203,8 @@ def _fetch_for_spider(req: dict) -> dict:
                 netutil._check_peer(r, str(request.url), "")
                 try:
                     loc = r.headers.get("location")
-                    if r.status_code in (301, 302, 303, 307, 308) \
-                            and loc:
+                    if allow_redirects and r.status_code in \
+                            (301, 302, 303, 307, 308) and loc:
                         from urllib.parse import urljoin
                         nxt = urljoin(str(request.url), loc)
                         _assert_public_host(nxt)
@@ -313,9 +318,16 @@ def _run_sync(script: Path, method: str, args: list,
     # pass_fds 保持 fd 号不变，payload 把号告诉 runner。
     req_r, req_w = os.pipe()
     resp_r, resp_w = os.pipe()
+    try:
+        shim_source = (Path(__file__).resolve().parent
+                       / "py_crypto_shim.py").read_bytes()
+    except OSError as exc:
+        _log.debug("crypto shim read failed", exc_info=True)
+        shim_source = b""
     payload = json.dumps({
         "script": str(script),
         "script_b64": base64.b64encode(source).decode(),
+        "crypto_shim_b64": base64.b64encode(shim_source).decode(),
         "method": method, "args": args, "extend": extend,
         "cache_dir": str(work), "timeout_s": float(timeout),
         "drop_uid": drop[0] if drop else None,
@@ -416,7 +428,11 @@ def _run_sync(script: Path, method: str, args: list,
     if not out.get("ok"):
         raise PySpiderError(str(out.get("error") or "py 蜘蛛执行失败"))
     result = out.get("result")
-    return result if isinstance(result, dict) else {"result": result}
+    result = result if isinstance(result, dict) else {"result": result}
+    log_tail = str(out.get("log") or "").strip()
+    if log_tail:
+        result = {**result, "_spider_log": log_tail[-500:]}
+    return result
 
 
 async def call(api: str, method: str, args: list | None = None, *,

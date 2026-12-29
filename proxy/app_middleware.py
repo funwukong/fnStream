@@ -9,6 +9,7 @@ import urllib.parse
 from fastapi import Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
+import device_pairing as _devicepairing
 import foreground as _fg
 from fnlog import get_logger
 
@@ -148,8 +149,101 @@ def _is_foreground_path(p: str) -> bool:
                          "/v/api/v1/sys/img/"))
 
 
+_DEVICE_MANAGEMENT_PATHS = frozenset({
+    "/v/api/ext/device/pair", "/v/api/ext/device/accounts",
+    "/v/api/ext/device/code", "/v/api/ext/device/devices",
+    "/v/api/ext/device/revoke",
+})
+# 设备请求下游不再保留客户端自带身份头：身份只认配对绑定账号，
+# 上游透传时由服务端现查 trim token 重新注入（见 _device_upstream）。
+_DEVICE_STRIP_HEADERS = frozenset({
+    b"authorization", b"cookie", b"authx", b"trim-mc-token",
+    b"x-fnmedia-admin-token", b"x-fnstream-device-token",
+})
+
+
+def _inject_device_identity(request: Request, auth: dict) -> None:
+    """注入配对绑定账号：剥客户端自带身份头，身份只认绑定账号，
+    上游透传由 _prepare_upstream 现查 trim token 重新注入。"""
+    request.scope["headers"] = [
+        (k, v) for k, v in request.scope.get("headers", [])
+        if k.lower() not in _DEVICE_STRIP_HEADERS]
+    request.state.device_account = auth["account"]
+    request.state.device_id = auth["device_id"]
+    request.state.device_name = auth["device_name"]
+    request.state.is_device_request = True
+
+
+async def _device_gate(request: Request):
+    """设备前缀校验+重写。返回错误响应，或 None（非设备数据路径
+    或已重写 scope 路径回既有路由）。设备前缀下无/伪造/已撤销
+    令牌一律 401 JSON；未知 device 子路径 404，绝不落 catch_all
+    透传上游（防设备令牌头外泄到官方后端）。
+
+    普通 /v/media/* 与 /v/api/v1/* 路径带有效设备令牌头时同样
+    注入绑定账号（HLS 清单内同主机绝对路径分片不在设备前缀下，
+    靠此兜底）；伪造/已撤销令牌不注入、不拒绝，按原有无身份
+    行为处理，官方客户端正常请求不受影响。无令牌头时零变化、
+    不查库。"""
+    path = request.url.path
+    if path in _DEVICE_MANAGEMENT_PATHS:
+        return None
+    if path == "/v/api/ext/device/tmdb":
+        # TMDB 补全：设备令牌鉴权后注入身份，不重写路径，
+        # 落 admin_device 端点；无/伪造/撤销令牌 401。
+        token = request.headers.get(
+            _devicepairing.DEVICE_TOKEN_HEADER, "")
+        auth = await asyncio.to_thread(
+            _devicepairing.authenticate, token)
+        if auth is None:
+            return JSONResponse(
+                {"code": 401, "msg": "设备令牌无效或已撤销",
+                 "data": None}, status_code=401)
+        _inject_device_identity(request, auth)
+        return None
+    rewritten = _devicepairing.rewrite_device_path(path)
+    if rewritten is None:
+        if path == "/v/api/ext/device" \
+                or path.startswith("/v/api/ext/device/"):
+            return JSONResponse(
+                {"code": 404, "msg": "接口不存在", "data": None},
+                status_code=404)
+        if path.startswith(("/v/media/", "/v/api/v1/", "/online/")):
+            token = request.headers.get(
+                _devicepairing.DEVICE_TOKEN_HEADER, "")
+            if token:
+                # 设备令牌头永不向下游/上游/外站透传；校验通过才
+                # 注入身份，未通过保留其余身份头原样走原有链路。
+                request.scope["headers"] = [
+                    (k, v) for k, v in request.scope.get("headers", [])
+                    if k.lower() != b"x-fnstream-device-token"]
+                auth = await asyncio.to_thread(
+                    _devicepairing.authenticate, token)
+                if auth is not None:
+                    _inject_device_identity(request, auth)
+        return None
+    token = request.headers.get(_devicepairing.DEVICE_TOKEN_HEADER, "")
+    auth = await asyncio.to_thread(_devicepairing.authenticate, token)
+    if auth is None:
+        return JSONResponse(
+            {"code": 401, "msg": "设备令牌无效或已撤销", "data": None},
+            status_code=401)
+    if not rewritten:
+        return JSONResponse(
+            {"code": 400, "msg": "请求路径无效", "data": None},
+            status_code=400)
+    request.scope["path"] = rewritten
+    request.scope["raw_path"] = urllib.parse.quote(
+        rewritten, safe="/-._~!$&'()*+,;=:@%").encode("utf-8")
+    _inject_device_identity(request, auth)
+    return None
+
+
 async def _access_impl(request: Request, call_next):
     started = time.monotonic()
+    _device_error = await _device_gate(request)
+    if _device_error is not None:
+        return _device_error
     _fg_on = _is_foreground_path(request.url.path)
     _p = request.url.path
     if (_p.startswith(("/v/api/v1/play/", "/v/api/v1/stream/list"))
@@ -539,6 +633,79 @@ def _safe_response_headers(src, drop: "set[str] | None" = None) -> "dict[str, st
     return out
 
 
+async def _prepare_upstream(request: Request, headers: dict,
+                            body: bytes):
+    """上游透传前处理，返回 (url, headers, body)。
+
+    普通请求零变化（仅剥设备令牌头，永不外泄上游）。
+    设备配对请求：剥客户端 Authorization/Cookie/authx/设备头，
+    现查绑定账号最新有效 trim token（只读官方库、不落盘）注入
+    Authorization + Trim-MC-token + Cookie mode=relay，并用
+    fnmedia_authx.make_authx 签名——GET/HEAD 用 query 参数且
+    实际发送 canonical query，POST 等用 JSON body 且实际发送
+    签名所用序列化字节，签名与发送一致。查不到 trim token 时
+    不伪造：只签 authx 上送，上游自然失败（虚拟库链路不受影响，
+    mediadb 等合并路由会以虚拟库兜底）。"""
+    url = "http://localhost" + request.url.path
+    if request.url.query:
+        url += "?" + request.url.query
+    for key in [k for k in headers
+                if k.lower() == "x-fnstream-device-token"]:
+        headers.pop(key, None)
+    account = getattr(request.state, "device_account", None)
+    if not getattr(request.state, "is_device_request", False) \
+            or not isinstance(account, dict):
+        return url, headers, body
+    for key in [k for k in headers if k.lower() in (
+            "authorization", "cookie", "authx", "trim-mc-token",
+            "x-fnmedia-admin-token")]:
+        headers.pop(key, None)
+    if getattr(request.state, "_device_trim_token_checked", False):
+        trim_token = getattr(request.state, "_device_trim_token", "")
+    else:
+        trim_token = await asyncio.to_thread(
+            fnusersmod.latest_trim_token, str(account.get("guid") or ""))
+        request.state._device_trim_token = trim_token
+        request.state._device_trim_token_checked = True
+        if not trim_token:
+            _log.warning(
+                "device upstream: no valid trim token for account "
+                "guid=%s path=%s (virtual libs still served)",
+                str(account.get("guid") or "")[:8], request.url.path)
+    if trim_token:
+        headers["Authorization"] = trim_token
+        headers["Trim-MC-token"] = trim_token
+        headers["Cookie"] = f"mode=relay; Trim-MC-token={trim_token}"
+    else:
+        headers["Cookie"] = "mode=relay"
+    import fnmedia_authx
+    method = request.method.upper()
+    path = request.url.path
+    if method in ("GET", "HEAD"):
+        params = dict(request.query_params.multi_items())
+        authx, data = fnmedia_authx.make_authx("GET", path, params=params)
+        headers["authx"] = authx
+        url = "http://localhost" + path + (("?" + data) if data else "")
+    elif body:
+        try:
+            parsed = json.loads(body.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            _log.warning(
+                "device upstream: non-JSON body not authx-signed "
+                "method=%s path=%s", method, path)
+            return url, headers, body
+        authx, data = fnmedia_authx.make_authx(method, path, body=parsed)
+        headers["authx"] = authx
+        for key in [k for k in headers if k.lower() == "content-type"]:
+            headers.pop(key, None)
+        headers["Content-Type"] = "application/json"
+        body = data.encode("utf-8")
+    else:
+        authx, _data = fnmedia_authx.make_authx(method, path, body=None)
+        headers["authx"] = authx
+    return url, headers, body
+
+
 async def forward_upstream(request: Request) -> Response:
     """原样透传官方后端（走 unix socket）。"""
     # 实时诊断：标记本请求接触过官方后端
@@ -548,9 +715,6 @@ async def forward_upstream(request: Request) -> Response:
         _log.debug("forward_upstream failed", exc_info=True)
         pass
     client = _AppProxy("up_client")(request)
-    url = "http://localhost" + request.url.path
-    if request.url.query:
-        url += "?" + request.url.query
     headers = {k: v for k, v in request.headers.items()
                if k.lower() not in ("connection", "content-length", "host")}
     headers["Host"] = "localhost"
@@ -558,6 +722,7 @@ async def forward_upstream(request: Request) -> Response:
         # request.body() 移入 try（P1-A4）：客户端断开时 body() 可能抛错，
         # 原先在 try 之外会直接冒泡成 500。
         body = await request.body()
+        url, headers, body = await _prepare_upstream(request, headers, body)
         r = await client.request(request.method, url, headers=headers, content=body)
     except Exception as exc:
         _log.debug("forward_upstream failed", exc_info=True)
@@ -581,9 +746,6 @@ async def forward_upstream_streaming(request: Request) -> Response:
         _log.debug("forward_upstream_streaming failed", exc_info=True)
         pass
     client = _AppProxy("up_client")(request)
-    url = "http://localhost" + request.url.path
-    if request.url.query:
-        url += "?" + request.url.query
     headers = {k: v for k, v in request.headers.items()
                if k.lower() not in ("connection", "content-length", "host")}
     headers["Host"] = "localhost"
@@ -592,6 +754,7 @@ async def forward_upstream_streaming(request: Request) -> Response:
     try:
         # request.body() 移入 try（P1-A4）：理由同 forward_upstream。
         body = await request.body()
+        url, headers, body = await _prepare_upstream(request, headers, body)
         req = client.build_request(request.method, url, headers=headers, content=body,
                                    timeout=stream_timeout)
         up = await client.send(req, stream=True)

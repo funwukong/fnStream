@@ -231,5 +231,5 @@ def test_mainstream_categories_not_stolen_by_new_keywords(monkeypatch):
     assert classify_source_class("AI漫剧", adult_allowed=False) == "ai_comic"
     assert classify_source_class("音乐MV", adult_allowed=False) == "music"
     assert classify_source_class("少儿动画", adult_allowed=False) == "kids"
-    assert classify_source_class("电视直播", adult_allowed=False) == "live"
+    assert classify_source_class("电视直播", adult_allowed=False) is None
     assert classify_source_class("TED演讲", adult_allowed=False) == "ted"

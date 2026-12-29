@@ -365,6 +365,10 @@ async def ext_status(request: Request, catalog_only: bool = False):
             "memguard": __import__("memguard").describe(),
             # 海报计数器（命中/排队/熔断/占位原因）+ 搜索长驻池计数
             "poster": __import__("poster_proxy").poster_counters(),
+            "device_pairing": __import__(
+                "device_pairing").device_diag(),
+            "mediadb_list": __import__(
+                "mediadb_list").mediadb_diag(),
             "source_pools": netutil.pooled_stats(),
             "seg_prefetch": __import__("segprefetch").info(),
             # 红果已移除：状态只报 disabled，不探引擎/不报旧库数。

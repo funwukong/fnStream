@@ -12,7 +12,7 @@
 
 与上游的差别（仅此处）：
 - CATALOG_LIB_GUIDS 按本 fork 的 16 个分类（含 documentary/uhd/shortdrama/
-  overseas/ai_comic/ted/adult/sports/live/kids/opera/music），guid 与 app.py 完全一致；
+  overseas/ai_comic/ted/adult/sports/kids/opera/music），guid 与 app.py 完全一致；
 - 多一个 K_HGDJ = "hgdj"（红果短剧库，guid 是 fork 特有的 "on"+md5 形式，
   由 app.py 的 _vkey_for_guid 现场反查，不进 key_of_guid）。
 """
@@ -50,7 +50,7 @@ CATALOG_CAT_LABEL = {
     "adult": "扩展资源",
     "jp_adult": "日韩成人", "domestic": "国产系列", "europe_adult": "欧美专区",
     "ai_adult": "AI成人短剧",
-    "sports": "体育节目", "live": "直播视频", "kids": "少儿",
+    "sports": "体育节目", "kids": "少儿",
     "opera": "戏曲", "music": "音乐MV",
 }
 

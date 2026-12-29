@@ -1,5 +1,5 @@
 """2026-12-17 清单批次回归：严格版 18 图标 / 4kav 双线选线 /
-TMDB 保存与相似度 / 海报多候选 / 直播台标兜底别名。"""
+TMDB 保存与相似度 / 海报多候选。"""
 from __future__ import annotations
 
 import asyncio
@@ -16,7 +16,6 @@ import inject as inj
 import poster_proxy
 import store as storemod
 import tmdb_client
-import zhibo
 
 
 def test_strict_icon_only_manifest_adult_true():
@@ -108,9 +107,3 @@ def test_catalog_merge_keeps_poster_candidates():
         "https://dead.example/p.jpg", "https://good.example/p.jpg"]
 
 
-def test_zhibo_logo_alias_keys():
-    assert zhibo._meta_key("澳門蓮花") == zhibo._meta_key("澳门莲花")
-    assert zhibo._meta_key("HOYTV78") == zhibo._meta_key("HOY78")
-    assert zhibo._meta_key("澳門體育") == zhibo._meta_key("澳门体育")
-    # 不跨台：北京卫视 != 北京台
-    assert zhibo._meta_key("北京卫视") != zhibo._meta_key("北京台")

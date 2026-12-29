@@ -389,6 +389,28 @@ def _check_integrity(manifest: dict, entry: str, source: str) -> bool:
     return True
 
 
+_LIVE_PLUGIN_TYPES = {"live", "zhibo", "iptv"}
+
+
+def _is_live_plugin(*dicts) -> bool:
+    """电视直播模块已切除：live/zhibo/iptv 类型与 guoapp zhibo
+    模块一律不枚举、不安装（存量 registry 只忽略不删除）。"""
+    for d in dicts:
+        if not isinstance(d, dict):
+            continue
+        if str(d.get("guoapp_module_id") or d.get("module_id") or "") == "zhibo":
+            return True
+        if str(d.get("id") or "") == "zhibo" and str(
+                d.get("engine") or "") in ("", "guoapp", "idj"):
+            # manifest/site 的 id=zhibo 即直播模块；普通源行 id 已在
+            # config 层拦截，这里只判插件形态。
+            if "type" in d or "entry" in d or "guoapp_module_id" in d:
+                return True
+        if str(d.get("type") or d.get("kind") or "").strip().lower() \
+                in _LIVE_PLUGIN_TYPES:
+            return True
+    return False
+
 def _resolve_type_adult(manifest: dict, fallback_type: str = "",
                         fallback_adult: bool = False) -> tuple[str, bool]:
     """type/adult 判定：manifest 为主，订阅条目自带值回退补齐。
@@ -679,6 +701,9 @@ def _install(name: str, manifest: dict, source: str,
     origin 记录来源订阅/线路与安装/更新时刻，供管理台标注来源与
     更新状态；升版继承首次安装时刻，来源以本次导入为准。
     """
+    if _is_live_plugin(manifest, extra_site or {}) or \
+            str(fallback_type or "").strip().lower() in _LIVE_PLUGIN_TYPES:
+        raise ValueError("电视直播模块已移除")
     verified = _check_integrity(manifest, str(manifest.get("entry") or "main.js"), source)
     key = hashlib.sha1(
         (str(manifest.get("id") or "") + "|" + str(manifest.get("version") or "") +
@@ -857,6 +882,7 @@ _IMPORT_WORKERS = 6
 # 管理请求会挂数分钟；超时未完成的插件记一条错误，返回部分结果。
 _IMPORT_TOTAL_BUDGET = 120.0
 _FILTER_MSG = "影视库过滤：novel/music"
+_LIVE_FILTER_MSG = "电视直播模块已移除"
 _FILTER_TYPES = {"novel", "novel·a", "novel.a", "music"}
 _FILTER_WORDS = ("novel", "小说", "music", "音乐", "mv")
 
@@ -871,6 +897,8 @@ def _fetch_one(p: dict, base: str) -> tuple:
     """并行阶段：解析单个订阅项的 manifest 与入口源码（不写盘）。"""
     pname = str(p.get("name") or "").strip()
     ptype = str(p.get("type") or p.get("kind") or "").strip().lower()
+    if ptype in _LIVE_PLUGIN_TYPES:
+        return ("filtered", pname, _LIVE_FILTER_MSG)
     if _is_filtered(pname, ptype):
         return ("filtered", pname)
     murl = str(p.get("manifest") or "").strip()
@@ -890,6 +918,8 @@ def _fetch_one(p: dict, base: str) -> tuple:
     manifest, source = _fetch_manifest_entry(mtext, mbase)
     mtype = str(manifest.get("type") or "video").strip().lower()
     mname = str(manifest.get("name") or pname).strip()
+    if mtype in _LIVE_PLUGIN_TYPES or _is_live_plugin(manifest):
+        return ("filtered", pname or mname, _LIVE_FILTER_MSG)
     if _is_filtered(mname, mtype):
         return ("filtered", pname or mname)
     # 订阅条目自带 type/adult 一并带回安装阶段作回退（manifest 没写
@@ -997,7 +1027,8 @@ def _import_subscription_inner(url: str, *, text: str | None = None) -> dict:
         for res in results:
             kind = res[0]
             if kind == "filtered":
-                errors.append({"name": res[1], "error": _FILTER_MSG})
+                errors.append({"name": res[1],
+                               "error": res[2] if len(res) > 2 else _FILTER_MSG})
                 continue
             if kind == "error":
                 pname, exc = res[1], res[2]
@@ -1078,6 +1109,8 @@ def remote_sources() -> list[dict]:
         if not r.get("enabled"):
             continue
         site = r.get("site") or {}
+        if _is_live_plugin(site):
+            continue
         spath = _script_path(key)
         if not os.path.exists(spath):
             continue
@@ -1155,6 +1188,8 @@ def remote_status(include_all: bool = True) -> list[dict]:
     for key, r in reg.items():
         spath = _script_path(key)
         site = r.get("site") or {}
+        if _is_live_plugin(site):
+            continue
         row = cfg_rows.get("idj-" + key) or {}
         engine = str(site.get("engine") or "idj")
         origin = r.get("origin") or site.get("origin") or {}
@@ -1188,6 +1223,8 @@ def remote_status(include_all: bool = True) -> list[dict]:
 def set_remote_enabled(key: str, on: bool) -> bool:
     reg = _read_registry()
     if key not in reg:
+        return False
+    if on and _is_live_plugin((reg[key].get("site") or {})):
         return False
     if on and not (os.path.exists(_script_path(key))
                    and os.path.getsize(_script_path(key)) > 0):
@@ -1240,6 +1277,9 @@ def bulk_set_enabled(keys: list[str], on: bool) -> dict:
     for key in keys:
         key = str(key or "")
         if key not in reg:
+            failed.append(key)
+            continue
+        if on and _is_live_plugin((reg[key].get("site") or {})):
             failed.append(key)
             continue
         if on and not (os.path.exists(_script_path(key))
@@ -1460,6 +1500,8 @@ def _site(source: dict) -> dict:
     key = source.get("_script_key") or ""
     r = _read_registry().get(key) or {}
     site = dict(r.get("site") or {})
+    if _is_live_plugin(site):
+        raise RuntimeError("电视直播模块已移除")
     # 一律用当前 state 目录的绝对路径：旧 registry（相对路径）迁移后也能播。
     site["script"] = _script_path(key)
     site.setdefault("permissions", {})
@@ -1480,8 +1522,11 @@ def export_payload(rows: list[dict]) -> tuple[list[dict], dict[str, str]]:
     for row in rows:
         item = dict(row)
         key = str(item.get("_script_key") or "")
+        _site0 = dict((reg.get(key) or {}).get("site") or {}) if key else {}
+        if _is_live_plugin(item, _site0):
+            continue
         if key:
-            item["site"] = dict((reg.get(key) or {}).get("site") or {})
+            item["site"] = _site0
             spath = _script_path(key)
             try:
                 if os.path.exists(spath) and os.path.getsize(spath) <= _MAX_SCRIPT:
@@ -1503,6 +1548,8 @@ def import_payload(rows: list[dict], scripts: dict[str, str]) -> int:
     for key, b64 in scripts.items():
         row = by_key.get(str(key))
         if not row or not isinstance(b64, str):
+            continue
+        if _is_live_plugin(row, row.get("site") or {}):
             continue
         try:
             data = base64.b64decode(b64, validate=True)

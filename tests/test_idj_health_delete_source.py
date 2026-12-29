@@ -414,7 +414,6 @@ def test_guoapp_status_source_and_update_states(monkeypatch):
     }
     monkeypatch.setattr(guoapp, "_read_catalog", lambda: cat)
     monkeypatch.setattr(guoapp, "_installed", lambda: installed)
-    monkeypatch.setattr(guoapp, "sync_live_source", lambda: {})
     import idj
     monkeypatch.setattr(idj, "health_snapshot", lambda: {})
     out = guoapp.status()

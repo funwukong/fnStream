@@ -344,3 +344,25 @@ class _MediadbListPerfTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class _MediadbConcurrentOpenTests(_MediadbListPerfTests):
+    async def test_two_clients_cold_cache_build_once(self):
+        """Issue #31：两个飞牛影视同时打开（冷缓存同账号），
+        虚拟库卡只构造一次，两端都拿到完整列表。"""
+        builds = []
+        real_build = appmod._build_mediadb_virtual_cards
+
+        async def slow_build(request, viewer):
+            builds.append(viewer.get("guid"))
+            await asyncio.sleep(0.3)
+            return await real_build(request, viewer)
+
+        with patch.object(appmod, "_build_mediadb_virtual_cards",
+                          slow_build):
+            results = await asyncio.gather(
+                self._list_guids(), self._list_guids())
+        self.assertEqual(builds, ["admin-guid"])
+        for _payload, guids in results:
+            self.assertIn(appmod.CHART_LIB_GUIDS["movie"], guids)
+            self.assertIn("local-db", guids)

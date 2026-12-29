@@ -71,12 +71,6 @@ DEDICATED = {
     "sources",
     # remove_source / restore_builtin 内部维护
     "removed_ids",
-    # POST /v/api/ext/zhibo/config（直播频道开关/分区/刷新间隔/隐藏失效）
-    # + /v/api/ext/zhibo/subscription/*（自定义订阅增删启停）
-    "zhibo_enabled",
-    "zhibo_hide_dead", "zhibo_subscriptions", "zhibo_direct",
-    "zhibo_categories", "zhibo_ua", "zhibo_ua_auto_proxy",
-    "zhibo_auto_refresh",
     # POST /v/api/ext/linepredict/config
     "linepredict_enabled", "linepredict_max_lines", "linepredict_ttl_min",
     # POST /v/api/ext/source/priority
@@ -126,8 +120,6 @@ NOT_WRITABLE = {
     # 标题缓存性能调参：无管理端写入口，改动需改代码/默认值
     "titles_cache_max_entries", "titles_cache_max_mb",
     "titles_flush_debounce",
-    # 直播类别老配置迁移标记：enabled_categories/管理端保存内部维护
-    "zhibo_categories_v2",
 }
 
 
@@ -203,7 +195,7 @@ def test_defaults_fully_classified():
     # 119 → 116：红果模块移除，删 hgdj_enabled/hgdj_url/hgdj_cache_max_mb。
     # 117 → 119：独立库按分类建库开关/上限 2 键
     # 119 → 121：资源站置顶/标签 source_pinned / source_tags 2 键
-    assert len(keys) == 128  # 123 +批C 内存统一账新增 5 个 _mb 键
+    assert len(keys) == 119  # 128 -电视直播模块切除 9 个 zhibo_* 键
     assert WHITELIST & DEDICATED == set()
     assert WHITELIST & NOT_WRITABLE == set()
     assert DEDICATED & NOT_WRITABLE == set()

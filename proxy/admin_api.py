@@ -66,8 +66,7 @@ from admin_common import (AdminDenied, _ADMIN_LOGIN_LIMITER,
                           _admin_token_from_request, _require_admin,
                           _require_admin_write, _set_session,
                           admin_denied_response)
-from admin_common import (PLUGIN_PERMISSIONS, _heal_fetch, _plugin_ack_gate,
-                          _sync_guoapp_live_source)
+from admin_common import (PLUGIN_PERMISSIONS, _heal_fetch, _plugin_ack_gate)
 
 admin_router = APIRouter(dependencies=[Depends(_require_admin_write)])
 
@@ -87,6 +86,10 @@ import admin_pan as _admin_pan_mod
 import admin_health as _admin_health_mod
 import admin_dblib as _admin_dblib_mod
 import admin_sourcepool as _admin_sourcepool_mod
+import admin_device as _admin_device_mod
+from admin_device import (ext_device_accounts, ext_device_code,  # noqa: F401
+                          ext_device_devices, ext_device_pair,
+                          ext_device_revoke)
 from admin_misc import (_admin_page_assets, admin_page, linepredict_config,
                         linepredict_reset, linepredict_status, source_health,
                         source_health_reset)
@@ -265,117 +268,46 @@ async def ext_hgdj_refresh(request: Request):
     return _hgdj_removed()
 
 
+def _zhibo_removed() -> dict:
+    """电视直播模块已切除的统一响应（旧前端/脚本调用时明确告知）。"""
+    return {"code": 400, "msg": "电视直播模块已移除",
+            "data": {"disabled": True, "enabled": False}}
+
+
 @admin_router.get("/v/api/ext/zhibo/status")
 async def ext_zhibo_status():
-    """直播频道状态：开关/频道数/订阅状态（只读）。"""
-    import zhibo as _zb
-    _sync_guoapp_live_source()
-    return {"code": 0, "msg": "", "data": _zb.status()}
+    return _zhibo_removed()
 
 
 @admin_router.post("/v/api/ext/zhibo/config")
 async def ext_zhibo_config(request: Request):
-    """直播开关/隐藏失效/播放方式（写端点，管理令牌由 admin_router 依赖守门）。"""
-    import zhibo as _zb
-    try:
-        body = await request.json()
-    except (ValueError, TypeError):
-        _log.debug("ext_zhibo_config body parse failed", exc_info=True)
-        body = {}
-    patch = {}
-    if isinstance(body, dict) and "enabled" in body:
-        patch["zhibo_enabled"] = bool(body["enabled"])
-    if isinstance(body, dict) and "hide_dead" in body:
-        patch["zhibo_hide_dead"] = bool(body["hide_dead"])
-    if isinstance(body, dict) and "direct" in body:
-        patch["zhibo_direct"] = bool(body["direct"])
-    if isinstance(body, dict) and "ua" in body:
-        # 全局 UA：去首尾空白与换行（防 header 注入），清空=不用。
-        patch["zhibo_ua"] = str(body["ua"] or "").strip() \
-            .replace("\r", "").replace("\n", "")[:512]
-    if isinstance(body, dict) and "ua_auto_proxy" in body:
-        patch["zhibo_ua_auto_proxy"] = bool(body["ua_auto_proxy"])
-    if isinstance(body, dict) and "auto_refresh" in body:
-        patch["zhibo_auto_refresh"] = bool(body["auto_refresh"])
-    if isinstance(body, dict) and isinstance(body.get("categories"), list):
-        # 显示名（测试频道）映射回内部键（18频道）再存，防勾选丢失。
-        _label_to_key = {v: k for k, v in _zb.CATEGORY_LABELS.items()}
-        picked = {_label_to_key.get(str(x), str(x))
-                  for x in body["categories"]}
-        patch["zhibo_categories"] = [c for c in _zb.CATEGORIES
-                                     if c in picked]
-        # 用户显式保存类别即完成迁移，取消勾选 4K/国外不再补回。
-        patch["zhibo_categories_v2"] = True
-    if patch:
-        await cfgmod.config.save_async(patch)
-    return {"code": 0, "msg": "", "data": _zb.status()}
+    return _zhibo_removed()
 
 
 @admin_router.post("/v/api/ext/zhibo/refresh")
 async def ext_zhibo_refresh(request: Request):
-    """手动刷新全部自定义直播订阅（失败保留旧数据）。"""
-    import zhibo as _zb
-    data = await asyncio.to_thread(_zb.fetch_and_cache)
-    return {"code": 0, "msg": "", "data": data}
-
-
-async def _zhibo_body(request: Request) -> dict:
-    try:
-        body = await request.json()
-    except (ValueError, TypeError):
-        _log.debug("zhibo subscription body parse failed", exc_info=True)
-        body = {}
-    return body if isinstance(body, dict) else {}
+    return _zhibo_removed()
 
 
 @admin_router.post("/v/api/ext/zhibo/subscription/add")
 async def ext_zhibo_subscription_add(request: Request):
-    """添加自定义直播订阅（json/m3u/txt 自动识别，立即拉取一次）。"""
-    import zhibo as _zb
-    body = await _zhibo_body(request)
-    try:
-        data = await asyncio.to_thread(
-            _zb.add_subscription, str(body.get("url") or ""))
-    except ValueError as exc:
-        return {"code": 400, "msg": str(exc), "data": _zb.status()}
-    return {"code": 0, "msg": "", "data": data}
+    return _zhibo_removed()
 
 
 @admin_router.post("/v/api/ext/zhibo/subscription/toggle")
 async def ext_zhibo_subscription_toggle(request: Request):
-    """启停单个自定义直播订阅。"""
-    import zhibo as _zb
-    body = await _zhibo_body(request)
-    try:
-        data = await asyncio.to_thread(
-            _zb.set_subscription_enabled,
-            str(body.get("id") or ""), bool(body.get("enabled")))
-    except ValueError as exc:
-        return {"code": 400, "msg": str(exc), "data": _zb.status()}
-    return {"code": 0, "msg": "", "data": data}
+    return _zhibo_removed()
 
 
 @admin_router.post("/v/api/ext/zhibo/subscription/remove")
 async def ext_zhibo_subscription_remove(request: Request):
-    """删除单个自定义直播订阅（含其落盘数据）。"""
-    import zhibo as _zb
-    body = await _zhibo_body(request)
-    try:
-        data = await asyncio.to_thread(
-            _zb.remove_subscription, str(body.get("id") or ""))
-    except ValueError as exc:
-        return {"code": 400, "msg": str(exc), "data": _zb.status()}
-    return {"code": 0, "msg": "", "data": data}
+    return _zhibo_removed()
 
 
 @admin_router.post("/v/api/ext/zhibo/subscription/refresh")
 async def ext_zhibo_subscription_refresh(request: Request):
-    """刷新单个（带 id）或全部自定义直播订阅，失败保留旧数据。"""
-    import zhibo as _zb
-    body = await _zhibo_body(request)
-    await asyncio.to_thread(
-        _zb.refresh_subscriptions, None, str(body.get("id") or ""))
-    return {"code": 0, "msg": "", "data": _zb.status()}
+    return _zhibo_removed()
+
 
 # 配置域（admin_config）：在此位置挂载保持路由表顺序不变。
 admin_router.include_router(_admin_config_mod.router)
@@ -400,3 +332,5 @@ admin_router.include_router(_admin_health_mod.router)
 admin_router.include_router(_admin_dblib_mod.router)
 # 源池域（admin_sourcepool，新增模块）：统一源表/体检/聚合/双池/导出。
 admin_router.include_router(_admin_sourcepool_mod.router)
+# 设备配对域（admin_device）：配对换令牌 + 管理端点（显式令牌门）。
+admin_router.include_router(_admin_device_mod.router)

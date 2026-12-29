@@ -278,6 +278,54 @@ def test_snapshot_import_rollback_dual_pool(tmp_path):
     assert sourcepool.browse("snapshot")["total"] == 1
 
 
+def test_snapshot_filename_new_old_compat(tmp_path):
+    # 候选生成：新/旧名互换兜底、保留 query；其它文件名不猜
+    new = "https://h.example/dir/fnstream_source_pool.db.gz?x=1"
+    old = "https://h.example/dir/ainibox_source_pool.db.gz?x=1"
+    assert sourcepool.snapshot_url_candidates(new) == [new, old]
+    assert sourcepool.snapshot_url_candidates(old) == [old, new]
+    other = "https://h.example/dir/other.db.gz"
+    assert sourcepool.snapshot_url_candidates(other) == [other]
+    # 真实 HTTP：服务器只挂一个名，请求另一名 404 后自动换名同步成功，
+    # 且保存实际成功的地址（存量旧地址每日同步自动迁移到新名）
+    payload = _make_snapshot(tmp_path)
+    served = {}
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            if urlparse(self.path).path == served["path"]:
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        for req_name, srv_name in (
+                ("ainibox_source_pool.db.gz",
+                 "fnstream_source_pool.db.gz"),
+                ("fnstream_source_pool.db.gz",
+                 "ainibox_source_pool.db.gz")):
+            served["path"] = f"/pool/{srv_name}"
+            out = asyncio.run(sourcepool.download_snapshot(
+                f"{base}/pool/{req_name}"))
+            assert out["state"] == "done", out
+            assert out["result"]["counts"]["videos"] == 2
+            assert sourcepool.settings()["snapshot_url"] == \
+                f"{base}/pool/{srv_name}"
+            assert sourcepool.browse("snapshot")["total"] == 1
+    finally:
+        srv.shutdown()
+
+
 def test_export_threshold(tmp_path, cms_server):
     sourcepool.import_snapshot_bytes(_make_snapshot(tmp_path), "snap.db.gz")
     doc, meta = sourcepool.export_tvbox(None, pool="snapshot",
@@ -315,6 +363,27 @@ def test_admin_routes_token_and_export():
         assert cli.get(path).status_code == 200
         assert cli.get("/v/api/ext/sourcepool/export.json?token=bad"
                        ).status_code == 401
+        # 纠错/完整性/线路规则路由：读端点令牌门、写端点校验
+        assert cli.get(
+            "/v/api/ext/sourcepool/integrity").status_code == 401
+        r = get_admin(cli, "/v/api/ext/sourcepool/integrity?pool=local")
+        assert r.status_code == 200 and "summary" in r.json()["data"]
+        r = get_admin(
+            cli, "/v/api/ext/sourcepool/pending-corrections?pool=local")
+        assert r.status_code == 200 and "other_types" in r.json()["data"]
+        r = post_admin(cli, "/v/api/ext/sourcepool/correct-cat",
+                       json={"pool": "local", "type_name": "x", "cat": "adult"})
+        assert r.status_code == 400
+        r = post_admin(cli, "/v/api/ext/sourcepool/settings",
+                       json={"line_rules": {"health": 10, "latency": 80,
+                                       "avail": 5, "quality": 5,
+                                       "fresh": 0}})
+        assert r.status_code == 200
+        assert r.json()["data"]["line_rules"]["latency"] == 80
+        post_admin(cli, "/v/api/ext/sourcepool/settings",
+                   json={"line_rules": {"health": 60, "latency": 15,
+                                   "avail": 10, "quality": 10,
+                                   "fresh": 5}})
         page = cli.get("/v/online-admin")
         assert "srcPanel-pool" in page.text and "srcTab-pool" in page.text and "源健康池" in page.text
 
@@ -920,3 +989,419 @@ def test_py_script_download_ssrf_and_cache_fallback(monkeypatch):
 
     monkeypatch.setattr(netutil, "safe_send", blocked_send)
     assert asyncio.run(py_spider._script_path(api)) == cached
+
+
+def test_snapshot_upload_diverts_to_virtual_libs(tmp_path):
+    """上传快照立即分流：poolcat 行登记启用、虚拟库计数/窗口有条目，
+    成人福利关不分流、听书/其它不分流（不等 overview/定时同步）。"""
+    cfg = _Cfg([])
+    gen0 = sourcepool.pool_generation()
+    result = sourcepool.import_snapshot_bytes(
+        _make_snapshot(tmp_path), "fnstream_source_pool.db.gz", cfg)
+    assert sourcepool.pool_generation() > gen0
+    assert result["catalog_counts"] == {"movie": 1}
+    rows = {s["id"]: s for s in cfg.all_sources()}
+    assert rows["poolcat-dy"]["enabled"] is True
+    assert rows["poolcat-dy"]["standalone"] is False
+    items, total = sourcepool.catalog_pool_window("movie", 0, 10)
+    assert total == 1 and items[0].title == "快照大片"
+    assert sourcepool.catalog_pool_count("kids") == 0
+    # 切回本地池分流随当前池走（本地空），再切回快照恢复
+    sourcepool.switch_pool("local", cfg)
+    assert sourcepool.catalog_pool_counts() == {}
+    out = sourcepool.switch_pool("snapshot", cfg)
+    assert out["catalog_counts"] == {"movie": 1}
+
+
+def test_cat_standalone_and_merge_dual_checkbox(tmp_path):
+    """分类双勾选：独立库与分流虚拟库独立可同勾；其它只能独立库；
+    都不勾不出库；存量全局关映射为全不分流。"""
+    cfg = _Cfg([])
+    sourcepool.import_snapshot_bytes(
+        _make_snapshot(tmp_path), "fnstream_source_pool.db.gz", cfg)
+    # 注入其它分类条目
+    with sourcepool._LOCK, sourcepool._connect("snapshot") as con:
+        con.execute(
+            "INSERT INTO videos(vid,title,normTitle,cat,typeName,srcCount,"
+            "lastSeen,firstSeen) VALUES('v9','其它片','其它片','other',"
+            "'综艺资讯',1,3,1)")
+        con.commit()
+    # 默认：全分流、无独立库（旧行为不变）
+    out = sourcepool.sync_category_libs(cfg)
+    rows = {s["id"]: s for s in cfg.all_sources()}
+    assert rows["poolcat-dy"]["standalone"] is False
+    assert rows["poolcat-dy"]["enabled"] is True
+    assert sourcepool.catalog_pool_count("movie") == 1
+    # 电影同勾独立+分流，其它勾独立，剧集都不勾
+    sourcepool.save_settings({
+        "cat_standalone": ["dy", "other"],
+        "cat_merge": ["dy"]})
+    out = sourcepool.sync_category_libs(cfg)
+    rows = {s["id"]: s for s in cfg.all_sources()}
+    assert rows["poolcat-dy"]["standalone"] is True
+    assert rows["poolcat-dy"]["enabled"] is True
+    assert sourcepool.catalog_pool_count("movie") == 1  # 分流仍在
+    items, total = sourcepool.cat_lib_window(rows["poolcat-dy"], 0, 10)
+    assert total == 1  # 独立库窗口同数据
+    assert rows["poolcat-other"]["standalone"] is True
+    assert rows["poolcat-other"]["enabled"] is True
+    items, total = sourcepool.cat_lib_window(rows["poolcat-other"], 0, 10)
+    assert total == 1 and items[0].title == "其它片"
+    assert rows["poolcat-ds"]["enabled"] is False
+    # 取消电影分流只留独立：虚拟库计数归零，独立窗口仍有
+    sourcepool.save_settings({"cat_standalone": ["dy"],
+                              "cat_merge": []})
+    sourcepool.sync_category_libs(cfg)
+    rows = {s["id"]: s for s in cfg.all_sources()}
+    assert sourcepool.catalog_pool_count("movie") == 0
+    assert sourcepool.catalog_pool_counts() == {}
+    assert sourcepool.cat_lib_window(rows["poolcat-dy"], 0, 10)[1] == 1
+    # 都不勾：行停用、窗口空
+    sourcepool.save_settings({"cat_standalone": [], "cat_merge": []})
+    sourcepool.sync_category_libs(cfg)
+    rows = {s["id"]: s for s in cfg.all_sources()}
+    assert rows["poolcat-dy"]["enabled"] is False
+    assert sourcepool.cat_lib_window(
+        {**rows["poolcat-dy"], "enabled": True}, 0, 10) == ([], 0)
+    # 旧全局开关兼容：开=全分流
+    sourcepool.save_settings({"cat_libs_enabled": True})
+    assert sourcepool.cat_merge_set() == set(sourcepool.CAT_MERGEABLE)
+
+
+def test_webui_gateway_streaming_upload_and_413():
+    """网关上传：流式转发不整包进内存、上限与后端 300MB 对齐、
+    超限回 413 明示（此前 64MB 静默断开）。"""
+    import socket as _socket
+
+    import webui_gateway as gw
+    assert gw.MAX_BODY >= 300 * 1024 * 1024
+
+    class FakeSock:
+        def __init__(self, chunks):
+            self.chunks = list(chunks)
+            self.sent = bytearray()
+            self.max_chunk = 0
+
+        def recv(self, n):
+            if not self.chunks:
+                return b""
+            data = self.chunks.pop(0)
+            if len(data) > n:
+                self.chunks.insert(0, data[n:])
+                data = data[:n]
+            return data
+
+        def sendall(self, data):
+            self.max_chunk = max(self.max_chunk, len(data))
+            self.sent += data
+
+    # 70MB 分块流式转发（>旧 64MB 上限），单次发送不超 64KB
+    block = b"x" * 65536
+    total = 70 * 1024 * 1024
+    client = FakeSock([block] * (total // len(block)))
+    remote = FakeSock([])
+    ok, leftover = gw._forward_body(client, remote, b"", total, False)
+    assert ok and leftover == b""
+    assert len(remote.sent) == total
+    assert remote.max_chunk <= 65536
+    # chunked 转发
+    payload = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+    client = FakeSock([payload])
+    remote = FakeSock([])
+    ok, leftover = gw._forward_body(client, remote, b"", 0, True)
+    assert ok and leftover == b""
+    assert bytes(remote.sent) == payload
+    # 超限 413 明示
+    a, b = _socket.socketpair()
+    try:
+        gw._send_too_large(a)
+        resp = b.recv(4096)
+        assert b"413" in resp and "320MB".encode() in resp
+    finally:
+        a.close(); b.close()
+
+
+def test_delete_snapshot_source_tombstone(tmp_path):
+    payload = _make_snapshot(tmp_path)
+    sourcepool.import_snapshot_bytes(payload, "snap.db.gz")
+    # 删 CMS源(id=2)：v1 共享影片保留 py 线路，srcCount 降为 1
+    out = sourcepool.delete_snapshot_source(None, 2)
+    assert out["name"] == "CMS源" and out["links"] == 1
+    assert out["orphan_videos"] == 0
+    detail = sourcepool.video_detail("snapshot", "v1")
+    assert [line["kind"] for line in detail["lines"]] == ["py"]
+    assert sourcepool.browse("snapshot")["items"][0]["src_count"] == 1
+    with pytest.raises(sourcepool.PoolError):
+        sourcepool.delete_snapshot_source(None, 2)
+    # 重新上传同一快照：墓碑自动再删，不复活；meta 行数同步校验通过
+    result = sourcepool.import_snapshot_bytes(payload, "snap.db.gz")
+    assert result["tombstoned_sources"] == 1
+    assert result["counts"]["sources"] == 2
+    ov = sourcepool.overview([], pool="snapshot")
+    assert {s["name"] for s in ov["sources"]} == {"py源", "听书源"}
+    # 删听书源：独占影片 v2 一并删
+    out = sourcepool.delete_snapshot_source(None, 3)
+    assert out["orphan_videos"] == 1
+    with sourcepool._LOCK, sourcepool._connect("snapshot") as con:
+        assert con.execute(
+            "SELECT COUNT(*) FROM videos WHERE vid='v2'").fetchone()[0] == 0
+
+
+def _seed_pool_source(name="源A", health=90, lat=100, avail=0.9):
+    with sourcepool._LOCK, sourcepool._connect("local") as con:
+        cur = con.execute(
+            "INSERT INTO sources(name,api,kind,enabled,health,avgLat,"
+            "avail24,lastOk) VALUES(?,?,?,?,?,?,?,1)",
+            (name, f"https://{name}.example/api", "cms", 1, health,
+             lat, avail))
+        con.commit()
+        return int(cur.lastrowid)
+
+
+def test_correction_type_cat_persists_collect_and_snapshot(tmp_path):
+    """纠错映射3：整类改分类存映射，再采集与换快照自动套用。"""
+    sid = _seed_pool_source()
+    with sourcepool._LOCK, sourcepool._connect("local") as con:
+        sourcepool.upsert_video(con, source_id=sid, src_vod_id="a1",
+                                title="探索片", type_name="探索发现",
+                                year="2024")
+        con.commit()
+    assert sourcepool.browse("local", cat="other")["total"] == 1
+    pending = sourcepool.pending_corrections("local")
+    assert pending["other_types"][0]["type_name"] == "探索发现"
+    out = sourcepool.correct_cat("local", type_name="探索发现", cat="jl")
+    assert out["applied"][0]["type_cat"] == 1
+    assert sourcepool.browse("local", cat="jl")["total"] == 1
+    assert sourcepool.browse("local", cat="other")["total"] == 0
+    # 再采集同 typeName 新片直接进纪录片，不回其它
+    with sourcepool._LOCK, sourcepool._connect("local") as con:
+        sourcepool.upsert_video(con, source_id=sid, src_vod_id="a2",
+                                title="探索二", type_name="探索发现",
+                                year="2025")
+        con.commit()
+    assert sourcepool.browse("local", cat="jl")["total"] == 2
+    # 删映射回派原分类
+    sourcepool.remove_correction("type", "探索发现")
+    assert sourcepool.browse("local", cat="other")["total"] == 2
+
+
+def test_correction_merge_split_persist(tmp_path):
+    """纠错映射3：人工合并/拆分持久化，再采集不拆回/不并回。"""
+    sid = _seed_pool_source()
+    sid2 = _seed_pool_source("源B")
+    with sourcepool._LOCK, sourcepool._connect("local") as con:
+        sourcepool.upsert_video(con, source_id=sid, src_vod_id="a1",
+                                title="同名剧", type_name="电视剧",
+                                year="2024", remarks="更新至第10集")
+        sourcepool.upsert_video(con, source_id=sid2, src_vod_id="b1",
+                                title="同名剧", type_name="电视剧",
+                                year="", remarks="更新至第20集")
+        con.commit()
+    items = sourcepool.browse("local", q="同名剧")["items"]
+    assert len(items) == 2
+    to_vid = next(i["vid"] for i in items if i["year"] == "2024")
+    from_vid = next(i["vid"] for i in items if not i["year"])
+    sourcepool.merge_videos("local", from_vid, to_vid)
+    items = sourcepool.browse("local", q="同名剧")["items"]
+    assert len(items) == 1 and items[0]["src_count"] == 2
+    # 再采集无年份版仍并入，不复活独立条目
+    with sourcepool._LOCK, sourcepool._connect("local") as con:
+        sourcepool.upsert_video(con, source_id=sid2, src_vod_id="b1",
+                                title="同名剧", type_name="电视剧",
+                                year="", remarks="更新至第21集")
+        con.commit()
+    assert len(sourcepool.browse("local", q="同名剧")["items"]) == 1
+    # 拆分源B线路成独立影片，再采集仍独立
+    out = sourcepool.split_line("local", to_vid, sid2, "b1")
+    assert out["new_vid"] != to_vid
+    assert len(sourcepool.browse("local", q="同名剧")["items"]) == 2
+    with sourcepool._LOCK, sourcepool._connect("local") as con:
+        sourcepool.upsert_video(con, source_id=sid2, src_vod_id="b1",
+                                title="同名剧", type_name="电视剧",
+                                year="", remarks="更新至第22集")
+        con.commit()
+    items = sourcepool.browse("local", q="同名剧")["items"]
+    assert len(items) == 2
+    assert {i["vid"] for i in items} == {to_vid, out["new_vid"]}
+
+
+def test_integrity_report_gaps_dups_dead_links(tmp_path):
+    """缺集重复体检5：备注集数差/同名重复/同源多线路/失效占比。"""
+    sid = _seed_pool_source()
+    sid2 = _seed_pool_source("源B", health=10)
+    with sourcepool._LOCK, sourcepool._connect("local") as con:
+        sourcepool.upsert_video(con, source_id=sid, src_vod_id="a1",
+                                title="缺集剧", type_name="电视剧",
+                                year="2024", remarks="更新至第10集")
+        sourcepool.upsert_video(con, source_id=sid2, src_vod_id="b1",
+                                title="缺集剧", type_name="电视剧",
+                                year="2024", remarks="全20集")
+        # 同源同片第二条线路（重复线路组）
+        sourcepool.upsert_video(con, source_id=sid, src_vod_id="a2",
+                                title="缺集剧", type_name="电视剧",
+                                year="2024", remarks="更新至第10集")
+        sourcepool.upsert_video(con, source_id=sid, src_vod_id="a3",
+                                title="同名片", type_name="电影", year="2020")
+        sourcepool.upsert_video(con, source_id=sid, src_vod_id="a4",
+                                title="同名片", type_name="电影", year="2024")
+        con.commit()
+    assert sourcepool.episode_count("更新至第12集") == 12
+    assert sourcepool.episode_count("HD") == 0
+    rep = sourcepool.integrity_report("local")
+    s = rep["summary"]
+    assert s["gap_videos"] == 1
+    assert rep["episode_gaps"][0]["gap"] == 10
+    assert s["dup_name_groups"] == 1
+    assert s["dup_line_groups"] == 1
+    assert s["dead_links"] == 1 and 0 < s["dead_link_ratio"] < 1
+    assert "备注集数" in rep["note"]
+
+
+def test_line_rules_order_and_explain(tmp_path):
+    """线路规则6：权重可配改序、解释分齐全、停用沉底。"""
+    slow = _seed_pool_source("慢高分", health=99, lat=2900, avail=0.99)
+    fast = _seed_pool_source("快低分", health=60, lat=50, avail=0.6)
+    with sourcepool._LOCK, sourcepool._connect("local") as con:
+        sourcepool.upsert_video(con, source_id=slow, src_vod_id="a1",
+                                title="规则片", type_name="电影",
+                                year="2024", remarks="1080P")
+        sourcepool.upsert_video(con, source_id=fast, src_vod_id="b1",
+                                title="规则片", type_name="电影",
+                                year="2024", remarks="720P")
+        con.commit()
+    vid = sourcepool.browse("local", q="规则片")["items"][0]["vid"]
+    detail = sourcepool.video_detail("local", vid)
+    assert detail["lines"][0]["source_name"] == "慢高分"  # 默认健康权重高
+    assert "健康99" in detail["lines"][0]["rule_reason"]
+    assert detail["lines"][0]["rule_parts"]["quality"] == 85
+    # 延迟权重拉满、健康清零：快线反超
+    sourcepool.save_settings({"line_rules": {
+        "health": 0, "latency": 100, "avail": 0, "quality": 0,
+        "fresh": 0}})
+    detail = sourcepool.video_detail("local", vid)
+    assert detail["lines"][0]["source_name"] == "快低分"
+    assert detail["line_rules"]["latency"] == 100
+    # 停用沉底
+    with sourcepool._LOCK, sourcepool._connect("local") as con:
+        con.execute("UPDATE sources SET enabled=0 WHERE id=?", (fast,))
+        con.commit()
+    detail = sourcepool.video_detail("local", vid)
+    assert detail["lines"][-1]["source_name"] == "快低分"
+    assert "已停用沉底" in detail["lines"][-1]["rule_reason"]
+
+
+def test_correction_applies_on_snapshot_import(tmp_path):
+    """纠错映射3：换快照自动套整类纠错，meta 行数校验仍通过。"""
+    sourcepool.save_settings({"type_cat_map": {"电影": "ds"}})
+    payload = _make_snapshot(tmp_path)
+    result = sourcepool.import_snapshot_bytes(payload, "snap.db.gz")
+    assert result["corrections_applied"]["type_cat"] == 1
+    assert sourcepool.browse("snapshot", cat="ds")["total"] == 1
+    assert sourcepool.browse("snapshot", cat="dy")["total"] == 0
+    # 重传同快照仍套用且校验通过
+    result = sourcepool.import_snapshot_bytes(payload, "snap.db.gz")
+    assert result["counts"]["videos"] == 2
+
+
+def test_py_crypto_shim_snapshot_detail(tmp_path, monkeypatch):
+    """修 bug「快照 py 回源详情为空」：包内无 Crypto 时小苹果类
+    蜘蛛 AES 签名/解密全挂、吞异常回空。纯 Python Crypto 垫片
+    补齐 AES-CBC/ECB + Padding，详情选集须真实解出。"""
+    import py_spider
+    script = tmp_path / "crypto_spider.py"
+    script.write_text(
+        "from Crypto.Cipher import AES\n"
+        "from Crypto.Util.Padding import pad, unpad\n"
+        "from base.spider import Spider as Base\n"
+        "KEY = b'ed5fdsgucxumegqa'\n"
+        "class Spider(Base):\n"
+        "    def detailContent(self, ids):\n"
+        "        try:\n"
+        "            ct = AES.new(KEY, AES.MODE_CBC, KEY).encrypt(\n"
+        "                pad(b'ep1', 16))\n"
+        "            ep = unpad(AES.new(KEY, AES.MODE_CBC, KEY)\n"
+        "                       .decrypt(ct), 16).decode()\n"
+        "            ecb = AES.new(bytes(range(32)), AES.MODE_ECB)\n"
+        "            assert ecb.decrypt(ecb.encrypt(b'0' * 16)) == b'0' * 16\n"
+        "        except Exception as e:\n"
+        "            print('detail crypto failed:', e)\n"
+        "            return {'list': []}\n"
+        "        return {'list': [{'vod_id': ids[0], 'vod_name': '快照大片',\n"
+        "                'vod_play_from': 'py线',\n"
+        "                'vod_play_url': '第1集$' + ep}]}\n"
+        "    def playerContent(self, flag, id, vipFlags=None):\n"
+        "        return {'parse': 0, 'url': 'https://cdn.example/' + id\n"
+        "                + '.m3u8', 'header': {}}\n")
+    sourcepool.import_snapshot_bytes(_make_snapshot(tmp_path), "s.db.gz")
+
+    async def fake_call(row, method, args, *, timeout=30.0):
+        return py_spider._run_sync(script, method, args, "", 15)
+    monkeypatch.setattr(sourcepool, "_py_call", fake_call)
+    detail = sourcepool.video_detail("snapshot", "v1")
+    py_line = [l for l in detail["lines"] if l["kind"] == "py"][0]
+    resolved = asyncio.run(sourcepool.resolve_line(
+        _Cfg([]), "snapshot", "v1", py_line["source_row_id"]))
+    assert resolved["playable"] is True
+    assert resolved["episodes"][0]["py_id"] == "ep1"
+
+
+def test_py_detail_empty_search_fallback_and_log(tmp_path, monkeypatch):
+    """快照旧 srcVodId 失效：按片名 searchContent 反查同名新 id
+    再取详情；仍空时报错带蜘蛛 print 日志定责。"""
+    sourcepool.import_snapshot_bytes(_make_snapshot(tmp_path), "s.db.gz")
+    calls = []
+
+    async def fake_call(row, method, args, *, timeout=30.0):
+        calls.append((method, args))
+        if method == "searchContent":
+            return {"list": [
+                {"vod_id": "other", "vod_name": "别的大片"},
+                {"vod_id": "p9", "vod_name": "快照大片"}]}
+        if args == [["p9"]]:
+            return {"list": [{"vod_id": "p9", "vod_name": "快照大片",
+                              "vod_play_from": "py线",
+                              "vod_play_url": "第1集$ep9"}]}
+        return {"list": [], "_spider_log": "详情异常: zone HTTP 403"}
+    monkeypatch.setattr(sourcepool, "_py_call", fake_call)
+    detail = sourcepool.video_detail("snapshot", "v1")
+    py_line = [l for l in detail["lines"] if l["kind"] == "py"][0]
+    resolved = asyncio.run(sourcepool.resolve_line(
+        _Cfg([]), "snapshot", "v1", py_line["source_row_id"]))
+    assert resolved["episodes"][0]["py_id"] == "ep9"
+    assert ("searchContent", ["快照大片", False, "1"]) in calls
+
+    async def empty_call(row, method, args, *, timeout=30.0):
+        if method == "searchContent":
+            return {"list": []}
+        return {"list": [], "_spider_log": "详情异常: zone HTTP 403"}
+    monkeypatch.setattr(sourcepool, "_py_call", empty_call)
+    with pytest.raises(sourcepool.PoolError, match="zone HTTP 403"):
+        asyncio.run(sourcepool.resolve_line(
+            _Cfg([]), "snapshot", "v1", py_line["source_row_id"]))
+
+
+def test_py_crypto_aes_vectors():
+    """AES 垫片 NIST 向量：128/192/256 ECB + CBC/CFB/OFB/CTR。"""
+    from py_crypto_shim import _AESCipher as AES
+    pt = bytes.fromhex("00112233445566778899aabbccddeeff")
+    for klen, exp in ((16, "69c4e0d86a7b0430d8cdb78070b4c55a"),
+                      (24, "dda97ca4864cdfe06eaf70a0ec0d7191"),
+                      (32, "8ea2b7ca516745bfeafc49904b496089")):
+        key = bytes(range(klen))
+        ct = AES.new(key, AES.MODE_ECB).encrypt(pt)
+        assert ct.hex() == exp
+        assert AES.new(key, AES.MODE_ECB).decrypt(ct) == pt
+    key = bytes.fromhex("2b7e151628aed2a6abf7158809cf4f3c")
+    iv = bytes.fromhex("000102030405060708090a0b0c0d0e0f")
+    pt2 = bytes.fromhex("6bc1bee22e409f96e93d7e117393172a")
+    assert AES.new(key, AES.MODE_CBC, iv).encrypt(pt2).hex() == \
+        "7649abac8119b246cee98e9b12e9197d"
+    assert AES.new(key, AES.MODE_CFB, iv,
+                   segment_size=128).encrypt(pt2).hex() == \
+        "3b3fd92eb72dad20333449f8e83cfb4a"
+    assert AES.new(key, AES.MODE_OFB, iv).encrypt(pt2).hex() == \
+        "3b3fd92eb72dad20333449f8e83cfb4a"
+    ctr = bytes.fromhex("f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff")
+    assert AES.new(key, AES.MODE_CTR, nonce=b"",
+                   initial_value=ctr).encrypt(pt2).hex() == \
+        "874d6191b620e3261bef6864990db6ce"

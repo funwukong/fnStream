@@ -142,7 +142,7 @@ streams / play / media / favorite / history` 等类；`_LIVE_MERGE_PATHS` 是需
 | CMS 源 | 苹果 CMS V10 JSON（`/at/json`）为主，兼容 XML（`/at/xml`，入库时归一为 json） |
 | 搜索聚合 | 多源并发 + 相关性过滤 + 早返回阈值（`search_all`），软超时保留部分结果 |
 | 榜单库（4 个） | 豆瓣周榜 + tag 推荐，缓存 6h；展示/播放解耦：点开详情才实时搜索资源站 |
-| 海量分类库（15 类） | `ac=list` 探测子类 → 归并四大类 → 按页直连 `ac=detail&t=&pg=`，22 条/页窗口 + 全局去重 |
+| 海量分类库（14 类） | `ac=list` 探测子类 → 归并四大类 → 按页直连 `ac=detail&t=&pg=`，22 条/页窗口 + 全局去重 |
 | 独立库 | 单源四类交错成一条流；`standalone_sources_active()` 决定是否出现 |
 | 本地 .db 独立库 | `dblib.py`+`admin_dblib.py`：管理台上传 SQLite .db（或内含单个 .db 的 zip，上限 200MB）落 `state/dblib/<id>.db`，注册 `kind="dblib"`+standalone 源，每份各成一库；同名重传覆盖（id 由库名派生、guid 稳定保进度），字段别名识别、识别不了明示报错；分类（type_name）筛选/库内搜索/分页查本地 SQLite，m3u8 默认走 preset 代理链路，管理台每库可勾「直连」（源行 direct_play、默认关、重传保留、播放时动态判定即时生效）直给客户端绕过代理/去广告/竞速；剧集整理：单行多集（集名$url#集名$url、$$$ 多线路对齐 vod_play_from）、同剧多行（第X集/SxxExx/EPx 按剧名+季分组一张卡）、同 vod_id 多行合并选集，集按集号排序、进度按集序号，计数按卡算；成人标记导入默认不带，导入后管理台已导入库列表勾「启用成人库显示」才带 🔞 并隔离全局搜索，取消恢复；无海报（无列/全空/相对/非 http）导入明示，海报墙/详情/库卡本地占位图不空白（poster_placeholder，成人占位不带标题），TMDB 启用且有 Key 时非成人库优先补真海报落 dblib_posters.json |
 | T4 | 远程 T4 协议接入（见 `docs/T4_*.md`），详情/播放走 `t4_service` |
@@ -151,8 +151,8 @@ streams / play / media / favorite / history` 等类；`_LIVE_MERGE_PATHS` 是需
 
 ### 分类库全集（19 个）
 
-- 常规 15 个（进跨源聚合 `CATS`）：`movie / tv / anime / variety / documentary / uhd /
-  shortdrama / overseas / ai_comic / ted / sports / live / kids / opera / music`
+- 常规 14 个（进跨源聚合 `CATS`）：`movie / tv / anime / variety / documentary / uhd /
+  shortdrama / overseas / ai_comic / ted / sports / kids / opera / music`（电视直播模块已切除，`live` 分类不再建库）
 - 福利 5 个（只在 `_welfare_on()` 且源 `adult=true` 时建路由，**不进** `CATS`）：
   `adult / ai_adult / jp_adult / domestic / europe_adult`
   判定顺序必须是 `_AI_ADULT_KW` → `_AI_COMIC_KW` → `_EXCLUDE_KW`，
@@ -247,15 +247,7 @@ idj1 = iDuanJu 插件协议：**单文件 JS** `export default { home, category,
 - idj 新导入**默认不启用**（2026-12-16 定规）：`_install`
   `default_enabled=False`，升版继承旧启用位、存量不受影响；
   guoapp 勾选安装显式 `default_enabled=True`。
-- **zhibo 直播模块接入飞流直播库**（2026-12-16 owner 拍板）：
-  勾选安装 `zhibo` 后 `guoapp.sync_live_source()` 登记托管订阅
-  （`config.zhibo_subscriptions` 里 origin=guoapp/module_id=zhibo），
-  channels.json 与独立 epg.json 配对多镜像拉取、EPG 过期整份跳过
-  保留旧节目单、每 15 分钟刷新（普通订阅仍 10 小时）；类别勾选/
-  UA/直连代理等直播机制同样生效。停用同步停用、删除同步移除
-  （含落盘数据），存量已装靠 status/直播库打开自动补登记；
-  未安装无此源，不破坏无内置频道。托管订阅不能在直播卡单独
-  启停/删除。
+- **电视直播模块已切除**：guoapp 目录不枚举 `zhibo` 模块、显式安装被拒；存量直播源行/插件只忽略不删除，旧直播订阅配置键读入清除。
 
 ## 9. DRPY 子系统
 

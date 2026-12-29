@@ -446,20 +446,74 @@ def _install_kernel_sandbox(cache_dir: str, relaxed: bool,
 
 
 
-def _install_shims(rpc_req_fd=None, rpc_resp_fd=None) -> None:
-    """requests / base.spider 垫片（标准库 urllib 实现）。"""
+def _install_shims(rpc_req_fd=None, rpc_resp_fd=None,
+                   crypto_shim_b64=None) -> None:
+    """requests / base.spider / Crypto 垫片（纯标准库实现）。
+
+    Crypto 缺失是快照 py 源回源空的根因：小苹果/大师兄/动漫
+    共和国每请求靠 AES 签名解密，包内无 pycryptodome 时蜘蛛
+    吞异常回空 list。纯 Python AES 垫片补齐，不加二进制依赖。
+    """
     import types
     import urllib.error
     import urllib.parse
     import urllib.request
 
+    try:
+        if crypto_shim_b64:
+            # 父进程经 stdin 传垫片源码：降权 nobody 后源码目录
+            # 可能不可穿越（与蜘蛛脚本同理），不靠文件系统读。
+            import base64 as _b64
+            shim_mod = types.ModuleType("py_crypto_shim")
+            exec(compile(_b64.b64decode(crypto_shim_b64),
+                         "py_crypto_shim.py", "exec"),
+                 shim_mod.__dict__)
+            shim_mod.install_crypto_shims()
+        else:
+            from py_crypto_shim import install_crypto_shims
+            install_crypto_shims()
+    except (ImportError, OSError, ValueError, SyntaxError) as exc:
+        sys.stderr.write(f"crypto shim install failed: {exc}\n")
+
+    class _Headers(dict):
+        """大小写不敏感响应头（父进程回的是小写键）。"""
+
+        def get(self, key, default=None):
+            for k, v in self.items():
+                if str(k).lower() == str(key).lower():
+                    return v
+            return default
+
+        def __contains__(self, key):
+            return any(str(k).lower() == str(key).lower()
+                       for k in self)
+
     class _Resp:
         def __init__(self, status, headers, content, url):
             self.status_code = status
-            self.headers = headers
+            self.headers = _Headers(headers or {})
             self.content = content
             self.url = url
             self.encoding = "utf-8"
+            self.ok = status < 400
+            self.reason = ""
+            self.cookies = {}
+
+        def close(self):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def iter_content(self, chunk_size=8192):
+            for i in range(0, len(self.content), max(1, chunk_size)):
+                yield self.content[i:i + chunk_size]
+
+        def iter_lines(self):
+            yield from self.content.splitlines()
 
         @property
         def text(self):
@@ -480,13 +534,20 @@ def _install_shims(rpc_req_fd=None, rpc_resp_fd=None) -> None:
 
     _rpc_lock = __import__("threading").Lock()
 
-    def _rpc_request(method, url, body, hdrs, timeout):
+    def _rpc_request(method, url, body, hdrs, timeout,
+                     allow_redirects=True, verify=True):
         """经父进程 RPC 代理出口：子进程 seccomp 禁 socket，
-        父进程逐跳 SSRF 校验后代发（私网/重定向内网拒绝）。"""
+        父进程逐跳 SSRF 校验后代发（私网/重定向内网拒绝）。
+        allow_redirects/verify 按蜘蛛请求透传：小苹果 playerContent
+        靠 allow_redirects=False 拿 302 Location，父进程擅自跟随
+        会让它拿到最终页误判；verify=False 是 IP 域名源的常态，
+        SSRF 私网校验不受影响。"""
         import base64 as _b64
         payload = json.dumps({
             "method": method, "url": url, "headers": hdrs,
             "body_b64": _b64.b64encode(body or b"").decode(),
+            "allow_redirects": bool(allow_redirects),
+            "verify": bool(verify),
             "timeout": float(timeout or 15)}).encode() + b"\n"
         with _rpc_lock:
             os.write(rpc_req_fd, payload)
@@ -504,7 +565,8 @@ def _install_shims(rpc_req_fd=None, rpc_resp_fd=None) -> None:
                      out.get("url") or url)
 
     def _request(method, url, params=None, data=None, json_body=None,
-                 headers=None, timeout=15, **_kw):
+                 headers=None, timeout=15, allow_redirects=True,
+                 verify=True, **_kw):
         if params:
             sep = "&" if "?" in url else "?"
             url = url + sep + urllib.parse.urlencode(params, doseq=True)
@@ -514,7 +576,7 @@ def _install_shims(rpc_req_fd=None, rpc_resp_fd=None) -> None:
         if json_body is not None:
             body = json.dumps(json_body).encode()
             hdrs.setdefault("Content-Type", "application/json")
-        elif isinstance(data, dict):
+        elif isinstance(data, (dict, list, tuple)):
             body = urllib.parse.urlencode(data, doseq=True).encode()
             hdrs.setdefault("Content-Type",
                             "application/x-www-form-urlencoded")
@@ -522,7 +584,9 @@ def _install_shims(rpc_req_fd=None, rpc_resp_fd=None) -> None:
             body = data.encode() if isinstance(data, str) else data
         if rpc_req_fd is not None:
             return _rpc_request(method.upper(), url, body, hdrs,
-                                timeout)
+                                timeout,
+                                allow_redirects=allow_redirects,
+                                verify=verify)
         req = urllib.request.Request(url, data=body, headers=hdrs,
                                      method=method.upper())
         try:
@@ -553,25 +617,42 @@ def _install_shims(rpc_req_fd=None, rpc_resp_fd=None) -> None:
     class _Session:
         def __init__(self):
             self.headers = {}
+            self.cookies = {}
+            self.proxies = {}
+            self.trust_env = False
+            self.verify = True
+            self.auth = None
+
+        def _merge(self, kw):
+            kw["headers"] = {**self.headers,
+                             **(kw.get("headers") or {})}
+            kw.setdefault("verify", self.verify)
+            return kw
 
         def get(self, url, **kw):
-            kw["headers"] = {**self.headers, **(kw.get("headers") or {})}
-            return _request("GET", url, **kw)
+            return _request("GET", url, **self._merge(kw))
 
         def post(self, url, **kw):
-            kw["headers"] = {**self.headers, **(kw.get("headers") or {})}
+            kw = self._merge(kw)
             return _request("POST", url,
                             json_body=kw.pop("json", None), **kw)
 
         def head(self, url, **kw):
-            return _request("HEAD", url, **kw)
+            return _request("HEAD", url, **self._merge(kw))
 
         def request(self, method, url, **kw):
+            kw = self._merge(kw)
             return _request(method, url,
                             json_body=kw.pop("json", None), **kw)
 
         def close(self):
             pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
 
     req_mod.Session = _Session
     req_mod.session = _Session
@@ -624,7 +705,8 @@ def main() -> int:
     # 先降权（root→nobody）再加载任何蜘蛛代码；垫片/限额/审计钩子
     # 都在降权后安装，蜘蛛全程无 root。
     _drop_privileges(req.get("drop_uid"), req.get("drop_gid"))
-    _install_shims(req.get("rpc_req_fd"), req.get("rpc_resp_fd"))
+    _install_shims(req.get("rpc_req_fd"), req.get("rpc_resp_fd"),
+                   req.get("crypto_shim_b64"))
     # 内核边界在审计钩子之前装：可信代码要用 ctypes 调
     # Landlock/prctl，钩子装后禁 ctypes 导入会误伤自己。
     # 蜘蛛代码在两者之后才加载；钩子篡改也越不过内核。
@@ -649,16 +731,51 @@ def main() -> int:
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
     spider = mod.Spider()
-    try:
-        spider.init(req.get("extend") or "")
-    except TypeError:
-        spider.init()
     method = str(req.get("method") or "")
     args = req.get("args") or []
-    result = getattr(spider, method)(*args)
+    # 蜘蛛普遍把异常 print 后回空 list（如小苹果详情异常只 print），
+    # 不捕获就只剩「回源详情为空」无从定责。捕获 stdout 尾巴随
+    # 结果回父进程，父进程只在空结果报错时附带。
+    class _CappedCapture:
+        """限额 stdout 捕获：只留尾巴，狂刷 print 超 1MB 报错，
+        不让捕获绕过父进程输出上限打爆子进程内存。"""
+
+        def __init__(self):
+            self.parts = []
+            self.total = 0
+            self.encoding = "utf-8"
+
+        def write(self, text):
+            text = str(text)
+            self.total += len(text)
+            if self.total > 1_000_000:
+                raise RuntimeError("py 蜘蛛输出超过上限")
+            self.parts.append(text[-65536:])
+            joined = "".join(self.parts)
+            self.parts = [joined[-65536:]]
+            return len(text)
+
+        def flush(self):
+            pass
+
+        def getvalue(self):
+            return "".join(self.parts)
+
+    capture = _CappedCapture()
+    real_stdout = sys.stdout
+    sys.stdout = capture
+    try:
+        try:
+            spider.init(req.get("extend") or "")
+        except TypeError:
+            spider.init()
+        result = getattr(spider, method)(*args)
+    finally:
+        sys.stdout = real_stdout
+    log_tail = capture.getvalue().strip()[-500:]
     sys.stdout.write("\n" + json.dumps(
-        {"ok": True, "result": result}, ensure_ascii=False,
-        default=str) + "\n")
+        {"ok": True, "result": result, "log": log_tail},
+        ensure_ascii=False, default=str) + "\n")
     return 0
 
 

@@ -807,6 +807,25 @@ body.has-savebar .main{padding-bottom:128px}
         <div class="hint" id="stateCorruptHint" style="color:#c0392b"></div>
       </div>
 
+      <div class="card hero" id="devicePairingCard">
+        <div class="card-title">📱 设备配对
+          <span class="hint" style="font-weight:400">安卓客户端免飞牛登录直连：选账号生成配对码，设备输入后即以该账号身份看片（权限与该账号一致）</span>
+        </div>
+        <div class="row" style="align-items:end;gap:10px;flex-wrap:wrap">
+          <label class="field" style="flex:1;min-width:180px"><span>绑定飞牛账号</span>
+            <select id="deviceAccount"><option value="">加载中…</option></select></label>
+          <button class="small primary" id="deviceCodeBtn" type="button">生成配对码</button>
+          <button class="small" id="deviceRefreshBtn" type="button">刷新设备</button>
+        </div>
+        <div id="deviceCodeBox" style="display:none;text-align:center;padding:12px 0 4px">
+          <div class="hint">在安卓客户端输入配对码（5 分钟内有效，只能用一次）</div>
+          <div id="deviceCodeText" style="font-size:40px;font-weight:800;letter-spacing:8px;line-height:1.3"></div>
+          <div class="hint" id="deviceCodeCountdown"></div>
+        </div>
+        <div class="hint" id="devicePairingMsg"></div>
+        <div id="deviceList" style="margin-top:8px"><div class="muted sm">已配对设备加载中…</div></div>
+      </div>
+
       <div class="card hero">
         <div class="card-title">🩺 片库健康检查
           <span class="hint" style="font-weight:400">源层全量 + 标题抽样 50 部 + 系统层；每日凌晨自动跑，只建议不自动删</span>
@@ -1015,61 +1034,6 @@ body.has-savebar .main{padding-bottom:128px}
         </label>
       </div>
 
-      <div class="card">
-        <div class="card-title">📡 直播频道</div>
-        <p class="card-sub">不内置频道。两类来源分开管理、互不影响：<strong>guoapp 安装的直播</strong>（在「导入订阅」勾选安装「直播频道 zhibo」，自动登记带节目单，随模块启停/删除）与<strong>自定义订阅直播</strong>（下方添加你自己的订阅地址，单独启停/删除）。独立库，与影视库隔离，不进分类、榜单和全局搜索。未添加任何来源时不显示直播库。</p>
-        <label class="switch-row">
-          <input type="checkbox" id="zhiboEnabled" onchange="saveZhiboCfg()"/>
-          <span>启用直播频道</span>
-        </label>
-        <label class="switch-row">
-          <input type="checkbox" id="zhiboHideDead" onchange="saveZhiboCfg()"/>
-          <span>隐藏失效频道
-            <span class="sub">无可用线路的频道不进直播库</span></span>
-        </label>
-        <div style="margin:8px 0">
-          <span>播放方式：</span>
-          <label style="margin-right:14px"><input type="radio" name="zhiboPlayMode" id="zhiboModeProxy" value="proxy" onchange="saveZhiboCfg()"/> 代理</label>
-          <label><input type="radio" name="zhiboPlayMode" id="zhiboModeDirect" value="direct" checked onchange="saveZhiboCfg()"/> 直连</label>
-          <div class="hint">默认直连：播放地址直接给客户端原始线路，不经本机转发；http 明文线路直连可能播不了，播不了请切代理。</div>
-        </div>
-        <div style="margin:8px 0">
-          <span>全局 UA（预设或自定义）：</span>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px">
-            <select id="zhiboUaPreset" onchange="applyZhiboUaPreset()" style="max-width:190px">
-              <option value="">自定义 / 不使用</option>
-            </select>
-            <input type="text" id="zhiboUa" placeholder="清空 = 不用全局 UA" onchange="saveZhiboCfg()" style="flex:1;min-width:220px"/>
-          </div>
-          <div class="hint">选预设填入输入框，可再修改；订阅线路自带 UA 优先于全局，未设时用默认 Mozilla/5.0。</div>
-        </div>
-        <label class="switch-row">
-          <input type="checkbox" id="zhiboUaAutoProxy" onchange="saveZhiboCfg()"/>
-          <span>需 UA 线路自动走代理
-            <span class="sub">直连模式下带 UA/Referer 的线路或设了全局 UA 的频道自动走代理注入，其余仍直连；关掉则 UA 仅代理模式生效</span></span>
-        </label>
-        <label class="switch-row">
-          <input type="checkbox" id="zhiboAutoRefresh" onchange="saveZhiboCfg()"/>
-          <span>订阅自动刷新（普通订阅 10 小时 / zhibo 节目单 15 分钟）
-            <span class="sub" id="zhiboLastRefresh"></span></span>
-        </label>
-        <div style="margin:8px 0">
-          <span>显示类别（勾的显示，没勾隐藏）：</span>
-          <div id="zhiboCategories" style="display:flex;gap:6px 14px;flex-wrap:wrap;margin-top:4px"></div>
-        </div>
-        <div class="btn-row">
-          <button class="small" onclick="refreshZhibo()">立即刷新订阅</button>
-        </div>
-        <div class="hint" id="zhiboStatus"></div>
-        <label class="field" style="margin-top:10px">
-          <span>你的直播订阅地址（json / m3u / txt 自动识别）</span>
-          <input type="url" id="zhiboSubUrl" placeholder="https://example.com/live.m3u"/>
-        </label>
-        <div class="btn-row">
-          <button class="small primary" onclick="addZhiboSub()">添加订阅</button>
-        </div>
-        <div id="zhiboSubs" style="margin-top:8px"></div>
-      </div>
       <div class="card">
         <div class="card-title">观影统计</div>
         <p class="card-sub">近 30 天观看条数、时长、最常看。</p>
@@ -1295,6 +1259,8 @@ body.has-savebar .main{padding-bottom:128px}
         <div class="card-title">片库聚合 <span class="hint" id="poolAggHint"></span></div>
         <div class="hint">当前片库以顶部状态为准；本地池采集或快照池同步后在此浏览，点卡看多线路、点播回源后在页面内直接播放。听书/成人已过滤，不进聚合库。</div>
         <div class="pool-chips" id="poolChips"></div>
+        <div id="poolCatLibsBox" style="margin:8px 0"></div>
+        <div class="hint">每分类两个勾选、改完即保存：「独立库」在飞牛影视出「源池·分类」库卡；「分流虚拟库」并入现有虚拟库卡（电影→电影卡等）。可同勾（两边都有）也可都不勾。作用于当前激活池，本地池/快照池切换后库卡内容跟随激活池；成人另受福利开关门控，听书不建库，「其它」无对应虚拟库只能独立库。</div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
           <input type="text" id="poolBrowseQ" placeholder="搜片名" style="flex:1;min-width:140px"/>
           <select id="poolBrowseSort" onchange="poolBrowse(1)"><option value="updated">更新时间</option><option value="year">年份</option><option value="sources">源数</option><option value="score">健康分</option><option value="title">片名</option></select>
@@ -1303,6 +1269,12 @@ body.has-savebar .main{padding-bottom:128px}
           <button class="small" onclick="poolBrowse(1)">搜索片库</button>
         </div>
         <div class="hint" id="poolBrowseHint"></div>
+        <div class="btn-row" style="margin:8px 0">
+          <button class="small" onclick="poolIntegrity()">缺集/重复体检</button>
+          <button class="small" onclick="poolPending()">待确认纠错（其它类/疑似重复）</button>
+        </div>
+        <div id="poolIntegrityOut"></div>
+        <div id="poolPendingOut"></div>
         <div id="poolVideos" style="margin-top:10px"></div>
         <div class="btn-row"><button class="small" onclick="poolBrowse(poolPage-1)">上一页</button><button class="small" onclick="poolBrowse(poolPage+1)">下一页</button></div>
         <div id="poolVideoDetail" style="margin-top:10px"></div>
@@ -1312,7 +1284,7 @@ body.has-savebar .main{padding-bottom:128px}
       <div id="poolPanel-import" style="display:none">
       <div class="card">
         <div class="card-title">导入资源</div>
-        <p class="card-sub">本地池由 fnStream 现有源一键导入登记并采集；快照池填 .db/.db.gz 地址更新（校验表结构/meta/行数/quick_check，备份换库失败回滚，成功切到快照池），或直接上传。双池互不覆盖。</p>
+        <p class="card-sub">本地池由 fnStream 现有源一键导入登记并采集；快照池填 .db/.db.gz 地址更新（同步文件名 fnstream_source_pool.db.gz，旧名 ainibox_source_pool.db.gz 兼容；校验表结构/meta/行数/quick_check，备份换库失败回滚，成功切到快照池），或直接上传（上限 300MB，解压后亦 ≤300MB）。双池互不覆盖。</p>
         <div style="display:flex;gap:8px;flex-wrap:wrap;margin:10px 0">
           <button class="small" id="poolLocalBtn" onclick="poolSwitch('local')">本地池</button>
           <button class="small" id="poolSnapBtn" onclick="poolSwitch('snapshot')">快照池</button>
@@ -1324,7 +1296,7 @@ body.has-savebar .main{padding-bottom:128px}
           <button class="small" onclick="poolCancel()">■ 停止任务</button>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-          <input type="text" id="poolSnapUrl" placeholder="https://…/ainibox_source_pool.db.gz" style="flex:3;min-width:220px"/>
+          <input type="text" id="poolSnapUrl" placeholder="https://…/fnstream_source_pool.db.gz" style="flex:3;min-width:220px"/>
           <button class="small primary" onclick="poolSnapUpdate()">更新快照</button>
           <input type="file" id="poolSnapFile" accept=".db,.gz" style="flex:2;min-width:180px"/>
           <button class="small" onclick="poolSnapUpload()">上传快照</button>
@@ -1342,9 +1314,19 @@ body.has-savebar .main{padding-bottom:128px}
           <label>导出健康分≥<input type="number" id="poolMinScore" value="60" min="0" max="100" style="width:64px"/></label>
           <button class="small" onclick="poolSaveSettings()">保存设置</button>
           <button class="small primary" onclick="poolExportInfo()">导出优质源订阅</button>
-          <label style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="poolCatLibs" checked/> 聚合分流到各库（短剧/剧集/动漫/电影/综艺/少儿/纪录片/成人）</label>
+          <span class="hint">分类独立库/分流勾选在「片库聚合」页</span>
         </div>
-        <div class="hint" id="poolCatLibsHint">聚合数据分流进现有虚拟库卡（热门短剧/剧集/动漫/电影/综艺/少儿/纪录片），不再出「源池·分类」独立库卡；成人数据只在福利开关开启时进成人虚拟库，听书不分流。</div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px">
+          <b>线路优选权重</b>
+          <label>健康 <input type="number" id="poolRuleHealth" value="60" min="0" max="100" style="width:56px"/></label>
+          <label>延迟 <input type="number" id="poolRuleLatency" value="15" min="0" max="100" style="width:56px"/></label>
+          <label>可用率 <input type="number" id="poolRuleAvail" value="10" min="0" max="100" style="width:56px"/></label>
+          <label>画质 <input type="number" id="poolRuleQuality" value="10" min="0" max="100" style="width:56px"/></label>
+          <label>新鲜度 <input type="number" id="poolRuleFresh" value="5" min="0" max="100" style="width:56px"/></label>
+          <button class="small" onclick="poolSaveSettings()">保存权重</button>
+          <span class="hint">只排源池详情线路顺序并显示解释分，不改播放竞速；未测维度按中性分并明示，停用线路沉底。</span>
+        </div>
+        <div class="hint" id="poolCatLibsHint"></div>
         <div class="hint">按「启用中 + 最近存活 + 健康分达标」导出 TVBox JSON（CMS/py）；idj/guoapp/drpy/T4 无可移植形态不导出。局域网设备扫码添加，订阅每次拉取自动刷新。连败 20 次自动停用不删除，可在源健康池恢复。</div>
         <div id="poolExport" style="margin-top:8px"></div>
       </div>
@@ -1377,7 +1359,7 @@ body.has-savebar .main{padding-bottom:128px}
           与 <strong>远程 JS 爬虫源（DRPY）</strong>
           <!-- <<< PRIVATE:DRPY -->
           能直接播放的<strong>自动启用</strong>；P2P/磁力/云盘等慢源与脚本暂未就绪的源导入后默认关闭，可在结果里开启或补传；
-          网盘/直播/无法识别的源跳过并说明原因。</p>
+          网盘/无法识别的源跳过并说明原因。</p>
         <div class="row"><input type="text" id="subUrl" placeholder="配置订阅 URL（支持 T4 / base64 / 多订阅聚合）" style="flex:2"/>
           <button class="primary small" onclick="importSubscription('url')">按 URL 导入</button>
         </div>
@@ -1643,12 +1625,12 @@ body.has-savebar .main{padding-bottom:128px}
           <input type="text" id="segDirectHosts" placeholder="cdn.example.com, another.example.com" style="width:100%"/><span class="sub">填 CDN 域名或后缀；子域自动命中（example.com 命中 a.example.com）</span></label>
         <label class="field" style="max-width:220px"><span>点播清单缓存（秒）</span>
           <input type="number" id="playlistTtlVod" min="60" max="3600" style="width:100%"/><span class="sub">带 ENDLIST 的点播清单缓存时长；默认 600。分片 URL 带时效签名的源调大前先实测签名有效期</span></label>
-        <label class="field" style="max-width:220px"><span>直播清单缓存（秒）</span>
-          <input type="number" id="playlistTtlLive" min="30" max="600" style="width:100%"/><span class="sub">直播清单缓存时长；默认 120，一般不需要调</span></label>
+        <label class="field" style="max-width:220px"><span>动态清单缓存（秒）</span>
+          <input type="number" id="playlistTtlLive" min="30" max="600" style="width:100%"/><span class="sub">动态清单（无结束标记）缓存时长；默认 120，一般不需要调</span></label>
         <label class="switch-row"><input type="checkbox" id="midPlaybackSwitch"/>
           <span>播放中静默换线<span class="sub">自动起播的线路在播放中变慢时，按已实测的分片耗时/吞吐静默切到同集更快的线，不打断播放；手动选线不受影响，30 秒内最多换一次</span></span></label>
         <label class="switch-row"><input type="checkbox" id="skipIntroEnabled"/>
-          <span>跳过片头<span class="sub">剧集点播时从播放清单剪掉片头分片，从片头后开始播；只对剧集生效，电影/直播不剪；本页设置，保存后对全部客户端生效</span></span></label>
+          <span>跳过片头<span class="sub">剧集点播时从播放清单剪掉片头分片，从片头后开始播；只对剧集生效，电影不剪；本页设置，保存后对全部客户端生效</span></span></label>
         <label class="field" style="max-width:260px"><span>片头跳过（秒，0-300）</span>
           <input type="number" id="skipIntroSeconds" min="0" max="300" style="width:100%"/></label>
         <label class="switch-row"><input type="checkbox" id="skipOutroEnabled"/>
@@ -1688,7 +1670,7 @@ body.has-savebar .main{padding-bottom:128px}
         <div id="adfStatus" class="muted sm" style="margin-top:6px">正在加载去广告规则…</div>
         <div style="margin-top:12px">
           <div style="font-size:13px;font-weight:600">我的去广告规则（自定义）</div>
-          <p class="muted sm" style="margin:4px 0">内置规则没去掉的广告，可以自己加规则：一行一条，保存后对新播放生效（正在播的不受影响）。直播不应用自定义规则。</p>
+          <p class="muted sm" style="margin:4px 0">内置规则没去掉的广告，可以自己加规则：一行一条，保存后对新播放生效（正在播的不受影响）。动态清单不应用自定义规则。</p>
           <textarea id="adfUserRules" rows="4" style="width:100%;font-family:monospace;font-size:12px" placeholder="一行一条，例如：domain:ads.example.com"></textarea>
           <div class="btn-row"><button class="primary small" onclick="saveAdUserRules()">保存我的规则</button>
             <button class="small" onclick="fillAdRuleExamples()">填入示例</button></div>
@@ -1821,7 +1803,7 @@ body.has-savebar .main{padding-bottom:128px}
       </header>
       <div class="card">
         <div class="card-title">🎬 飞流 fnStream</div>
-        <p class="card-sub">为飞牛影视注入多源在线影视、短剧与直播（自定义订阅），原生搜索、媒体库与播放器直接可用；支持源代理（socks5/socks5h/http/https）。不内置任何资源与频道，内容由你自行添加的接口与订阅提供。</p>
+        <p class="card-sub">为飞牛影视注入多源在线影视与短剧，原生搜索、媒体库与播放器直接可用；支持源代理（socks5/socks5h/http/https）。不内置任何资源，内容由你自行添加的接口与订阅提供。</p>
         <div class="stack sm muted">
           <div>开发作者：<a href="https://github.com/funwukong/fnStream" target="_blank" rel="noopener">funwukong</a></div>
         </div>
@@ -1835,7 +1817,7 @@ body.has-savebar .main{padding-bottom:128px}
 
       <div class="card">
         <div class="card-title">一键重置</div>
-        <p class="card-sub">「重置订阅数据」只清订阅/插件/独立库/直播订阅，回到最初安装状态，保留管理令牌、账号授权、TMDB Key、去广告订阅与你上传的 .db 独立库。「重置所有设置」清空全部设置与资源站列表（含 .db 独立库）。</p>
+        <p class="card-sub">「重置订阅数据」只清订阅/插件/独立库，回到最初安装状态，保留管理令牌、账号授权、TMDB Key、去广告订阅与你上传的 .db 独立库。「重置所有设置」清空全部设置与资源站列表（含 .db 独立库）。</p>
         <div class="btn-row">
           <button class="btn danger small" onclick="resetSubscriptions()">一键重置订阅数据</button>
           <button class="btn danger small" onclick="resetAll()">一键重置所有设置</button>
@@ -1983,7 +1965,7 @@ function toast(m,kind){const t=$("toast");t.textContent=m;t.className="show "+(k
 function esc(s){return String(s==null?"":s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));}
 async function jget(p,timeoutMs){const ctrl=new AbortController();
   const t=setTimeout(()=>ctrl.abort(),timeoutMs||15000);
-  const protectedRead=p.startsWith("/v/api/ext/sourcepool/")||p==="/v/api/ext/source/export"||p==="/v/api/ext/catvod/credentials"||p.startsWith("/v/api/ext/dblib/list")||p.startsWith("/v/api/ext/dblib/browse");
+  const protectedRead=p.startsWith("/v/api/ext/sourcepool/")||p==="/v/api/ext/source/export"||p==="/v/api/ext/catvod/credentials"||p.startsWith("/v/api/ext/dblib/list")||p.startsWith("/v/api/ext/dblib/browse")||p.startsWith("/v/api/ext/device/");
   const headers=protectedRead||p==="/v/api/ext/admin/token"?{"x-fnmedia-ui":"1"}:{};
   try{const r=await fetch(p,{signal:ctrl.signal,headers});
     if(protectedRead&&r.status===401)showAdminLogin("请重新登录管理页");
@@ -2186,7 +2168,15 @@ async function removeDblib(id,name){
 }
 
 /* ---------- 源池（新增） ---------- */
-let poolCur="",poolPage=1,poolTimer=null,poolCatCur="",POOL_TAB="health",SRC_TAB="list"; /* poolCur 空=未定，首次 overview 不带 pool，后端回 active_pool 后再赋值，避免前后不一致 */
+let poolCur="",poolPage=1,poolTimer=null,poolCatCur="",POOL_TAB="health",SRC_TAB="list";
+let poolCatStandalone=new Set(),poolCatMerge=new Set();
+async function poolCatLibToggle(){
+  poolCatStandalone=new Set([...document.querySelectorAll("[data-poolcat-standalone]:checked")].map(x=>x.dataset.poolcatStandalone));
+  poolCatMerge=new Set([...document.querySelectorAll("[data-poolcat-merge]:checked")].map(x=>x.dataset.poolcatMerge));
+  const j=await jpost("/v/api/ext/sourcepool/settings",{cat_standalone:[...poolCatStandalone],cat_merge:[...poolCatMerge]});
+  toast(j.code===0?"分类库勾选已保存，飞牛影视刷新库卡生效":(j.msg||"保存失败"),j.code===0?"ok":"fail");
+  if(j.code===0)loadSourcePool();
+} /* poolCur 空=未定，首次 overview 不带 pool，后端回 active_pool 后再赋值，避免前后不一致 */
 const POOL_CATS=[["","全部"],["dy","电影"],["ds","剧集"],["dm","动漫"],["zy","综艺"],["dj","短剧"],["jl","纪录片"],["se","少儿"],["other","其它"]];
 function poolTab(t){POOL_TAB=t;["health","aggregate","import","export"].forEach(x=>{$("poolPanel-"+x).style.display=x===t?"":"none";$("poolTab-"+x).className=x===t?"active":"";});if(t==="aggregate")poolBrowse(poolPage);}
 /* 资源站页内页签：源列表 / 源池。源列表卡片仍直属 page-sources，
@@ -2269,10 +2259,21 @@ async function loadSourcePool(){
   $("poolAutoMin").value=d.settings.auto_check_minutes||0;
   $("poolMinScore").value=d.settings.export_min_score;
   $("poolPages").value=d.settings.collect_pages;
-  $("poolCatLibs").checked=d.settings.cat_libs_enabled!==false;
+  const lr=d.settings.line_rules||{};
+  [["poolRuleHealth","health"],["poolRuleLatency","latency"],["poolRuleAvail","avail"],["poolRuleQuality","quality"],["poolRuleFresh","fresh"]].forEach(([id,k])=>{const el=$(id);if(el&&lr[k]!=null)el.value=lr[k];});
   const cl=d.cat_libs||{};const cc=cl.counts||{};const cn=cl.names||{};
-  $("poolCatLibsHint").textContent="分流库："+Object.keys(cn).map(k=>cn[k]+" "+(cc[k]||0)+"部").join(" · ")+"；成人"+(cl.adult_on?"已随福利开关进成人虚拟库":"福利开关关时不分流")+"，听书不分流，分流进现有虚拟库卡不出独立库卡。";
+  poolCatStandalone=new Set(cl.standalone||[]);poolCatMerge=new Set(cl.merge||[]);
+  const mergeable=new Set(cl.mergeable||[]);
+  const order=["dy","ds","dm","zy","dj","jl","se","other","adult"];
+  $("poolCatLibsBox").innerHTML='<div style="display:flex;gap:8px;flex-wrap:wrap">'
+    +order.filter(k=>cn[k]).map(k=>'<span style="border:1px solid var(--line);border-radius:10px;padding:6px 10px;display:inline-flex;gap:8px;align-items:center"><b>'+esc(cn[k].replace("源池·",""))+'</b><span class="hint">'+(cc[k]||0)+'部</span>'
+      +'<label><input type="checkbox" data-poolcat-standalone="'+k+'" '+(poolCatStandalone.has(k)?"checked":"")+' onchange="poolCatLibToggle()"/> 独立库</label>'
+      +(mergeable.has(k)?'<label><input type="checkbox" data-poolcat-merge="'+k+'" '+(poolCatMerge.has(k)?"checked":"")+' onchange="poolCatLibToggle()"/> 分流虚拟库</label>':'<span class="hint">无虚拟库</span>')
+      +(k==="adult"?'<span class="hint">'+(cl.adult_on?"福利开":"福利关不显示")+'</span>':"")
+      +'</span>').join("")+'</div>';
+  $("poolCatLibsHint").textContent="独立库："+([...poolCatStandalone].map(k=>cn[k]||k).join("、")||"无")+"；分流虚拟库："+([...poolCatMerge].map(k=>cn[k]||k).join("、")||"无")+"（当前激活池："+(cl.active_pool==="snapshot"?"快照池":"本地池")+"）";
   $("poolSnapHint").textContent=d.snapshot_exists?"已有快照池，可切换查看":"尚无快照池";
+  window._poolSourcesData=d.sources;
   $("poolSources").innerHTML=d.sources.map(s=>{
     const score=s.score==null?"未测":s.score;
     const color=s.score==null?"var(--muted,#888)":s.score>=75?"var(--ok,#16a34a)":s.score>=50?"#d97706":"var(--err,#dc2626)";
@@ -2285,7 +2286,9 @@ async function loadSourcePool(){
     +'<button class="small" onclick="poolCheckOne('+s.id+',\'deep\')">深测</button>'
     +'<button class="small" onclick="poolCollectOne('+s.id+')">采它片库</button>'
     +'<button class="small" onclick="poolSourceDetail('+s.id+')">统计详情</button>'
-    +'<button class="small" onclick="poolToggle('+s.id+','+(!s.enabled)+')">'+(s.enabled?"停用":"启用")+'</button></div></div>';
+    +'<button class="small" onclick="poolToggle('+s.id+','+(!s.enabled)+')">'+(s.enabled?"停用":"启用")+'</button>'
+    +(poolCur==="snapshot"?'<button class="small" onclick="poolDeleteSource('+s.id+')">删除源</button>':"")
+    +'</div></div>';
   }).join("")||'<div class="muted sm">暂无源</div>';
   return d;
 }
@@ -2297,6 +2300,13 @@ async function poolCollectOne(id){const j=await jpost("/v/api/ext/sourcepool/col
 async function poolCancel(){await jpost("/v/api/ext/sourcepool/cancel",{});toast("已请求停止，已完成部分保留");setTimeout(loadSourcePool,800);}
 async function poolRecover(){const j=await jpost("/v/api/ext/sourcepool/recover",{});toast(j.code===0?("已恢复 "+(j.data.recovered||[]).length+" 个自动停用源"):j.msg,j.code===0?"ok":"fail");loadSourcePool();}
 async function poolToggle(id,enabled){const j=await jpost("/v/api/ext/sourcepool/toggle",{pool:poolCur,id,enabled});toast(j.code===0?(enabled?"已启用":"已停用（不删除，可恢复）"):j.msg,j.code===0?"ok":"fail");loadSourcePool();}
+async function poolDeleteSource(id){
+  const s=(window._poolSourcesData||[]).find(x=>x.id===id)||{};
+  if(!confirm("删除快照池源「"+(s.name||id)+"」？\n该源的线路与体检记录一并删除；只属于它的影片（库内 "+(s.videos||0)+" 部中的独占部分）一并删除，与其它源共享的影片保留其它线路。\n删除后下次上传/同步快照同源也不会恢复。此操作不可撤销。"))return;
+  const j=await jpost("/v/api/ext/sourcepool/delete-source",{pool:"snapshot",id});
+  toast(j.code===0?("已删除源「"+j.data.name+"」，清线路 "+j.data.links+" 条、独占影片 "+j.data.orphan_videos+" 部"):j.msg,j.code===0?"ok":"fail");
+  loadSourcePool();poolBrowse(1);
+}
 async function poolSourceDetail(id){
   const j=await jget("/v/api/ext/sourcepool/source?pool="+poolCur+"&id="+id,30000);
   if(j.code!==0){toast(j.msg,"fail");return;}
@@ -2327,12 +2337,17 @@ async function poolBrowse(page){
 async function poolVideo(vid){
   const j=await jget("/v/api/ext/sourcepool/video?pool="+poolCur+"&vid="+encodeURIComponent(vid),30000);
   if(j.code!==0){toast(j.msg,"fail");return;}
-  const d=j.data;
+  const d=j.data;window._poolDetail=d;
+  const catOpts=POOL_CATS.filter(c=>c[0]).map(c=>'<option value="'+c[0]+'"'+(d.cat===c[0]?" selected":"")+'>'+c[1]+'</option>').join("");
   $("poolVideoDetail").innerHTML='<div class="card"><div class="card-title">'+esc(d.title)+' <span class="hint">'+esc(d.year||"")+" "+esc(d.type_name||"")+'</span></div>'
-  +d.lines.map(l=>'<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:6px 0"><span>'+esc(l.source_name)+'（'+esc(l.kind)+'，健康分 '+(l.score==null?"未测":l.score)+'）'+esc(l.remarks||"")+'</span>'
+  +'<div class="hint">线路按优选规则排序（权重在「策略与导出」调）：规则分越高越靠前。</div>'
+  +d.lines.map((l,li)=>'<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:6px 0"><span><b>规则分 '+esc(l.rule_score)+'</b> '+esc(l.source_name)+'（'+esc(l.kind)+'，健康分 '+(l.score==null?"未测":l.score)+'）'+esc(l.remarks||"")+'<br/><span class="hint">'+esc(l.rule_reason||"")+'</span></span>'
     +(l.playable?'<button class="small primary" onclick="poolResolve(\''+esc(d.vid)+'\','+l.source_row_id+')">点播回源</button>':'<span class="hint">'+esc(l.note)+'</span>')
+    +(d.lines.length>1?'<button class="small" onclick="poolSplitIdx('+li+')">拆成独立影片</button>':"")
     +'</div>').join("")
-  +'<div class="btn-row"><button class="small" onclick="poolReverse(\''+esc(d.title).replace(/'/g,"\\'")+'\')">向本地源实时反查</button></div>'
+  +'<div class="btn-row" style="align-items:center"><label>改分类 <select id="poolCorrectCat">'+catOpts+'</select></label><button class="small" onclick="poolCorrectVideo()">保存单片纠错</button>'
+  +'<button class="small" onclick="poolReverse(\''+esc(d.title).replace(/'/g,"\\'")+'\')">向本地源实时反查</button></div>'
+  +'<div class="hint">纠错映射持久保存：换快照/再采集自动套用；成人/听书不纠错。</div>'
   +'<div id="poolResolveOut"></div></div>';
   $("poolVideoDetail").scrollIntoView({behavior:"smooth"});
 }
@@ -2376,6 +2391,78 @@ async function poolReverse(title){
   $("poolResolveOut").innerHTML='<div class="hint">已反查 '+j.data.searched_sources+' 个本地源，命中 '+j.data.items.length+' 条（在飞牛搜索同名即可播放）</div>'
   +j.data.items.map(x=>'<div>'+esc(x.title)+" "+esc(x.year||"")+" · "+esc(x.provider)+" · "+esc((x.lines||[]).join("/"))+'</div>').join("");
 }
+async function poolIntegrity(){
+  const j=await jget("/v/api/ext/sourcepool/integrity?pool="+poolCur,60000);
+  if(j.code!==0){toast(j.msg,"fail");return;}
+  const d=j.data,s=d.summary;
+  $("poolIntegrityOut").innerHTML='<div class="card"><div class="card-title">缺集/重复体检（'+esc(d.pool)+'池）</div>'
+  +'<div class="hint">影片 '+s.videos+' · 线路 '+s.links+' · 失效线路 '+s.dead_links+'（'+Math.round(s.dead_link_ratio*1000)/10+'%）· 无线路影片 '+s.orphan_videos+' · 无海报 '+s.no_pic+' · 无年份 '+s.no_year+' · 其它类 '+s.other_cat+'</div>'
+  +'<div class="hint">集数不一致 '+s.gap_videos+' 部 · 同名重复组 '+s.dup_name_groups+' · 同源重复线路组 '+s.dup_line_groups+'</div>'
+  +d.episode_gaps.slice(0,20).map(g=>'<div class="hint">缺集疑似：'+esc(g.title)+' '+esc(g.year||"")+' 线路集数 '+g.min_episodes+'~'+g.max_episodes+'（差 '+g.gap+'）</div>').join("")
+  +d.dup_names.slice(0,20).map(g=>'<div class="hint">同名重复：'+esc(g.norm_title)+' ×'+g.count+' 年份 '+esc(g.years||"")+'</div>').join("")
+  +d.dup_lines.slice(0,20).map(g=>'<div class="hint">同源多线路：'+esc(g.title)+' · '+esc(g.source_name)+' ×'+g.lines+'</div>').join("")
+  +'<div class="hint">'+esc(d.note)+'</div></div>';
+}
+async function poolPending(){
+  const j=await jget("/v/api/ext/sourcepool/pending-corrections?pool="+poolCur,60000);
+  if(j.code!==0){toast(j.msg,"fail");return;}
+  const d=j.data;window._poolPending=d;
+  const catOpts=sel=>POOL_CATS.filter(c=>c[0]).map(c=>'<option value="'+c[0]+'"'+(sel===c[0]?" selected":"")+'>'+c[1]+'</option>').join("");
+  let html='<div class="card"><div class="card-title">待确认纠错</div><div class="hint">「其它」类按原始 typeName 分布：选分类保存整类纠错，后续采集/换快照自动套用。</div>';
+  html+=d.other_types.map((t,i)=>'<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:6px 0"><span><b>'+esc(t.type_name||"（空）")+'</b> '+t.count+' 部</span><select id="poolTypeCat'+i+'">'+catOpts(t.suggest_cat)+'</select><button class="small" onclick="poolCorrectType('+i+')">保存整类纠错</button></div>').join("")||'<div class="hint">其它类为空</div>';
+  html+='<div class="hint" style="margin-top:10px">同名疑似重复：点「合并到第一条」把其余条目线路并入源数最多的一条（映射持久化）。</div>';
+  html+=d.dup_groups.map((g,gi)=>'<div style="margin:6px 0"><b>'+esc(g.norm_title)+'</b> ×'+g.count+' '
+    +g.items.map(x=>esc(x.title)+'('+esc(x.year||"无年份")+'/'+x.src_count+'源)').join("、")
+    +(g.items.length>1?' <button class="small" onclick="poolMergeGroupIdx('+gi+')">合并到第一条</button>':"")+'</div>').join("")||'<div class="hint">无同名重复组</div>';
+  const corr=d.corrections||{};
+  const rows=[];
+  Object.entries(corr.type_cat_map||{}).forEach(([k,v])=>rows.push(["type",k,"整类 "+k+" → "+v]));
+  Object.entries(corr.video_cat_map||{}).forEach(([k,v])=>rows.push(["video",k,"单片 "+k+" → "+v]));
+  Object.entries(corr.merge_map||{}).forEach(([k,v])=>rows.push(["merge",k,"合并 "+k+" → "+(v.title||v.vid)]));
+  Object.entries(corr.split_map||{}).forEach(([k,v])=>rows.push(["split",k,"拆分 → "+(v.title||v.vid)]));
+  window._poolCorrRows=rows;
+  html+='<div class="hint" style="margin-top:10px">已保存纠错映射 '+rows.length+' 条（删改分类类立即回派；删合并/拆分只停未来套用，存量不自动还原）：</div>'
+    +rows.map((r,ri)=>'<div class="hint">'+esc(r[2])+' <button class="small" onclick="poolRemoveCorrectionIdx('+ri+')">删除映射</button></div>').join("");
+  $("poolPendingOut").innerHTML=html+'</div>';
+}
+async function poolCorrectType(i){
+  const typeName=((window._poolPending||{}).other_types||[])[i].type_name;
+  const cat=$("poolTypeCat"+i).value;
+  const j=await jpost("/v/api/ext/sourcepool/correct-cat",{pool:poolCur,type_name:typeName,cat});
+  toast(j.code===0?("整类纠错已保存："+typeName):j.msg,j.code===0?"ok":"fail");
+  if(j.code===0){loadSourcePool();poolBrowse(1);poolPending();}
+}
+async function poolCorrectVideo(){
+  const vid=(window._poolDetail||{}).vid;
+  const cat=$("poolCorrectCat").value;
+  const j=await jpost("/v/api/ext/sourcepool/correct-cat",{pool:poolCur,vid,cat});
+  toast(j.code===0?"单片纠错已保存":j.msg,j.code===0?"ok":"fail");
+  if(j.code===0){loadSourcePool();poolBrowse(poolPage);poolVideo(vid);}
+}
+async function poolMergeGroupIdx(gi){
+  const g=((window._poolPending||{}).dup_groups||[])[gi];
+  const toVid=g.items[0].vid,fromVids=g.items.slice(1).map(x=>x.vid);
+  if(!confirm("把 "+fromVids.length+" 条同名条目的线路合并到第一条？映射会持久保存，换快照/再采集自动合并。"))return;
+  for(const fromVid of fromVids){
+    const j=await jpost("/v/api/ext/sourcepool/merge-videos",{pool:poolCur,from_vid:fromVid,to_vid:toVid});
+    if(j.code!==0){toast(j.msg,"fail");return;}
+  }
+  toast("合并完成","ok");loadSourcePool();poolBrowse(1);poolPending();
+}
+async function poolSplitIdx(li){
+  const d=window._poolDetail||{},l=(d.lines||[])[li]||{};
+  const vid=d.vid,sid=l.source_row_id,srcVodId=l.src_vod_id;
+  if(!confirm("把这条线路拆成独立影片？映射会持久保存，再采集不会并回。"))return;
+  const j=await jpost("/v/api/ext/sourcepool/split-line",{pool:poolCur,vid,source_row_id:sid,src_vod_id:srcVodId});
+  toast(j.code===0?("已拆分："+j.data.title):j.msg,j.code===0?"ok":"fail");
+  if(j.code===0){loadSourcePool();poolBrowse(poolPage);}
+}
+async function poolRemoveCorrectionIdx(ri){
+  const r=(window._poolCorrRows||[])[ri]||[];const kind=r[0],key=r[1];
+  const j=await jpost("/v/api/ext/sourcepool/remove-correction",{kind,key});
+  toast(j.code===0?"纠错映射已删除":j.msg,j.code===0?"ok":"fail");
+  if(j.code===0){loadSourcePool();poolBrowse(poolPage);poolPending();}
+}
 async function poolSnapUpdate(){
   await poolSaveSettings(true);
   const j=await jpost("/v/api/ext/sourcepool/snapshot-url",{url:$("poolSnapUrl").value.trim()});
@@ -2389,7 +2476,7 @@ async function poolSnapUpload(){
   if(j.code===0){poolCur="snapshot";loadSourcePool();poolBrowse(1);}
 }
 async function poolSaveSettings(silent){
-  const j=await jpost("/v/api/ext/sourcepool/settings",{snapshot_url:$("poolSnapUrl").value.trim(),snapshot_auto_daily:$("poolSnapDaily").checked,auto_check_minutes:parseInt($("poolAutoMin").value||"0",10),export_min_score:parseFloat($("poolMinScore").value||"60"),collect_pages:parseInt($("poolPages").value||"3",10),cat_libs_enabled:$("poolCatLibs").checked});
+  const j=await jpost("/v/api/ext/sourcepool/settings",{snapshot_url:$("poolSnapUrl").value.trim(),snapshot_auto_daily:$("poolSnapDaily").checked,auto_check_minutes:parseInt($("poolAutoMin").value||"0",10),export_min_score:parseFloat($("poolMinScore").value||"60"),collect_pages:parseInt($("poolPages").value||"3",10),line_rules:{health:parseFloat($("poolRuleHealth").value||"60"),latency:parseFloat($("poolRuleLatency").value||"15"),avail:parseFloat($("poolRuleAvail").value||"10"),quality:parseFloat($("poolRuleQuality").value||"10"),fresh:parseFloat($("poolRuleFresh").value||"5")},cat_standalone:[...poolCatStandalone],cat_merge:[...poolCatMerge]});
   if(!silent)toast(j.code===0?"源池设置已保存":j.msg,j.code===0?"ok":"fail");
   return j;
 }
@@ -2404,6 +2491,83 @@ async function poolExportInfo(){
   +(d.qr_png?'<img src="'+d.qr_png+'" alt="订阅二维码" style="width:220px;height:220px;background:#fff;border-radius:12px;margin-top:8px"/>':'<div class="hint">二维码组件不可用，请复制链接</div>');
 }
 
+/* ---------- 设备配对 ---------- */
+let DEVICE_ROWS=[];
+let DEVICE_CODE_TIMER=null;
+function deviceTimeText(ts){return ts?new Date(ts*1000).toLocaleString():"—";}
+async function loadDevicePairing(){
+  const msg=$("devicePairingMsg");
+  try{
+    const [acc,dev]=await Promise.all([
+      jget("/v/api/ext/device/accounts"),jget("/v/api/ext/device/devices")]);
+    if(acc.code!==0)throw new Error(acc.msg||"账号列表加载失败");
+    if(dev.code!==0)throw new Error(dev.msg||"设备列表加载失败");
+    const sel=$("deviceAccount"),prev=sel.value;
+    const accounts=(acc.data&&acc.data.accounts)||[];
+    sel.innerHTML=accounts.length?accounts.map(a=>
+      '<option value="'+esc(a.guid)+'">'+esc(a.name)+(a.is_admin?"（管理员）":"")+"</option>").join("")
+      :'<option value="">无可用飞牛账号</option>';
+    if(prev&&accounts.some(a=>a.guid===prev))sel.value=prev;
+    DEVICE_ROWS=(dev.data&&dev.data.devices)||[];
+    const box=$("deviceList");
+    if(!DEVICE_ROWS.length){
+      box.innerHTML='<div class="muted sm">暂无已配对设备</div>';
+    }else{
+      box.innerHTML=DEVICE_ROWS.map((d,i)=>
+        '<div class="row" style="align-items:center;gap:10px;padding:6px 0;border-top:1px solid var(--line)">'
+        +'<div style="flex:1;min-width:180px"><b>'+esc(d.name)+'</b>'
+        +(d.revoked?' <span class="hint">已撤销</span>':"")
+        +'<div class="hint">账号：'+esc(d.account_name||"未知")
+        +(d.is_admin?"（管理员）":"")+(d.account_missing?"（账号已删除/停用）":"")
+        +' · 配对：'+esc(deviceTimeText(d.created_at))
+        +' · 最后活跃：'+esc(deviceTimeText(d.last_seen_at))+'</div></div>'
+        +(d.revoked?"":'<button class="small" type="button" data-device-revoke="'+i+'">撤销</button>')
+        +'</div>').join("");
+      box.querySelectorAll("[data-device-revoke]").forEach(btn=>
+        btn.addEventListener("click",()=>revokeDevice(Number(btn.dataset.deviceRevoke))));
+    }
+    if(msg)msg.textContent="";
+  }catch(e){
+    if(msg)msg.textContent="设备配对加载失败："+e.message;
+  }
+}
+async function generateDeviceCode(){
+  const guid=$("deviceAccount").value;
+  if(!guid){toast("请先选择绑定账号","fail");return;}
+  const btn=$("deviceCodeBtn");btn.disabled=true;
+  try{
+    const j=await jpost("/v/api/ext/device/code",{account_guid:guid});
+    if(j.code!==0){toast(j.msg||"生成配对码失败","fail");return;}
+    $("deviceCodeBox").style.display="";
+    $("deviceCodeText").textContent=j.data.code;
+    let remain=Number(j.data.expires_in)||300;
+    const cd=$("deviceCodeCountdown");
+    const tick=()=>{
+      if(remain<=0){
+        clearInterval(DEVICE_CODE_TIMER);DEVICE_CODE_TIMER=null;
+        $("deviceCodeBox").style.display="none";
+        $("devicePairingMsg").textContent="配对码已过期，请重新生成";
+        loadDevicePairing();return;
+      }
+      cd.textContent="剩余 "+Math.floor(remain/60)+" 分 "+(remain%60)+" 秒";
+      remain-=1;
+    };
+    clearInterval(DEVICE_CODE_TIMER);tick();
+    DEVICE_CODE_TIMER=setInterval(tick,1000);
+    toast("配对码已生成","ok");
+  }catch(e){toast("生成配对码失败："+e.message,"fail");}
+  finally{btn.disabled=false;}
+}
+async function revokeDevice(idx){
+  const d=DEVICE_ROWS[idx];if(!d)return;
+  if(!confirm("撤销设备「"+d.name+"」？撤销后该设备立即无法访问。"))return;
+  const j=await jpost("/v/api/ext/device/revoke",{device_id:d.id});
+  if(j.code===0){toast("设备已撤销","ok");await loadDevicePairing();}
+  else toast(j.msg||"撤销失败","fail");
+}
+$("deviceCodeBtn").addEventListener("click",generateDeviceCode);
+$("deviceRefreshBtn").addEventListener("click",loadDevicePairing);
+
 /* ---------- 页面切换 ---------- */
 async function switchPage(page){
   const toPool=page==="sourcepool"; /* 旧源池页跳转兼容：资源站 + 源池页签 */
@@ -2417,7 +2581,7 @@ async function switchPage(page){
   });
   window.scrollTo(0,0);
   try{layoutOnPage(page);}catch(e){}
-  if(page==="overview"){renderOverview();startLivePoll();try{loadHealthCheck();}catch(e){}}
+  if(page==="overview"){renderOverview();startLivePoll();try{loadHealthCheck();}catch(e){}try{loadDevicePairing();}catch(e){}}
   else{stopLivePoll();clearTimeout(catalogTimer);}
   if(page==="library"){loadLibs().then(renderLibrary);try{loadDblibs();}catch(e){}}
   if(page==="search"){try{loadAdfilter();}catch(e){}try{renderAdvanced();}catch(e){}try{loadCacheMemory();
@@ -3054,7 +3218,6 @@ function renderLibrary(){
   if($("standaloneCatMax"))$("standaloneCatMax").value=CFG.standalone_cat_libs_max||60;
   if($("welfareEnabled"))$("welfareEnabled").checked=CFG.welfare_library_enabled===true;
   if($("t4Enabled"))$("t4Enabled").checked=CFG.t4_library_enabled!==false;
-  loadZhibo();
   if($("t4Libs"))$("t4Libs").innerHTML=LIBS.filter(x=>x.group==="t4").map(L=>libCardHtml(L,"📡")).join("");
   $("hotInterval").value=Math.round((CFG.hot_refresh_interval||21600)/3600);
   const c=STATUS.charts&&STATUS.charts.counts||{};
@@ -3116,115 +3279,6 @@ async function saveWelfareCfg(){
     if(r.code===0){Object.assign(CFG,body);toast(body.welfare_library_enabled?"已启用福利库":"已关闭福利库");}
     else{el.checked=!el.checked;toast(r.msg||"保存失败","fail");}
   }catch(e){el.checked=!el.checked;toast("保存失败","fail");}
-}
-async function loadZhibo(){
-  const el=$("zhiboStatus");if(!el)return;
-  try{
-    const r=await jget("/v/api/ext/zhibo/status");
-    if(r.code!==0)return;
-    const d=r.data||{};
-    if($("zhiboEnabled"))$("zhiboEnabled").checked=d.enabled!==false;
-    if($("zhiboHideDead"))$("zhiboHideDead").checked=d.hide_dead!==false;
-    if($("zhiboModeDirect"))$("zhiboModeDirect").checked=d.direct===true;
-    if($("zhiboModeProxy"))$("zhiboModeProxy").checked=d.direct!==true;
-    if($("zhiboUaAutoProxy"))$("zhiboUaAutoProxy").checked=d.ua_auto_proxy!==false;
-    if($("zhiboAutoRefresh"))$("zhiboAutoRefresh").checked=d.auto_refresh!==false;
-    const uaInput=$("zhiboUa"),uaPreset=$("zhiboUaPreset");
-    if(uaPreset&&!uaPreset.dataset.loaded){
-      (d.ua_presets||[]).forEach(p=>{const o=document.createElement("option");o.value=p.value;o.textContent=p.name;uaPreset.appendChild(o);});
-      uaPreset.dataset.loaded="1";
-    }
-    if(uaInput){uaInput.value=d.ua||"";uaInput.dataset.loaded="1";}
-    if(uaPreset)uaPreset.value=(d.ua_presets||[]).some(p=>p.value===d.ua)?d.ua:"";
-    const lr=$("zhiboLastRefresh");
-    if(lr)lr.textContent=d.last_refresh_at?("上次刷新："+new Date(d.last_refresh_at*1000).toLocaleString()):"尚未刷新过";
-    const parts=[];
-    parts.push(d.enabled===false?"已关闭":((d.subscriptions||[]).length?("库内 "+(d.channels_visible||0)+" 个频道（guoapp直播 "+(d.channels_guoapp||0)+" · 自定义订阅 "+(d.channels_custom||0)+"，同台合并只出一张卡）"):"尚未添加订阅，添加后直播库会出现"));
-    if(d.channels_hidden_dead)parts.push("隐藏失效 "+d.channels_hidden_dead+" 个");
-    if(d.channels_hidden_category)parts.push("隐藏未勾类别 "+d.channels_hidden_category+" 个");
-    if(d.channels_merged_same)parts.push("合并同台 "+d.channels_merged_same+" 个");
-    renderZhiboCategories(d.categories||[]);
-    if(d.last_ok===false&&(d.subscriptions||[]).length)parts.push("⚠️ 上次刷新失败，沿用旧数据");
-    if(d.subscriptions_failed)parts.push("⚠️ "+d.subscriptions_failed+" 个订阅拉取失败，沿用旧数据");
-    el.textContent=parts.join(" · ");
-    renderZhiboSubs(d.subscriptions||[]);
-  }catch(e){el.textContent="";}
-}
-const ZB_CAT_LABELS={"18频道":"测试频道"};
-function renderZhiboCategories(cats){
-  const box=$("zhiboCategories");if(!box)return;
-  box.innerHTML=cats.map(c=>`<label><input type="checkbox" class="zhibo-cat" value="${esc(c.name)}" ${c.enabled?"checked":""} onchange="saveZhiboCfg()"/> ${esc(ZB_CAT_LABELS[c.name]||c.label||c.name)}<span class="sub">（${c.channels||0}）</span></label>`).join("");
-}
-function renderZhiboSubs(subs){
-  const box=$("zhiboSubs");if(!box)return;
-  if(!subs.length){box.innerHTML="";return;}
-  const row=s=>{
-    const epg=s.epg_channels?(" · 节目单 "+s.epg_channels+" 台"):"";
-    const st=s.enabled===false?"已停用":(s.last_ok===false?"⚠️ 拉取失败，沿用旧数据":((s.channels||0)+" 个频道"+epg+(s.format?" · "+esc(s.format):"")));
-    const tag=s.managed?'<span class="tag">guoapp安装</span>':'<span class="tag" style="color:#0a7">自定义订阅</span>';
-    const label=s.managed?esc(s.name||"直播频道 zhibo"):esc(s.url);
-    const ctl=s.managed
-      ? `<span class="sub">随 guoapp 模块启停/删除 · 每 ${s.refresh_minutes||15} 分钟刷新</span>`
-      : `<button class="small" onclick="toggleZhiboSub('${esc(s.id)}',${s.enabled===false})">${s.enabled===false?"启用":"停用"}</button>`;
-    const del=s.managed?"":`<button class="small" onclick="removeZhiboSub('${esc(s.id)}')">删除</button>`;
-    return `<div style="display:flex;gap:8px;align-items:center;margin:6px 0;flex-wrap:wrap">
-      <span style="flex:1;min-width:180px;word-break:break-all">${tag} ${label}<span class="sub"> ${st}</span></span>
-      ${ctl}
-      <button class="small" onclick="refreshZhiboSub('${esc(s.id)}')">刷新</button>
-      ${del}
-    </div>`;
-  };
-  const guo=subs.filter(x=>x.managed),custom=subs.filter(x=>!x.managed);
-  let h="";
-  if(guo.length)h+='<div class="card-title" style="margin-top:10px">guoapp 安装的直播</div>'+guo.map(row).join("");
-  if(custom.length)h+='<div class="card-title" style="margin-top:10px">自定义订阅直播</div>'+custom.map(row).join("");
-  box.innerHTML=h;
-}
-async function addZhiboSub(){
-  const url=($("zhiboSubUrl").value||"").trim();
-  if(!url){toast("请填写订阅地址","fail");return;}
-  const r=await jpost("/v/api/ext/zhibo/subscription/add",{url});
-  if(r.code===0){toast("订阅已添加");$("zhiboSubUrl").value="";loadZhibo();}
-  else toast(r.msg||"添加失败","fail");
-}
-async function toggleZhiboSub(id,enabled){
-  const r=await jpost("/v/api/ext/zhibo/subscription/toggle",{id,enabled});
-  if(r.code===0)loadZhibo();else toast(r.msg||"操作失败","fail");
-}
-async function refreshZhiboSub(id){
-  const r=await jpost("/v/api/ext/zhibo/subscription/refresh",{id});
-  if(r.code===0){toast("订阅已刷新");loadZhibo();}
-  else toast(r.msg||"刷新失败","fail");
-}
-async function removeZhiboSub(id){
-  const r=await jpost("/v/api/ext/zhibo/subscription/remove",{id});
-  if(r.code===0){toast("订阅已删除");loadZhibo();}
-  else toast(r.msg||"删除失败","fail");
-}
-function applyZhiboUaPreset(){
-  const preset=$("zhiboUaPreset"),input=$("zhiboUa");
-  if(!preset||!input)return;
-  input.value=preset.value;
-  input.dataset.loaded="1";
-  saveZhiboCfg();
-}
-async function saveZhiboCfg(){
-  const body={enabled:$("zhiboEnabled").checked,hide_dead:$("zhiboHideDead").checked,direct:!!($("zhiboModeDirect")&&$("zhiboModeDirect").checked)};
-  if($("zhiboUaAutoProxy"))body.ua_auto_proxy=$("zhiboUaAutoProxy").checked;
-  if($("zhiboAutoRefresh"))body.auto_refresh=$("zhiboAutoRefresh").checked;
-  const uaInput=$("zhiboUa");
-  if(uaInput&&uaInput.dataset.loaded)body.ua=uaInput.value.trim();
-  const catBoxes=document.querySelectorAll(".zhibo-cat");
-  if(catBoxes.length)body.categories=[...catBoxes].filter(x=>x.checked).map(x=>x.value);
-  const r=await jpost("/v/api/ext/zhibo/config",body);
-  if(r.code===0){toast("直播设置已保存");loadZhibo();}
-  else toast(r.msg||"保存失败","fail");
-}
-async function refreshZhibo(){
-  const el=$("zhiboStatus");if(el)el.textContent="刷新中…";
-  const r=await jpost("/v/api/ext/zhibo/refresh",{});
-  if(r.code===0){toast("直播订阅已刷新");loadZhibo();}
-  else toast(r.msg||"刷新失败","fail");
 }
 function renderAdvanced(){
   if(!CFG)return;
@@ -4417,7 +4471,7 @@ function renderSubResult(d){
   if(dr && dr.error){h+='<div class="hint" style="color:var(--danger)">远程JS导入失败：'+esc(dr.error)+'</div>';}
   // 跳过
   if(skips.length){
-    h+='<details class="subgrp" style="margin-top:8px"><summary class="subgrp-t" style="cursor:pointer">⏭️ 跳过 '+ (d.skipped||skips.length) +' 个（网盘/直播/无法识别/探测失败）</summary>';
+    h+='<details class="subgrp" style="margin-top:8px"><summary class="subgrp-t" style="cursor:pointer">⏭️ 跳过 '+ (d.skipped||skips.length) +' 个（网盘/无法识别/探测失败）</summary>';
     const by={};skips.forEach(s=>{const r=s.reason||"其他";(by[r]=by[r]||[]).push(s.name);});
     Object.keys(by).forEach(r=>{h+='<div class="subrow muted"><span>'+esc(by[r].slice(0,10).join("、"))+(by[r].length>10?" 等":"")+'</span><span class="tag">'+esc(r)+'</span></div>';});
     h+='</details>';
@@ -4739,7 +4793,7 @@ function renderSubInstall(){
       +'" data-key="'+esc(r.key||"")+'" data-guo="'+esc(r.guoId||"")
       +'" data-name="'+esc(r.name)+'" title="勾选批量操作" '
       +'style="width:14px;height:14px;accent-color:var(--accent)"/> ':'';
-    const compat=r.kind==="guoapp"?'<span class="tag" style="opacity:.7">'+esc(r.compat)+'</span>'+(r.live?'<span class="tag">直播库·节目单</span>':''):'';
+    const compat=r.kind==="guoapp"?'<span class="tag" style="opacity:.7">'+esc(r.compat)+'</span>':'';
     let ctl="";
     if(r.installed){
       const tag=r.enabled?'<span class="tag">已启用</span>'
@@ -5586,7 +5640,7 @@ async function resetAll(){
   }catch(e){$("resetMsg").textContent="重置失败："+e.message;toast("重置失败："+e.message,"fail");}
 }
 async function resetSubscriptions(){
-  if(!confirm("确定重置订阅数据？\n\n将清空全部订阅、插件、独立库与直播订阅，回到最初安装状态。\n管理令牌、账号授权、TMDB Key、去广告订阅保留。\n你上传的 .db 独立库保留，不会被删。"))return;
+  if(!confirm("确定重置订阅数据？\n\n将清空全部订阅、插件、独立库，回到最初安装状态。\n管理令牌、账号授权、TMDB Key、去广告订阅保留。\n你上传的 .db 独立库保留，不会被删。"))return;
   if(!confirm("再次确认：订阅与插件清空后不可恢复（.db 独立库保留），继续？"))return;
   try{
     const j=await jpost("/v/api/ext/config/reset-subscriptions",{confirm:true});
@@ -5699,6 +5753,7 @@ async function init(){
   if(document.getElementById("page-xiaoya"))loadPriv();
   // <<< PRIVATE:CATVOD
   renderOverview(STATUS);
+  try{loadDevicePairing();}catch(e){}
   loadWhoami();
   startLivePoll();
 }
@@ -5717,7 +5772,7 @@ const LAY_ADVANCED=/高级设置|运行缓存清理|源健康画像|免责声明
 const LAY_GROUPS={
   overview:[["状态概览",/飞流服务|片库健康检查|版本更新|统计|虚拟媒体库/],
             ["设置与诊断",/界面与排序|实时播放诊断|运行诊断/]],
-  library:[["媒体库开关",/热门资源|海量片库|其他注入库|福利|T4 选片|直播频道/],
+  library:[["媒体库开关",/热门资源|海量片库|其他注入库|福利|T4 选片/],
            ["排序、权限与统计",/虚拟库位置|子账号可见权限|观影统计/]],
   sources:[["资源站",/资源站列表|T4 远程源/],
            ["质量与健康",/片源质量优先级|各源质量权重|源健康画像/],

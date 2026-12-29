@@ -1,4 +1,4 @@
-"""新增 catalog 分类：体育 / 直播 / 少儿 / 戏曲 / 音乐MV；TED 改名“教育”（标题已去 emoji）。
+"""新增 catalog 分类：体育 / 少儿 / 戏曲 / 音乐MV；TED 改名“教育”（标题已去 emoji）。
 
 测试先行：覆盖每个新分类的典型类名归属与关键边界（判定顺序）。
 """
@@ -14,11 +14,11 @@ def _cats():
 def test_new_categories_registered():
     cats = _cats()
     assert cats["sports"] == ("体育节目", "TV")
-    assert cats["live"] == ("直播视频", "TV")
+    assert "live" not in cats
     assert cats["kids"] == ("少儿", "Mix")
     assert cats["opera"] == ("戏曲", "Mix")
     assert cats["music"] == ("音乐MV", "Mix")
-    for c in ("sports", "live", "kids", "opera", "music"):
+    for c in ("sports", "kids", "opera", "music"):
         assert c in catalog.CATS
         assert catalog.catalog_mdb(c) == cats[c][1]
         assert catalog.catalog_title(c) == cats[c][0]
@@ -37,11 +37,11 @@ def test_sports_keywords():
     assert catalog.classify("格斗") == "sports"
 
 
-def test_live_keywords_and_tv_boundary():
-    assert catalog.classify("直播") == "live"
-    assert catalog.classify("现场直播") == "live"
-    # “电视直播”含“电视”，必须在 tv 判定之前截获，否则会被 _TV_KW 吸走。
-    assert catalog.classify("电视直播") == "live"
+def test_live_keywords_removed_and_tv_boundary():
+    # 电视直播模块已切除：直播类名不建分类路由，也不漏进剧集库。
+    assert catalog.classify("直播") is None
+    assert catalog.classify("现场直播") is None
+    assert catalog.classify("电视直播") is None
     assert catalog.classify("电视") == "tv"
 
 
@@ -94,10 +94,10 @@ def test_music_excludes_plain_gala():
 
 def test_new_categories_bypass_neutral_kw():
     # classify 成功即自然绕过 classify_source_class 的 _NEUTRAL_KW
-    # 拦截（“体育/赛事/音乐/MV/直播”都在中性表里），无需改该函数。
+    # 拦截（“体育/赛事/音乐/MV”都在中性表里），无需改该函数。
     assert catalog.classify_source_class("体育赛事", adult_allowed=False) == "sports"
     assert catalog.classify_source_class("音乐", adult_allowed=False) == "music"
-    assert catalog.classify_source_class("电视直播", adult_allowed=False) == "live"
+    assert catalog.classify_source_class("电视直播", adult_allowed=False) is None
     assert catalog.classify_source_class("少儿动画", adult_allowed=False) == "kids"
     assert catalog.classify_source_class("京剧", adult_allowed=False) == "opera"
 

@@ -102,26 +102,6 @@ def _isolate_sourcehealth_and_poster_neg():
 
 
 @pytest.fixture(autouse=True)
-def _isolate_zhibo_meta_network(monkeypatch):
-    """直播台标/EPG 兜底索引绝不真拉网络。
-
-    add_subscription 成功后会后台调度 refresh_meta() 拉
-    myTVlogo/mickophoenix 索引；CI 有外网时它可能在断言前完成，
-    把本应为空的台标填上（2026-12-22 CI #72 3.11 时序 flaky），
-    也可能污染后续用例。需要测 refresh_meta 的用例注入 fetcher
-    同步调用，不依赖后台调度，故全局禁用调度入口。
-    """
-    try:
-        import zhibo as _zhibo
-    except Exception:  # noqa: BLE001
-        yield
-        return
-    monkeypatch.setattr(_zhibo, "_schedule_meta_refresh",
-                        lambda: None, raising=False)
-    yield
-
-
-@pytest.fixture(autouse=True)
 def _isolate_foreground_gate():
     """前台闸门/探活熔断/死源冷却均为进程级状态，每用例清零防串扰。"""
     def _reset():
