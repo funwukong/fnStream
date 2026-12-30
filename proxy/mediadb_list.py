@@ -171,6 +171,7 @@ _schedule_catalog_card_warm = _app_name("_schedule_catalog_card_warm")
 _schedule_routes_refresh = _app_name("_schedule_routes_refresh")
 _xlib_active_cats = _app_name("_xlib_active_cats")
 _xlib_cat = _app_name("_xlib_cat")
+_zhibo_briefs = _app_name("_zhibo_briefs")
 any_virtual_lib_enabled = _app_name("any_virtual_lib_enabled")
 catalog_enabled = _app_name("catalog_enabled")
 charts_enabled = _app_name("charts_enabled")
@@ -671,11 +672,12 @@ def _sync_card_posters_batch(jobs: list) -> list:
 
     jobs 为 (卡片, 源行, 分类或 None)；分类非空走
     standalone_cat_posters，None 且 dblib 走 dblib.posters，
-    返回与 jobs 同序的
+    zhibo 走 _zhibo_briefs（整批只取一次）。返回与 jobs 同序的
     原始海报引用列表（inj._poster 由调用方在 loop 内统一过）。
     单卡失败只空它自己（此前一卡抛错整页构造失败回退上游）。
     """
     out: list[list] = []
+    zhibo_ps = None
     for _card, src, cat in jobs:
         try:
             if cat is not None:
@@ -688,8 +690,11 @@ def _sync_card_posters_batch(jobs: list) -> list:
                 import sourcepool as _pool
                 _items, _n = _pool.cat_lib_window(src, 0, 8)
                 out.append([t.poster for t in _items if t.poster])
-            else:
-                out.append([])
+            else:  # zhibo 混合卡
+                if zhibo_ps is None:
+                    zhibo_ps = [b["poster"] for b in _zhibo_briefs()
+                                if b.get("poster")][:8]
+                out.append(list(zhibo_ps))
         except (AttributeError, TypeError, ValueError, KeyError,
                 OSError, RuntimeError, ImportError):
             _log.debug("mediadb sync card poster batch failed: %s/%s",
@@ -736,7 +741,7 @@ async def _build_mediadb_virtual_cards(request: Request, viewer: dict) -> dict:
     """构造虚拟库卡片（不含官方本地库）：并行海报 + ACL 过滤 +
     自定义排序 + 置顶分组。返回可直接进短缓存的结构。
 
-    卡片顺序/置顶/ACL/红果计数/ai_adult 自愈与原串行
+    卡片顺序/置顶/ACL/红果计数/ai_adult 自愈/直播库注入与原串行
     实现一致，只改海报获取的并发与预算、榜单刷新移出请求路径。
     """
     poster_jobs: list[tuple[dict, object, str]] = []
@@ -758,7 +763,7 @@ async def _build_mediadb_virtual_cards_inner(request: Request, viewer: dict,
     # 按分类建库计划（默认关恒空）：{sid: [cat]}，超上限源回退混合卡。
     cat_plan, _cat_dropped = _standalone_libs.standalone_cat_plan(standalone)
     inserts: list[dict] = []
-    # 脚本/dblib 分类卡与 dblib 混合卡的同步海报：先收集
+    # 脚本/dblib 分类卡与 dblib/zhibo 混合卡的同步海报：先收集
     # 占位卡，整批一次 to_thread 填充（见 _run_sync_card_poster_jobs）。
     sync_poster_jobs: list = []
 
@@ -850,7 +855,7 @@ async def _build_mediadb_virtual_cards_inner(request: Request, viewer: dict,
                         cat, scope=scope, limit=8, deadline=deadline),
                         f"mediadb-card-poster:standalone-cat:{scope}:{cat}"))
             continue
-        if str(s.get("kind") or "") == "dblib":
+        if str(s.get("kind") or "") in ("dblib", "zhibo"):
             card = _card(standalone_lib_guid(scope), standalone_lib_name(s),
                          "Mix")
             sync_poster_jobs.append((card, s, None))
@@ -1190,11 +1195,6 @@ async def mdb_detail_impl(guid: str, request: Request):
     """
     # —— 媒体库可见权限 ——：无权看到的库按不存在处理，直接回 -6，不暴露该库存在。
     # T4 选片库也在虚拟库集合里，同样受限。分类库按父独立库判定。
-    if guid in catalogmod.REMOVED_CATALOG_GUIDS or guid in {
-            standalone_lib_guid(s) for s in
-            ("zhibo", "drpy-huya", "drpy-douyu")}:
-        return JSONResponse({"code": -6, "msg": "此媒体库不存在",
-                             "data": None})
     if not _can_open_lib_or_cat(request, guid):
         return JSONResponse({"code": -6, "msg": "此媒体库不存在", "data": None})
 
@@ -1317,6 +1317,20 @@ async def mdb_detail_impl(guid: str, request: Request):
                 "auto_scrap_subtitle": 0, "include_adult": False,
                 "subtitle_lan": "zh-CN",
                 "poster": posters[0] if posters else "",
+                "poster_type": 0, "posters": posters, "view_type": 0,
+                "last_update_time": 0, "sort_num": 0,
+                "auto_progress_thumb": 0, "skip_filesize": 0,
+                "prefer_local_nfo": 0, "refresh_disabled": True,
+            }
+            return JSONResponse({"code": 0, "msg": "", "data": payload})
+        if str(src.get("kind") or "") == "zhibo":
+            posters = [inj._poster(b["poster"]) for b in await asyncio.to_thread(_zhibo_briefs)
+                       if b.get("poster")][:8]
+            payload = {
+                "guid": guid, "name": standalone_lib_name(src),
+                "category": "Mix", "dir_list": [], "lan": "zh-CN",
+                "auto_scrap_subtitle": 0, "include_adult": False,
+                "subtitle_lan": "zh-CN", "poster": posters[0] if posters else "",
                 "poster_type": 0, "posters": posters, "view_type": 0,
                 "last_update_time": 0, "sort_num": 0,
                 "auto_progress_thumb": 0, "skip_filesize": 0,
@@ -1505,6 +1519,10 @@ def _sum_counts_sync(standalone, charts_on, catalog_on, welfare_on,
         if str(s.get("kind") or "") == "dblib":
             import dblib as _dblib
             _add(standalone_lib_guid(scope), _dblib.count(s), key)
+            continue
+        if str(s.get("kind") or "") == "zhibo":
+            import zhibo as _zb
+            _add(standalone_lib_guid(scope), _zb.total(), key)
             continue
         if str(s.get("kind") or "") == "poolcat":
             import sourcepool as _pool

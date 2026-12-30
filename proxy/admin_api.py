@@ -66,7 +66,8 @@ from admin_common import (AdminDenied, _ADMIN_LOGIN_LIMITER,
                           _admin_token_from_request, _require_admin,
                           _require_admin_write, _set_session,
                           admin_denied_response)
-from admin_common import (PLUGIN_PERMISSIONS, _heal_fetch, _plugin_ack_gate)
+from admin_common import (PLUGIN_PERMISSIONS, _heal_fetch, _plugin_ack_gate,
+                          _sync_guoapp_live_source)
 
 admin_router = APIRouter(dependencies=[Depends(_require_admin_write)])
 
@@ -268,45 +269,191 @@ async def ext_hgdj_refresh(request: Request):
     return _hgdj_removed()
 
 
-def _zhibo_removed() -> dict:
-    """电视直播模块已切除的统一响应（旧前端/脚本调用时明确告知）。"""
-    return {"code": 400, "msg": "电视直播模块已移除",
-            "data": {"disabled": True, "enabled": False}}
-
-
 @admin_router.get("/v/api/ext/zhibo/status")
 async def ext_zhibo_status():
-    return _zhibo_removed()
+    """直播频道状态：开关/频道数/订阅状态（只读）。"""
+    import zhibo as _zb
+    _sync_guoapp_live_source()
+    return {"code": 0, "msg": "", "data": _zb.status()}
 
 
 @admin_router.post("/v/api/ext/zhibo/config")
 async def ext_zhibo_config(request: Request):
-    return _zhibo_removed()
+    """直播开关/隐藏失效/播放方式（写端点，管理令牌由 admin_router 依赖守门）。"""
+    import zhibo as _zb
+    try:
+        body = await request.json()
+    except (ValueError, TypeError):
+        _log.debug("ext_zhibo_config body parse failed", exc_info=True)
+        body = {}
+    patch = {}
+    if isinstance(body, dict) and "enabled" in body:
+        patch["zhibo_enabled"] = bool(body["enabled"])
+    if isinstance(body, dict) and "hide_dead" in body:
+        patch["zhibo_hide_dead"] = bool(body["hide_dead"])
+    if isinstance(body, dict) and "direct" in body:
+        patch["zhibo_direct"] = bool(body["direct"])
+    if isinstance(body, dict) and "ua" in body:
+        # 全局 UA：去首尾空白与换行（防 header 注入），清空=不用。
+        patch["zhibo_ua"] = str(body["ua"] or "").strip() \
+            .replace("\r", "").replace("\n", "")[:512]
+    if isinstance(body, dict) and "ua_auto_proxy" in body:
+        patch["zhibo_ua_auto_proxy"] = bool(body["ua_auto_proxy"])
+    if isinstance(body, dict) and "auto_refresh" in body:
+        patch["zhibo_auto_refresh"] = bool(body["auto_refresh"])
+    if isinstance(body, dict) and "probe_enabled" in body:
+        patch["zhibo_probe_enabled"] = bool(body["probe_enabled"])
+    if isinstance(body, dict) and "probe_interval_hours" in body:
+        try:
+            patch["zhibo_probe_interval_hours"] = max(
+                1, min(72, int(body["probe_interval_hours"])))
+        except (TypeError, ValueError):
+            _log.debug("zhibo probe interval parse failed", exc_info=True)
+    if isinstance(body, dict) and isinstance(body.get("categories"), list):
+        # 显示名（测试频道）映射回内部键（18频道）再存，防勾选丢失。
+        _label_to_key = {v: k for k, v in _zb.CATEGORY_LABELS.items()}
+        picked = {_label_to_key.get(str(x), str(x))
+                  for x in body["categories"]}
+        patch["zhibo_categories"] = [c for c in _zb.CATEGORIES
+                                     if c in picked]
+        # 用户显式保存类别即完成迁移，取消勾选 4K/国外不再补回。
+        patch["zhibo_categories_v2"] = True
+    if isinstance(body, dict) and isinstance(
+            body.get("hidden_categories"), list):
+        # 动态分类隐藏集：实际分组名原样持久化（截断/去重/限量，
+        # 显示名映射回内部键）；空列表=全部显示。
+        _label_to_key = {v: k for k, v in _zb.CATEGORY_LABELS.items()}
+        hidden = []
+        for x in body["hidden_categories"][:256]:
+            name = _label_to_key.get(
+                str(x or "").strip().replace("\r", " ")
+                .replace("\n", " "),
+                str(x or "").strip().replace("\r", " ")
+                .replace("\n", " "))[:64].strip()
+            if name and name not in hidden:
+                hidden.append(name)
+        patch["zhibo_hidden_categories"] = hidden
+        if "categories" not in body:
+            # 双轨同步：动态勾选的固定类补回/移出老勾选集，
+            # 勾回测试频道等固定类才真显示（见 zhibo 同名函数）。
+            patch["zhibo_categories"] = \
+                _zb.fixed_categories_after_hidden_save(hidden)
+            patch["zhibo_categories_v2"] = True
+    if patch:
+        await cfgmod.config.save_async(patch)
+    return {"code": 0, "msg": "", "data": _zb.status()}
 
 
 @admin_router.post("/v/api/ext/zhibo/refresh")
 async def ext_zhibo_refresh(request: Request):
-    return _zhibo_removed()
+    """手动刷新全部自定义直播订阅（失败保留旧数据）。"""
+    import zhibo as _zb
+    data = await asyncio.to_thread(_zb.fetch_and_cache)
+    _schedule_zhibo_probe("manual-refresh")
+    return {"code": 0, "msg": "", "data": data}
+
+
+async def _zhibo_body(request: Request) -> dict:
+    try:
+        body = await request.json()
+    except (ValueError, TypeError):
+        _log.debug("zhibo subscription body parse failed", exc_info=True)
+        body = {}
+    return body if isinstance(body, dict) else {}
 
 
 @admin_router.post("/v/api/ext/zhibo/subscription/add")
 async def ext_zhibo_subscription_add(request: Request):
-    return _zhibo_removed()
+    """添加自定义直播订阅（json/m3u/txt 自动识别，立即拉取一次）。"""
+    import zhibo as _zb
+    body = await _zhibo_body(request)
+    try:
+        data = await asyncio.to_thread(
+            _zb.add_subscription, str(body.get("url") or ""))
+    except ValueError as exc:
+        return {"code": 400, "msg": str(exc), "data": _zb.status()}
+    _schedule_zhibo_probe("subscription-added")
+    return {"code": 0, "msg": "", "data": data}
 
 
 @admin_router.post("/v/api/ext/zhibo/subscription/toggle")
 async def ext_zhibo_subscription_toggle(request: Request):
-    return _zhibo_removed()
+    """启停单个自定义直播订阅。"""
+    import zhibo as _zb
+    body = await _zhibo_body(request)
+    try:
+        data = await asyncio.to_thread(
+            _zb.set_subscription_enabled,
+            str(body.get("id") or ""), bool(body.get("enabled")))
+    except ValueError as exc:
+        return {"code": 400, "msg": str(exc), "data": _zb.status()}
+    if bool(body.get("enabled")):
+        _schedule_zhibo_probe("subscription-enabled")
+    return {"code": 0, "msg": "", "data": data}
 
 
 @admin_router.post("/v/api/ext/zhibo/subscription/remove")
 async def ext_zhibo_subscription_remove(request: Request):
-    return _zhibo_removed()
+    """删除单个自定义直播订阅（含其落盘数据）。"""
+    import zhibo as _zb
+    body = await _zhibo_body(request)
+    try:
+        data = await asyncio.to_thread(
+            _zb.remove_subscription, str(body.get("id") or ""))
+    except ValueError as exc:
+        return {"code": 400, "msg": str(exc), "data": _zb.status()}
+    return {"code": 0, "msg": "", "data": data}
 
 
 @admin_router.post("/v/api/ext/zhibo/subscription/refresh")
 async def ext_zhibo_subscription_refresh(request: Request):
-    return _zhibo_removed()
+    """刷新单个（带 id）或全部自定义直播订阅，失败保留旧数据。"""
+    import zhibo as _zb
+    body = await _zhibo_body(request)
+    await asyncio.to_thread(
+        _zb.refresh_subscriptions, None, str(body.get("id") or ""))
+    _schedule_zhibo_probe("subscription-refreshed")
+    return {"code": 0, "msg": "", "data": _zb.status()}
+
+def _schedule_zhibo_probe(reason: str) -> None:
+    """订阅成功后调度 NAS 测活一轮（失败只记日志不挡订阅结果）。"""
+    try:
+        import zhibo_probe as _zp
+        _zp.schedule(reason)
+    except (ImportError, RuntimeError):
+        _log.debug("zhibo probe schedule failed", exc_info=True)
+
+
+@admin_router.post("/v/api/ext/zhibo/probe")
+async def ext_zhibo_probe(request: Request):
+    """手动立即测活一轮（异步跑，状态看 zhibo/status.probe）。"""
+    import zhibo as _zb
+    import zhibo_probe as _zp
+    started = _zp.schedule("manual")
+    return {"code": 0, "msg": "", "data": {
+        "started": started, "probe": _zb.probe_status()}}
+
+
+@admin_router.get("/v/api/ext/zhibo/tv/channels")
+async def ext_zhibo_tv_channels(request: Request):
+    """TV 直播列表（管理令牌路）：稳定顺序+每频道多条活线。
+
+    设备路走 /v/api/ext/device/zhibo/channels（配对令牌）。
+    线路 URL 属订阅内容，管理路显式验管理令牌，不走只读放行。
+    """
+    await _require_admin(request)
+    import zhibo as _zb
+    return {"code": 0, "msg": "", "data": _zb.tv_channels()}
+
+
+@admin_router.get("/v/api/ext/device/zhibo/channels")
+async def ext_device_zhibo_channels(request: Request):
+    """TV 直播列表（设备配对路）：中间件已验设备令牌并注入身份。"""
+    if not getattr(request.state, "is_device_request", False):
+        return JSONResponse({"code": 401, "msg": "设备令牌无效或已撤销",
+                             "data": None}, status_code=401)
+    import zhibo as _zb
+    return {"code": 0, "msg": "", "data": _zb.tv_channels()}
 
 
 # 配置域（admin_config）：在此位置挂载保持路由表顺序不变。

@@ -174,15 +174,16 @@ def test_reset_subscriptions_keeps_token_acl_tmdb_dblib(
     assert after["admin_token"] == "keep-me-token"
     assert after["lib_acl"] == {"user1": ["__online__"]}
     assert after["tmdb_api_key"] == "keep-tmdb"
-    assert "zhibo_subscriptions" not in after
+    assert after.get("zhibo_subscriptions") in (None, [])
     ids = [s["id"] for s in after["sources"]]
     assert "custom1" not in ids and "idj-k1" not in ids
     # .db 独立库默认保留（源行原样恢复）
     assert "dblib-abc" in ids
     assert detail["dblib_kept"] == 1
     # 用户独立库标记清掉（.db 保留行除外）
+    # 直播 builtin 独立库行恢复后保留（订阅已清、库卡无数据隐藏）
     assert [s["id"] for s in after["sources"]
-            if s.get("standalone") and s.get("kind") != "dblib"
+            if s.get("standalone") and s.get("kind") not in ("dblib", "zhibo")
             ] == []
     # CMS 注册表已清：后台刷新不再把源自动导回来
     assert detail["cms_subscriptions"] == {"subscriptions_cleared": 2}

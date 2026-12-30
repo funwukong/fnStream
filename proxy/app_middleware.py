@@ -188,7 +188,8 @@ async def _device_gate(request: Request):
     path = request.url.path
     if path in _DEVICE_MANAGEMENT_PATHS:
         return None
-    if path == "/v/api/ext/device/tmdb":
+    if path in ("/v/api/ext/device/tmdb",
+                "/v/api/ext/device/zhibo/channels"):
         # TMDB 补全：设备令牌鉴权后注入身份，不重写路径，
         # 落 admin_device 端点；无/伪造/撤销令牌 401。
         token = request.headers.get(

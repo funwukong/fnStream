@@ -11,8 +11,10 @@
 guoapp_host.mjs（同步 host 垫片 + 契约映射），搜索/独立库/详情/播放链
 全部复用 idj 现有路径，不新增源类型。
 
-电视直播模块已切除：guoapp 的 zhibo 直播模块不进目录、不安装、
-存量已装行不枚举（原始 registry 保留，回退旧包可恢复）。
+直播频道 zhibo 特殊接入：勾选安装后同步登记为飞流直播库托管订阅
+（channels.json + 独立 epg.json 配对、多镜像、EPG 过期跳过、15 分钟
+刷新，类别勾选/UA/直连代理等直播机制同样生效）；停用同步停用、
+删除同步移除。未安装时直播库无此源，不内置频道。
 
 订阅格式（两种）：
   1. guoapp 索引：{modules:[{id,name,version,repo,tag,path,sha256:{...}}]}
@@ -34,6 +36,7 @@ import httpx
 
 import idj as _idj
 import statejson
+import zhibo as _zhibo_live
 
 from fnlog import get_logger as _get_logger
 
@@ -43,8 +46,23 @@ DEFAULT_SUBSCRIPTION = (
     "https://raw.githubusercontent.com/zhao-zg/index/main/index.json")
 UPDATE_INTERVAL_S = 24 * 3600  # 自动检测更新间隔（池田 2026-12-16 定规）
 
-# 电视直播模块已切除：该模块 id 永久拦截，不进目录/不安装。
-_REMOVED_MODULE_IDS = {"zhibo"}
+# zhibo 直播模块 -> 飞流直播库托管订阅。频道/节目单地址与模块
+# main.js 内置镜像一致（main 分支滚动更新，不随模块 tag 冻结）；
+# 只有用户勾选安装 zhibo 后才登记，未装不拉、不显示。
+LIVE_MODULE_ID = "zhibo"
+LIVE_SUB_ID = "guoapp_zhibo"
+LIVE_CHANNEL_URLS = (
+    "https://raw.githubusercontent.com/zhao-zg/zhibo/main/channels.json",
+    "https://fastly.jsdelivr.net/gh/zhao-zg/zhibo@main/channels.json",
+    "https://cdn.jsdelivr.net/gh/zhao-zg/zhibo@main/channels.json",
+)
+LIVE_EPG_URLS = (
+    "https://raw.githubusercontent.com/zhao-zg/zhibo/main/epg.json",
+    "https://cdn.jsdelivr.net/gh/zhao-zg/zhibo@main/epg.json",
+    "https://fastly.jsdelivr.net/gh/zhao-zg/zhibo@main/epg.json",
+    "https://testingcf.jsdelivr.net/gh/zhao-zg/zhibo@main/epg.json",
+)
+LIVE_REFRESH_MINUTES = 15
 
 _STATE_DIR = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -55,6 +73,7 @@ _LOCK = threading.RLock()
 _VERIFIED = {
     "crdj91": "已实测：目录/搜索/详情/播放通",
     "heitao": "已实测：目录/搜索/详情通；播放被源站会员拦截（待真机验）",
+    "zhibo": "已实测：安装/目录/详情/多线路播放通；接入飞流直播库带节目单",
     "duanju51": "已实测：目录/详情/播放通",
     "duanju57": "已实测：目录通",
     "guoguo": "已实测：目录通",
@@ -88,7 +107,7 @@ def _entry_urls(entry: dict, sub_url: str) -> tuple[str, str]:
     """目录条目 → (manifest_url, main_js_url)。"""
     repo = str(entry.get("repo") or "").strip()
     tag = str(entry.get("tag") or "main").strip()
-    # path 缺失 = 模块文件在仓库根目录（如 mnyyds 单仓模块，
+    # path 缺失 = 模块文件在仓库根目录（如 zhibo 及 mnyyds 单仓模块，
     # 索引里 11 个无 path 条目实测均为根目录布局）；此前默认拼 id 子
     # 目录，manifest 下载必 404，表现为「安装失败 404」。
     path = str(entry.get("path") or "").strip().strip("/")
@@ -111,7 +130,7 @@ def _entry_urls(entry: dict, sub_url: str) -> tuple[str, str]:
 
 def _normalize_entry(raw: dict, sub_url: str) -> dict | None:
     mid = str(raw.get("id") or "").strip()
-    if not mid or mid in _REMOVED_MODULE_IDS:
+    if not mid:
         return None
     murl, eurl = _entry_urls(raw, sub_url)
     if not murl or not eurl:
@@ -183,8 +202,6 @@ def _catalog_modules(cat: dict) -> list[dict]:
     out, seen = [], set()
     for sub in cat["subs"].values():
         for m in sub.get("modules") or []:
-            if m.get("id") in _REMOVED_MODULE_IDS:
-                continue
             if m.get("id") in seen:
                 continue
             seen.add(m.get("id"))
@@ -202,7 +219,7 @@ def _installed() -> dict[str, dict]:
         if str(site.get("engine") or "") != "guoapp":
             continue
         mid = str(site.get("guoapp_module_id") or "")
-        if not mid or mid in _REMOVED_MODULE_IDS:
+        if not mid:
             continue
         row = cfg_rows.get("idj-" + key) or {}
         out[mid] = {
@@ -224,6 +241,52 @@ def _installed() -> dict[str, dict]:
         }
     return out
 
+
+
+def sync_live_source(*, refresh: bool = False) -> dict:
+    """把 zhibo 模块安装状态同步到飞流直播库托管订阅。
+
+    已装且 config 源行存在：登记/更新托管订阅（启用位随模块）；
+    未装或源行已被删：移除托管订阅及落盘频道/EPG。refresh=True
+    时登记后立即拉一次 channels+epg（安装时用，失败只记录不
+    影响模块安装结果）。存量已装 zhibo 靠 status()/直播库打开时
+    调用本函数自动补登记，不用重装。
+    """
+    try:
+        inst = _installed().get(LIVE_MODULE_ID)
+        if not inst or not inst.get("config_present"):
+            removed = _zhibo_live.remove_managed_subscription(LIVE_SUB_ID)
+            return {"installed": False, "enabled": False,
+                    "registered": False, "removed": bool(removed),
+                    "channels": 0, "epg_channels": 0, "error": ""}
+        _zhibo_live.upsert_managed_subscription(
+            sub_id=LIVE_SUB_ID,
+            name="直播频道（guoapp zhibo）",
+            url=LIVE_CHANNEL_URLS[0],
+            mirror_urls=list(LIVE_CHANNEL_URLS[1:]),
+            epg_urls=list(LIVE_EPG_URLS),
+            origin="guoapp", module_id=LIVE_MODULE_ID,
+            enabled_flag=bool(inst.get("enabled")),
+            refresh_minutes=LIVE_REFRESH_MINUTES)
+        error = ""
+        if refresh and inst.get("enabled"):
+            _zhibo_live.refresh_subscriptions(only_id=LIVE_SUB_ID)
+        row = next((x for x in _zhibo_live.subscription_status()
+                    if x["id"] == LIVE_SUB_ID), {})
+        if row.get("last_ok") is False:
+            error = str(row.get("last_error") or "")
+        return {"installed": True, "enabled": bool(inst.get("enabled")),
+                "registered": True, "removed": False,
+                "channels": int(row.get("channels") or 0),
+                "epg_channels": int(row.get("epg_channels") or 0),
+                "error": error}
+    except (ImportError, OSError, ValueError, RuntimeError,
+            TypeError, KeyError) as exc:
+        _log.warning("guoapp zhibo live sync failed err=%s", exc)
+        return {"installed": False, "enabled": False,
+                "registered": False, "removed": False,
+                "channels": 0, "epg_channels": 0,
+                "error": str(exc)[:200]}
 
 
 def _catalog_health_path() -> str:
@@ -311,6 +374,7 @@ def catalog_probe(module_ids: list[str] | None = None, *,
 
 
 def status() -> dict:
+    live_source = sync_live_source()
     cat = _read_catalog()
     installed = _installed()
     # 健康结果与 idj 共用同一份 health.json（guoapp 模块同在 idj
@@ -336,6 +400,8 @@ def status() -> dict:
         row["health"] = inst["health"] if inst else (
             cat_health.get(m["id"]) or None)
         row["update_available"] = bool(inst) and _is_newer(m, inst)
+        row["live_library"] = bool(
+            m["id"] == LIVE_MODULE_ID and live_source.get("registered"))
         # 来源与更新状态（修 bug「idj来源与更新状态无法识别」）：
         # 来源订阅按目录条目 sub_url 对应订阅记录；更新状态与现有
         # 24 小时检测同口径——目录是检测/拉取时落盘的快照，有更新
@@ -387,6 +453,7 @@ def status() -> dict:
         "installed": [dict(v, id=k) for k, v in installed.items()],
         "default_subscription": DEFAULT_SUBSCRIPTION,
         "update_interval_hours": UPDATE_INTERVAL_S // 3600,
+        "live_source": live_source,
     }
 
 
@@ -502,9 +569,6 @@ def install(module_ids: list[str]) -> dict:
     by_id = {m["id"]: m for m in _catalog_modules(cat)}
     done, errors = [], []
     for mid in module_ids:
-        if str(mid) in _REMOVED_MODULE_IDS:
-            errors.append({"id": str(mid), "error": "电视直播模块已移除"})
-            continue
         entry = by_id.get(str(mid))
         if not entry:
             errors.append({"id": str(mid), "error": "目录里没有这个模块，先刷新订阅"})
@@ -514,6 +578,10 @@ def install(module_ids: list[str]) -> dict:
             row = {"id": mid, "name": entry["name"],
                    "version": entry["version"], "key": item["key"],
                    "change": item["change"]}
+            if str(mid) == LIVE_MODULE_ID:
+                # 登记直播库托管订阅并立即拉 channels+epg；
+                # 拉取失败只记录，模块本身仍算安装成功。
+                row["live"] = sync_live_source(refresh=True)
             done.append(row)
         except (ValueError, OSError, RuntimeError, KeyError, TypeError,
                 httpx.HTTPError) as exc:
@@ -529,8 +597,13 @@ def install(module_ids: list[str]) -> dict:
 def uninstall(module_id: str) -> bool:
     inst = _installed().get(str(module_id))
     if not inst:
+        if str(module_id) == LIVE_MODULE_ID:
+            sync_live_source()
         return False
-    return _idj.remove_remote(inst["key"])
+    ok = _idj.remove_remote(inst["key"])
+    if ok and str(module_id) == LIVE_MODULE_ID:
+        sync_live_source()
+    return ok
 
 
 def health_probe(module_ids: list[str] | None = None, *,
@@ -644,7 +717,10 @@ def set_enabled(module_id: str, on: bool) -> bool:
     inst = _installed().get(str(module_id))
     if not inst:
         return False
-    return _idj.set_remote_enabled(inst["key"], bool(on))
+    ok = _idj.set_remote_enabled(inst["key"], bool(on))
+    if ok and str(module_id) == LIVE_MODULE_ID:
+        sync_live_source()
+    return ok
 
 
 def check_updates() -> dict:
@@ -696,9 +772,10 @@ def check_updates() -> dict:
             if not failed:
                 sub["error"] = ""
         _write_catalog(cat)
+    live_source = sync_live_source()
     return {"checked": checked, "updated": updated, "failed": failed,
             "result": result, "last_check": int(time.time()),
-}
+            "live_source": live_source}
 
 
 def due_for_check(now: float | None = None) -> bool:

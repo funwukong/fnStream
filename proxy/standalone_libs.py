@@ -1,4 +1,4 @@
-"""standalone 独立库（阶段 3 从 app.py 拆出）。"""
+"""standalone/zhibo 库（阶段 3 从 app.py 拆出）。"""
 from __future__ import annotations
 
 import asyncio
@@ -155,7 +155,7 @@ def standalone_source_of(lib_guid: str, _ctx=None) -> str | None:
 # —— 独立库按分类建库（第 6 项）：一个分类一张库卡，默认关 ——
 # 开关开时独立源的混合卡被该源各分类卡替代：CMS 认已建分类路由
 # 的大类，脚本源（idj/drpy）认 providers 已缓存的原生分类表
-# （非阻塞只读缓存，缓存为空/路由未建保持混合卡不消失，
+# （非阻塞只读缓存，缓存为空/路由未建/直播保持混合卡不消失，
 # 预暖后下次刷新再拆卡）；分类卡与父库共用稳定库键
 # standalone:<sid>，显隐/授权/排序沿用父库逻辑，不新增 ACL 键。
 # 全局卡数上限防卡片爆炸：超限的源整源回退混合卡（不做半截
@@ -305,7 +305,7 @@ def standalone_cat_candidates(src: dict) -> list[str]:
     CMS：分类路由已建才算，福利类需福利开+源 adult。脚本源：
     providers 已缓存原生分类表（非阻塞只读，空表回 [] 保持
     混合卡，预暖后下次刷新拆卡）；原生分类与父库同显隐，
-    不另加福利门控（父混合卡本就可见）。其它源不拆。
+    不另加福利门控（父混合卡本就可见）。直播/其它源不拆。
     """
     scope = str(src.get("id") or "")
     if not scope:
@@ -599,8 +599,18 @@ def standalone_sources_active() -> list[dict]:
                 OSError):
             _log.debug("poolcat standalone filter failed", exc_info=True)
             out = [s for s in out if s.get("kind") != "poolcat"]
-    # 电视直播模块已切除：存量 kind=zhibo 源行永不出库卡。
-    out = [s for s in out if s.get("kind") != "zhibo"]
+    # 直播无内置频道：关闭或无可用自定义订阅频道时不显示空库卡片。
+    if any(s.get("kind") == "zhibo" for s in out):
+        show = False
+        if bool(config.read("zhibo_enabled", True)):
+            try:
+                import zhibo as _zb
+                _sync_guoapp_live_source()
+                show = _zb.total() > 0
+            except (ImportError, AttributeError, TypeError, ValueError):
+                _log.debug("zhibo visibility check failed", exc_info=True)
+        if not show:
+            out = [s for s in out if s.get("kind") != "zhibo"]
     return out
 
 
@@ -733,6 +743,128 @@ def standalone_lib_name(src: dict) -> str:
         return "🔞" + base
     # <<< PRIVATE:ADULT
     return base
+
+
+# —— zhibo 直播频道：隔离独立库（不进影视/分类/榜单/全局搜索）——
+def _sync_guoapp_live_source() -> None:
+    """存量已装 guoapp zhibo 自动补登记直播库托管订阅（不拉取）。
+
+    公开构建无 guoapp.py 时 ImportError 静默跳过；同步本身只读写
+    配置/注册表，无变化不落盘，可在列表/打开直播库时放心调用。
+    """
+    try:
+        import guoapp as _guo
+        _guo.sync_live_source()
+    except (ImportError, AttributeError, TypeError, ValueError,
+            OSError, RuntimeError):
+        _log.debug("guoapp zhibo live sync failed", exc_info=True)
+
+
+def _zhibo_active() -> bool:
+    try:
+        import zhibo as _zb
+        # 不走 standalone_sources_active：无数据时库卡隐藏，
+        # 但仍需允许后台拉取用户订阅。
+        return _zb.enabled() and any(
+            s.get("kind") == "zhibo" and s.get("standalone")
+            for s in config.enabled_sources())
+    except (ImportError, AttributeError, TypeError, ValueError):
+        _log.debug("_zhibo_active failed", exc_info=True)
+        return False
+
+
+# briefs 版本缓存：键同 providers.zhibo_titles（数据版本/订阅/
+# enabled/hide_dead/categories/全局UA/direct/ua_auto_proxy/
+# overview 分钟）。命中时不重建 titles、不再 remember_titles
+# 持锁逐条深比较+重建索引；刷新到期检查每次仍照常做。
+_ZHIBO_BRIEFS_LOCK = threading.Lock()
+_ZHIBO_BRIEFS_CACHE: dict = {"key": None, "briefs": [], "store_refs": ()}
+
+
+def _copy_zhibo_brief(brief: dict) -> dict:
+    """brief 隔离拷贝：顶层/lines/集 dict/locator 改动不污染缓存与 store。"""
+    out = dict(brief)
+    lines = brief.get("lines")
+    if isinstance(lines, dict):
+        out["lines"] = {name: [dict(ep) for ep in eps]
+                        for name, eps in lines.items()}
+    locator = brief.get("locator")
+    if isinstance(locator, dict):
+        out["locator"] = dict(locator)
+        if isinstance(out["locator"].get("origins"), list):
+            out["locator"]["origins"] = list(out["locator"]["origins"])
+    if isinstance(brief.get("ep_durations"), dict):
+        out["ep_durations"] = dict(brief["ep_durations"])
+    return out
+
+
+def _zhibo_briefs() -> list[dict]:
+    """频道 brief 列表（落 store，播放/收藏走现有链路）。无数据时后台拉取。
+
+    全失效频道被隐藏时 titles 也为空，但已有缓存数据就不反复触发
+    刷新（等定时/手动刷新）。同版本重复调用走 briefs 缓存，
+    只做刷新到期检查与隔离拷贝。
+    """
+    import zhibo as _zb
+    _sync_guoapp_live_source()
+    with _ZHIBO_BRIEFS_LOCK:
+        key = _zb.titles_cache_key()
+        cached = _ZHIBO_BRIEFS_CACHE
+        # store 里的 brief 被剪枝/清空/替换时缓存不能独活：逐条
+        # 身份校验（O(频道数) 字典查找），失效则重新 remember。
+        if cached["key"] == key and all(
+                store.get_title_by_guid(b["guid"]) is ref
+                for b, ref in zip(cached["briefs"],
+                                  cached["store_refs"])):
+            briefs = cached["briefs"]
+        else:
+            titles = providers.zhibo_titles()
+            if titles:
+                remembered = store.remember_titles(titles)
+                briefs = [_copy_zhibo_brief(b) for b in remembered]
+                store_refs = tuple(remembered)
+            else:
+                briefs, store_refs = [], ()
+            _ZHIBO_BRIEFS_CACHE.update(
+                {"key": key, "briefs": briefs, "store_refs": store_refs})
+    if not briefs:
+        if not _zb.has_cached_data() or _zb.subscriptions_due():
+            _zhibo_kick_refresh()
+        return []
+    if _zb.subscriptions_missing_data() or (
+            _zb.auto_refresh() and _zb.subscriptions_due()):
+        _zhibo_kick_refresh()
+    # 打开直播库也触发有界台标预热（60s 冷却+限量单飞在 zhibo/
+    # poster_proxy 内），冷启动首屏不再整墙现抓占位。
+    try:
+        _zb._schedule_logo_prewarm()
+    except (AttributeError, RuntimeError, ValueError):
+        _log.debug("zhibo logo prewarm on open failed", exc_info=True)
+    return [_copy_zhibo_brief(b) for b in briefs]
+
+
+_ZHIBO_REFRESHING = False
+
+
+def _zhibo_kick_refresh() -> None:
+    global _ZHIBO_REFRESHING
+    if _ZHIBO_REFRESHING or not _zhibo_active():
+        return
+    _ZHIBO_REFRESHING = True
+
+    async def _run():
+        global _ZHIBO_REFRESHING
+        try:
+            import zhibo as _zb
+            await asyncio.to_thread(_zb.fetch_and_cache, due_only=True)
+            import zhibo_probe as _zp
+            _zp.schedule("subscription-refreshed")
+        except (OSError, ValueError, RuntimeError):
+            _log.debug("zhibo refresh failed", exc_info=True)
+        finally:
+            _ZHIBO_REFRESHING = False
+
+    _managed_task(_run(), name="zhibo-refresh")
 
 
 # —— 网盘分享链接识别（原寄生在 guard_native.py，2026-11-12 上游同步去 guard

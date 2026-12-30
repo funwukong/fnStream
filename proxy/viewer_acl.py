@@ -656,8 +656,11 @@ _CHART_KICK_COOLDOWN_S = 60.0
 # 影响虚拟库卡片集合/顺序/显隐的配置键（进短缓存键指纹）。
 _MEDIADB_CFG_KEYS = (
     "hot_library_enabled", "catalog_library_enabled",
-    "welfare_library_enabled", "pan_lib_enabled",
+    "welfare_library_enabled", "pan_lib_enabled", "zhibo_enabled",
     "t4_library_enabled",
     "lib_hidden", "lib_order", "lib_placement", "lib_anchor",
     "acl_default_visible", "pinned_libs",
+    "zhibo_subscriptions", "zhibo_categories",
+    "zhibo_hidden_categories", "zhibo_hide_dead", "zhibo_direct", "zhibo_ua",
+    "zhibo_ua_auto_proxy", "zhibo_auto_refresh",
 )

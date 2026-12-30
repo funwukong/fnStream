@@ -152,7 +152,7 @@ streams / play / media / favorite / history` 等类；`_LIVE_MERGE_PATHS` 是需
 ### 分类库全集（19 个）
 
 - 常规 14 个（进跨源聚合 `CATS`）：`movie / tv / anime / variety / documentary / uhd /
-  shortdrama / overseas / ai_comic / ted / sports / kids / opera / music`（电视直播模块已切除，`live` 分类不再建库）
+  shortdrama / overseas / ai_comic / ted / sports / live / kids / opera / music`（电视直播模块 1.7.6 切除后已恢复，订阅后测活只显示活线，见 docs/ZHIBO_TV_API.md）
 - 福利 5 个（只在 `_welfare_on()` 且源 `adult=true` 时建路由，**不进** `CATS`）：
   `adult / ai_adult / jp_adult / domestic / europe_adult`
   判定顺序必须是 `_AI_ADULT_KW` → `_AI_COMIC_KW` → `_EXCLUDE_KW`，
@@ -247,7 +247,7 @@ idj1 = iDuanJu 插件协议：**单文件 JS** `export default { home, category,
 - idj 新导入**默认不启用**（2026-12-16 定规）：`_install`
   `default_enabled=False`，升版继承旧启用位、存量不受影响；
   guoapp 勾选安装显式 `default_enabled=True`。
-- **电视直播模块已切除**：guoapp 目录不枚举 `zhibo` 模块、显式安装被拒；存量直播源行/插件只忽略不删除，旧直播订阅配置键读入清除。
+- **电视直播模块已恢复**（1.7.6 切除后池田要求拿回）：`proxy/zhibo.py` 数据层 + `proxy/zhibo_probe.py` 订阅后 NAS 测活（并发32/单线6s/默认6h复测/大面积失败熔断保留上一轮），只显示活线；guoapp `zhibo` 模块可装并登记托管订阅；TV 接口 `GET /v/api/ext/device/zhibo/channels`（设备令牌，稳定顺序多活线，上下换台/左右切线，见 docs/ZHIBO_TV_API.md）。虎牙/斗鱼平台源未带回。
 
 ## 9. DRPY 子系统
 

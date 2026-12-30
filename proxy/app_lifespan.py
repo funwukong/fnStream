@@ -111,6 +111,9 @@ _agg_cache_clear = _AppProxy("_agg_cache_clear")
 _managed_task = _AppProxy("_managed_task")
 _restore_chart_bindings = _AppProxy("_restore_chart_bindings")
 _schedule_routes_refresh = _AppProxy("_schedule_routes_refresh")
+_sync_guoapp_live_source = _AppProxy("_sync_guoapp_live_source")
+_zhibo_active = _AppProxy("_zhibo_active")
+_zhibo_kick_refresh = _AppProxy("_zhibo_kick_refresh")
 from contextlib import asynccontextmanager
 catalog = _AppProxy("catalog")
 catalogmod = _AppProxy("catalogmod")
@@ -396,7 +399,7 @@ async def lifespan(app: FastAPI):
         # 搜索/建库/翻页长驻池（netutil）：内存压力时关池释放空闲连接
         _mg.register("source_pools", netutil.trim_pooled_clients)
         # 大缓存补注册：独立库 merged/线路记忆/_SEG_OK_CACHE/store/
-        # item_list/mediadb/pansou/seg tee（memguard 内实现，
+        # item_list/mediadb/pansou/seg tee/zhibo（memguard 内实现，
         # 分档裁剪、只裁可重建内容；start_watchdog 也会幂等注册）
         _mg.register_defaults()
         _mg.start_watchdog()
@@ -1012,6 +1015,23 @@ async def _hot_worker(app: FastAPI):
                     _app_callable("_prewarm_ai_adult_first_page",
                                   _prewarm_ai_adult_first_page)(),
                     name="prewarm:ai_adult")
+        # 直播订阅定时刷新：按订阅各自间隔到期才拉（普通订阅
+        # 10 小时、guoapp zhibo 托管订阅 15 分钟换节目单；
+        # 管理台可关，默认开；EPG 随订阅一并拉，过期跳过、失败
+        # 保留旧数据）。_zhibo_kick_refresh 防重入，只刷到期订阅。
+        try:
+            import zhibo as _zb
+            _sync_guoapp_live_source()
+            if _zhibo_active() and _zb.auto_refresh() \
+                    and _zb.subscriptions_due():
+                _zhibo_kick_refresh()
+            # 线路测活复测：默认每 6 小时一轮（订阅成功后另有
+            # 即时触发）；到期且有频道才跑，防重入在 zhibo_probe。
+            import zhibo_probe as _zp
+            if _zhibo_active() and _zp.due():
+                _zp.schedule("periodic")
+        except (ImportError, AttributeError, TypeError, ValueError):
+            _log.debug("zhibo scheduled refresh check failed", exc_info=True)
         try:
             await asyncio.wait_for(app.state.stop_hot.wait(), timeout=300)
         except asyncio.TimeoutError:

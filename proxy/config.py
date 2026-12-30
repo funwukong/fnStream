@@ -38,7 +38,7 @@ _STAT_CHECK_INTERVAL = 1.0
 # ---- 旧版配置迁移（改名升级）----
 # 新包（fnstream）与旧包（fnmedia-ext）是两个应用，state 目录互不相通。
 # 首次启动且自身 state/config.json 不存在时，自动从旧版安装目录迁入
-# state（config/titles/history/idj 等）；已有新配置绝不覆盖。
+# state（config/titles/history/idj/zhibo 订阅等）；已有新配置绝不覆盖。
 # 环境变量 FNSTREAM_LEGACY_STATE_DIR 可指定旧 state 目录（或旧 repo/
 # 应用根），设为 none/off/空则禁用自动迁移（便于测试与排障）。
 _MIGRATION_MARKER = ".fnstream-migrated.json"
@@ -609,7 +609,41 @@ DEFAULTS = {
     "tmdb_image_base": "https://image.tmdb.org/t/p",
     # 关联作品：开启后，详情页下方挂 recommendations 关联作品（同系列/同分类优先）。
     "related_enabled": True,
-    # 电视直播模块已切除：zhibo_* 旧键经 _DEPRECATED 清除。
+    # 直播频道：不内置频道源，只播用户自定义订阅；与影视库隔离，
+    # 只进独立「直播频道」库，不进分类/榜单/全局搜索。
+    # 无可用订阅时不显示直播库。订阅自动刷新间隔固定 10 小时
+    # （zhibo.AUTO_REFRESH_HOURS），开关在 zhibo_auto_refresh；
+    # 旧键 zhibo_sections / zhibo_refresh_hours 已删（见 _DEPRECATED）。
+    "zhibo_enabled": True,
+    "zhibo_auto_refresh": True,
+    # 订阅成功后 NAS 本地测活一轮、只显示活线路（默认开）；
+    # 复测间隔小时（1-72，默认 6）。关掉则恢复旧口径（未测线也显示）。
+    "zhibo_probe_enabled": True,
+    "zhibo_probe_interval_hours": 6,
+    # 隐藏全失效频道（无 alive=1 线路）：默认开，管理台可关。
+    "zhibo_hide_dead": True,
+    # 播放方式：True=直连（默认，播放地址直接给客户端原始线路 URL）；
+    # False=代理（经 fnmedia 转发/重写 HLS）。已手动设置过的保留其选择。
+    "zhibo_direct": True,
+    # 全局 UA（预设/自定义，空=不用）：线路自带 UA 优先于全局。
+    # 需 UA 线路自动走代理（默认开）：直连时带 UA/Referer 的线路
+    # 或设了全局 UA 的频道自动走代理注入，其余仍直连。
+    "zhibo_ua": "",
+    "zhibo_ua_auto_proxy": True,
+    # 直播订阅 [{id,url,enabled,...}]：手动 json/m3u/txt 自动识别；
+    # guoapp zhibo 托管订阅另带 origin/module_id/epg_urls/
+    # refresh_minutes=15。数据落 state/zhibo_subscriptions.json。
+    "zhibo_subscriptions": [],
+    # 频道类别勾选显示（默认除测试频道外全勾，含 4K/国外；内部键 18频道；
+    # 没勾的类别不进直播库）。zhibo_categories_v2 为老配置迁移
+    # 标记（补勾 4K/国外只跑一次，见 zhibo.enabled_categories）。
+    "zhibo_categories": ["4K频道", "国外频道", "央视频道", "港澳台",
+                         "卫视频道", "少儿", "体育", "影视剧场",
+                         "地方频道", "其他"],
+    "zhibo_categories_v2": False,
+    # 动态分类隐藏集：测活实际分类（订阅分组优先）在管理台隐藏的
+    # 分类名，持久化；隐藏不进直播库与 TV 接口，恢复显示即移出。
+    "zhibo_hidden_categories": [],
 }
 
 # 已废弃、需从旧配置里清除的键
@@ -618,11 +652,9 @@ _DEPRECATED = {"public_base", "strm_root", "library_visible_users", "t4_sources"
                # load() 原样带入内存、后续任一次 _persist 写回，永久保留。
                "catalog_subcat_enabled",  # v1.2.30 二级库目录整体下线时已删
                "catalog_cat_exclude",  # v1.2.12 已删
-               # 电视直播模块已切除：全部 zhibo_* 旧键读入清除、不再写回。
-               "zhibo_sections", "zhibo_refresh_hours", "zhibo_enabled",
-               "zhibo_auto_refresh", "zhibo_hide_dead", "zhibo_direct",
-               "zhibo_ua", "zhibo_ua_auto_proxy", "zhibo_subscriptions",
-               "zhibo_categories", "zhibo_categories_v2",
+               # 直播旧键：分区过滤与刷新间隔早已无人读，刷新固定 10 小时。
+               # 老配置读入不报错，load() 时清除，不再写回。
+               "zhibo_sections", "zhibo_refresh_hours",
                # 红果模块已移除：旧 hgdj_* 配置兼容忽略。
                "hgdj_enabled", "hgdj_url", "hgdj_cache_max_mb"}
 _BUILTIN_IDS = {s["id"] for s in DEFAULT_SOURCES}
@@ -776,7 +808,7 @@ class Config:
             # 再追加用户自定义源。
             saved = j.get("sources") if isinstance(j.get("sources"), list) else []
             removed = set(cfg.get("removed_ids", []))
-            _retired_id = {"bili" + "bili", "zhibo", "drpy-huya", "drpy-douyu"}
+            _retired_id = "bili" + "bili"
             cfg["sources"] = config_stages.merge_sources(
                 DEFAULT_SOURCES, saved, removed, _normalize_source, _retired_id)
             cfg["removed_ids"] = sorted(removed)
@@ -944,15 +976,13 @@ class Config:
         with _LOCK:
             return [dict(s) for s in self._cfg["sources"]
                     if s.get("enabled")
-                    and not features.pyspider_source_blocked(s)
-                    and not features.live_source_blocked(s)]
+                    and not features.pyspider_source_blocked(s)]
 
     def all_sources(self):
         self.maybe_reload()
         with _LOCK:
             return [dict(s) for s in self._cfg["sources"]
-                    if not features.pyspider_source_blocked(s)
-                    and not features.live_source_blocked(s)]
+                    if not features.pyspider_source_blocked(s)]
 
     def set_sources(self, sources: list[dict]) -> bool:
         """整表替换资源站列表（导入订阅 / 批量维护用）。
@@ -1634,9 +1664,9 @@ class Config:
             # 深拷贝（P1-B14）：dict(DEFAULTS) 是浅拷贝，可变值会与
             # DEFAULTS 共用同一对象，改配置会污染默认模板。
             cfg = fastjson.deepcopy(DEFAULTS)
-            _retired_id = {"bili" + "bili", "zhibo", "drpy-huya", "drpy-douyu"}
+            _retired_id = "bili" + "bili"
             cfg["sources"] = [dict(s) for s in DEFAULT_SOURCES
-                              if s.get("id") not in _retired_id]
+                              if s.get("id") != _retired_id]
             cfg["removed_ids"] = []
             old = self._copy_current()
             # 保留全部令牌元数据与登录限流策略（P1-B14）：只重置 4 个字段
@@ -1659,21 +1689,22 @@ class Config:
         return True, "ok"
 
     def reset_subscriptions(self) -> tuple[bool, str]:
-        """一键重置订阅数据：只清订阅/插件/独立库。
+        """一键重置订阅数据：只清订阅/插件/独立库/直播订阅。
 
-        资源站只剩内置源；管理令牌、账号授权、
+        资源站只剩内置源、直播订阅清空；管理令牌、账号授权、
         TMDB Key、去广告订阅及其余设置保留。用户上传的 .db
         独立库默认保留（源行与 state/dblib 文件都不动）。
-        插件注册表、CMS 订阅注册表由调用方同步清理。
+        插件注册表、直播频道、CMS 订阅注册表由调用方同步清理。
         """
         with _LOCK:
             cfg = self._copy_current()
-            _retired_id = {"bili" + "bili", "zhibo", "drpy-huya", "drpy-douyu"}
+            _retired_id = "bili" + "bili"
             dblib_rows = [dict(s) for s in cfg.get("sources") or []
                           if str(s.get("kind") or "") == "dblib"]
             cfg["sources"] = [dict(s) for s in DEFAULT_SOURCES
-                              if s.get("id") not in _retired_id] + dblib_rows
+                              if s.get("id") != _retired_id] + dblib_rows
             cfg["removed_ids"] = []
+            cfg["zhibo_subscriptions"] = []
             cfg["source_user_order"] = []
             cfg["source_priority"] = {}
             self._persist(cfg)

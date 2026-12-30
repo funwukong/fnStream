@@ -1,16 +1,16 @@
 """资源分类接线（cat-wiring，工人 2）：过滤 / 虚拟库 / 管理页。
 
 覆盖（只测接线，不动 catalog.py 的分类核心）：
-- libfilter：4 个新键进 _KNOWN_CATALOG_CATS 与并集分支；
+- libfilter：5 个新键进 _KNOWN_CATALOG_CATS 与并集分支；
   catalog_cat_for_type 的新映射与 catalog.classify() 口径一致
-  （新四类先于 anime/variety/documentary；“音乐纪录片”归 music，
+  （新五类先于 anime/variety/documentary；“音乐纪录片”归 music，
   不被判回 documentary；旧四类 + 纪录片行为不变）。
 - vlibs：catalog:<新键> 通过库键校验，GUID 与 app.py 一致且由
   md5("fnmedia-catalog-lib:<key>") 派生；TED 旧 GUID 不变、显示名改“教育”。
-- 管理页：_virtual_lib_list() 动态循环带出 4 个新库；空分类 count 为 0。
+- 管理页：_virtual_lib_list() 动态循环带出 5 个新库；空分类 count 为 0。
 - total()：空分类返回实际数量 0，不许用页数×20 估算（4K 修复的教训）。
 
-与工人 1（cat-core）的约定：键 sports/kids/opera/music 固定；
+与工人 1（cat-core）的约定：键 sports/live/kids/opera/music 固定；
 分类注册、关键词表、classify() 在 catalog.py，改动须同步见
 libfilter.py 顶部注释；本文件用探针断言两者对同一批类型名一致。
 """
@@ -32,7 +32,7 @@ import fnusers as fnusersmod
 import libfilter as libfiltermod
 import vlibs as vlibsmod
 
-NEW_CATS = ("sports", "kids", "opera", "music")
+NEW_CATS = ("sports", "live", "kids", "opera", "music")
 TED_GUID = "34883d4af44ca4a5539cb38827158294"
 
 
@@ -69,11 +69,11 @@ def _brief(guid, provider, title, type_name, route=None):
 
 # ---------- libfilter：新键进已知分类集 ----------
 
-def test_known_cats_include_new_four():
+def test_known_cats_include_new_five():
     for cat in NEW_CATS:
         assert cat in libfiltermod._KNOWN_CATALOG_CATS
     # 与 app.CATALOG_LIB_GUIDS 保持同一全集（既有 test_route_cats_match_
-    # catalog_lib_guids 的同一约定；两边各加 4 个后仍应相等）。
+    # catalog_lib_guids 的同一约定；两边各加 5 个后仍应相等）。
     assert libfiltermod._KNOWN_CATALOG_CATS == set(appmod.CATALOG_LIB_GUIDS)
 
 
@@ -98,7 +98,7 @@ def test_catalog_cat_for_type_new_mappings():
 
 
 def test_new_cats_win_over_documentary_anime_variety():
-    # 新四类在 classify() 里先于 anime/variety/documentary 判定，
+    # 新五类在 classify() 里先于 anime/variety/documentary 判定，
     # libfilter 侧顺序须一致；“音乐纪录片”归 music，不判回 documentary。
     assert libfiltermod.catalog_cat_for_type("音乐纪录片") == "music"
     assert libfiltermod.catalog_cat_for_type("体育纪录片") == "sports"
@@ -124,22 +124,19 @@ def test_old_type_mapping_unchanged():
 def test_type_mapping_matches_classify_for_probes():
     # 与 catalog.classify() 的口径一致性探针：只取两边都有映射的类名
     # （uhd/shortdrama/overseas/ai_comic/ted 仍不从类型名推断，不在此列）。
-    probes = ("体育赛事", "足球", "少儿动画", "京剧",
+    probes = ("体育赛事", "足球", "直播", "电视直播", "少儿动画", "京剧",
               "音乐纪录片", "纪录片", "动作片", "动漫", "综艺", "电视",
               "电影", "演唱会", "音乐晚会", "少儿", "儿童节目", "越剧")
     for typ in probes:
         assert libfiltermod.catalog_cat_for_type(typ) == \
             catalogmod.classify(typ), typ
-    # 直播已切除：libfilter 返回 live 切除标记，classify 不建路由。
-    assert libfiltermod.catalog_cat_for_type("电视直播") == "live"
-    assert catalogmod.classify("电视直播") is None
 
 
 # ---------- libfilter：并集分支 ----------
 
 def test_brief_lib_keys_union_via_type_name():
     cases = {
-        "sports": "体育赛事", "kids": "少儿动画",
+        "sports": "体育赛事", "live": "电视直播", "kids": "少儿动画",
         "opera": "京剧", "music": "音乐纪录片",
     }
     for cat, typ in cases.items():
@@ -151,14 +148,6 @@ def test_brief_lib_keys_union_via_type_name():
             [_brief(f"w-{cat}", "ffzy", "片名", typ)],
             lambda k, _c=cat: k == f"catalog:{_c}")
         assert [b["guid"] for b in kept] == [f"w-{cat}"]
-
-
-def test_live_brief_has_no_lib_keys():
-    b = _brief("w-live", "ffzy", "片名", "电视直播")
-    assert libfiltermod.brief_lib_keys(b) == set()
-    b2 = _brief("r-live", "baofeng", "动作大片", "动作片",
-                route={"source": "baofeng", "type_id": "5", "cat": "live"})
-    assert libfiltermod.brief_lib_keys(b2) == set()
 
 
 def test_brief_lib_keys_union_via_route():
@@ -201,7 +190,7 @@ def test_vlibs_guid_roundtrip_new_cats():
 
 def test_vlibs_labels_new_cats_and_ted():
     assert vlibsmod.CATALOG_CAT_LABEL["sports"] == "体育节目"
-    assert "live" not in vlibsmod.CATALOG_CAT_LABEL
+    assert vlibsmod.CATALOG_CAT_LABEL["live"] == "直播视频"
     assert vlibsmod.CATALOG_CAT_LABEL["kids"] == "少儿"
     assert vlibsmod.CATALOG_CAT_LABEL["opera"] == "戏曲"
     assert vlibsmod.CATALOG_CAT_LABEL["music"] == "音乐MV"

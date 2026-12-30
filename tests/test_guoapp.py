@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT / "proxy"))
 import config as cfgmod
 import guoapp as guomod
 import idj as idjmod
+import zhibo as zhibomod
 
 SUB = "https://example.test/guo/index.json"
 
@@ -62,6 +63,7 @@ class GuoappTests(unittest.TestCase):
         cfgmod.config = cfgmod.Config()
         self._old_state_dir = os.environ.get("FNM_STATE_DIR")
         os.environ["FNM_STATE_DIR"] = str(root)
+        zhibomod._reset_for_test()
         self.files = {}
         e1, m1, j1 = _entry("alpha", "1.0.0")
         e2, m2, j2 = _entry("beta", "1.0.0")
@@ -72,6 +74,7 @@ class GuoappTests(unittest.TestCase):
             self.files[base + "/main.js"] = main
 
     def tearDown(self):
+        zhibomod._reset_for_test()
         if self._old_state_dir is None:
             os.environ.pop("FNM_STATE_DIR", None)
         else:
@@ -85,6 +88,21 @@ class GuoappTests(unittest.TestCase):
             raise ValueError("404 " + url)
         data = self.files[url]
         return data if isinstance(data, bytes) else data.encode()
+
+    def _live_fetch(self, url, fetcher=None):
+        now_ms = int(time.time() * 1000)
+        url = url.split("?", 1)[0]
+        if url.endswith("channels.json"):
+            return {"channels": [{
+                "id": "live_cctv1", "name": "CCTV-1", "section": "央卫视",
+                "logo": "", "lines": [{
+                    "url": "https://b.example/cctv1.m3u8",
+                    "kind": "M3U8", "alive": 1, "kbs": 2000}]}]}
+        if url.endswith("epg.json"):
+            return {"channels": {"live_cctv1": [
+                [now_ms - 30 * 60000, 60, "正在播节目"],
+                [now_ms + 30 * 60000, 60, "下一个节目"]]}}
+        raise OSError("404 " + url)
 
     def test_catalog_only_no_auto_install(self):
         with patch.object(idjmod, "_download_bytes", self._dl):
@@ -262,32 +280,33 @@ class GuoappTests(unittest.TestCase):
         self.assertNotIn('msg.innerHTML=h;toast("guoapp 模块安装完成")', html)
 
     def test_install_root_layout_no_path(self):
-        # 真机回归：单仓模块索引无 path、文件在仓库根目录，
+        # 真机回归：zhibo 等单仓模块索引无 path、文件在仓库根目录，
         # 此前默认拼 <id> 子目录 -> manifest 404 安装失败。
-        e, man, main = _entry("rootmod", "2.0.3")
+        e, man, main = _entry("zhibo", "2.0.3")
         del e["path"]
-        e["repo"], e["tag"] = "o/rootmod", "v2.0.3"
+        e["repo"], e["tag"] = "zhao-zg/zhibo", "v2.0.3"
         self.files[SUB] = _index([e])
-        base = "https://raw.githubusercontent.com/o/rootmod/v2.0.3"
+        base = "https://raw.githubusercontent.com/zhao-zg/zhibo/v2.0.3"
         self.files[base + "/manifest.json"] = man
         self.files[base + "/main.js"] = main
-        with patch.object(idjmod, "_download_bytes", self._dl):
+        with patch.object(idjmod, "_download_bytes", self._dl), \
+                patch.object(zhibomod, "_fetch_text", self._live_fetch):
             guomod.fetch_subscription(SUB)
             mod = guomod.status()["modules"][0]
             self.assertEqual(mod["manifest_url"],
                              base + "/manifest.json")
-            out = guomod.install(["rootmod"])
+            out = guomod.install(["zhibo"])
         self.assertEqual(out["errors"], [])
         self.assertEqual(len(out["installed"]), 1)
 
     def test_install_404_falls_back_to_other_layout(self):
         # 旧目录已落盘拼错的子目录 URL：不刷新订阅勾选，404 时
         # 自动换根目录布局重试。
-        e, man, main = _entry("rootmod", "2.0.3")
+        e, man, main = _entry("zhibo", "2.0.3")
         del e["path"]
-        e["repo"], e["tag"] = "o/rootmod", "v2.0.3"
+        e["repo"], e["tag"] = "zhao-zg/zhibo", "v2.0.3"
         self.files[SUB] = _index([e])
-        base = "https://raw.githubusercontent.com/o/rootmod/v2.0.3"
+        base = "https://raw.githubusercontent.com/zhao-zg/zhibo/v2.0.3"
         self.files[base + "/manifest.json"] = man
         self.files[base + "/main.js"] = main
         with patch.object(idjmod, "_download_bytes", self._dl):
@@ -295,10 +314,11 @@ class GuoappTests(unittest.TestCase):
             cat = guomod._read_catalog()
             for sub in cat["subs"].values():
                 for m in sub["modules"]:
-                    m["manifest_url"] = base + "/rootmod/manifest.json"
-                    m["entry_url"] = base + "/rootmod/main.js"
+                    m["manifest_url"] = base + "/zhibo/manifest.json"
+                    m["entry_url"] = base + "/zhibo/main.js"
             guomod._write_catalog(cat)
-            out = guomod.install(["rootmod"])
+            with patch.object(zhibomod, "_fetch_text", self._live_fetch):
+                out = guomod.install(["zhibo"])
         self.assertEqual(out["errors"], [])
         self.assertEqual(len(out["installed"]), 1)
 
@@ -324,22 +344,45 @@ class GuoappTests(unittest.TestCase):
         self.assertFalse(health["ok"])
         self.assertIn("randomBytes", health["error"])
 
-    def test_zhibo_module_filtered_and_install_rejected(self):
-        # 电视直播模块已切除：目录不枚举 zhibo，显式安装被拒。
+    def test_zhibo_install_registers_live_library_with_epg(self):
         e, man, main = _entry("zhibo", "2.0.3")
         del e["path"]
-        e["repo"], e["tag"] = "o/zhibo", "v2.0.3"
+        e["repo"], e["tag"] = "zhao-zg/zhibo", "v2.0.3"
         self.files[SUB] = _index([e])
-        base = "https://raw.githubusercontent.com/o/zhibo/v2.0.3"
+        base = "https://raw.githubusercontent.com/zhao-zg/zhibo/v2.0.3"
         self.files[base + "/manifest.json"] = man
         self.files[base + "/main.js"] = main
-        with patch.object(idjmod, "_download_bytes", self._dl):
+        # 未安装：直播库无托管源（不内置频道）。
+        self.assertEqual(zhibomod.subscriptions(), [])
+        with patch.object(idjmod, "_download_bytes", self._dl), \
+                patch.object(zhibomod, "_fetch_text", self._live_fetch):
             guomod.fetch_subscription(SUB)
-            self.assertEqual(guomod.status()["modules"], [])
             out = guomod.install(["zhibo"])
-        self.assertEqual(out["installed"], [])
-        self.assertTrue(any("电视直播模块已移除" in str(x)
-                            for x in out["errors"]), out)
+        self.assertEqual(out["errors"], [])
+        live = out["installed"][0]["live"]
+        self.assertTrue(live["registered"])
+        self.assertEqual(live["channels"], 1)
+        self.assertEqual(live["epg_channels"], 1)
+        self.assertIn("CCTV-1", [c["name"] for c in zhibomod.channels()])
+        cur, nxt = zhibomod.epg_now_next("live_cctv1")
+        self.assertEqual(cur["title"], "正在播节目")
+        self.assertEqual(nxt["title"], "下一个节目")
+        st = guomod.status()
+        self.assertTrue(st["modules"][0]["live_library"])
+        self.assertTrue(st["live_source"]["registered"])
+        # 存量补登记：托管订阅被清掉后 status 自动补回。
+        zhibomod.remove_managed_subscription("guoapp_zhibo")
+        self.assertEqual(zhibomod.subscriptions(), [])
+        self.assertTrue(guomod.status()["live_source"]["registered"])
+        # 停用同步停用托管订阅；删除同步移除。
+        self.assertTrue(guomod.set_enabled("zhibo", False))
+        self.assertFalse(zhibomod.subscriptions()[0]["enabled"])
+        self.assertEqual(zhibomod.channels(), [])
+        self.assertTrue(guomod.set_enabled("zhibo", True))
+        self.assertTrue(zhibomod.subscriptions()[0]["enabled"])
+        self.assertTrue(guomod.uninstall("zhibo"))
+        self.assertEqual(zhibomod.subscriptions(), [])
+        self.assertEqual(zhibomod.channels(), [])
 
     def test_due_for_check_24h(self):
         self.assertFalse(guomod.due_for_check())

@@ -39,14 +39,11 @@ CATALOG_GUIDS = {
     "domestic": "89fc9a5d4d3253ccab527b5808c8d8c4",
     "europe_adult": "92f724d4d361966cf617f201fec0e76d",
     "sports": "9b93ebd34f12099811bcb2e700825169",
+    "live": "465e85f3a6cb1a4ce5d4e397de29384b",
     "kids": "cd91e59c8f342225b8741f18d70a26be",
     "opera": "495704bcc69d765082a218219fbf3c1e",
     "music": "00a744b183e5c4ef1d375ab8514f515b",
 }
-
-# 已切除的「直播视频」分类库旧 guid：存量客户端直达时显式按不存在
-# 处理，不透传官方、不重建分类。
-REMOVED_CATALOG_GUIDS = frozenset({"465e85f3a6cb1a4ce5d4e397de29384b"})
 
 CATALOG_DEFS = {
     "movie": ("电影", "Movie"),
@@ -60,6 +57,7 @@ CATALOG_DEFS = {
     "ai_comic": ("AI漫剧", "Mix"),
     "ted": ("教育", "Mix"),
     "sports": ("体育节目", "TV"),
+    "live": ("直播视频", "TV"),
     "kids": ("少儿", "Mix"),
     "opera": ("戏曲", "Mix"),
     "music": ("音乐MV", "Mix"),
@@ -339,7 +337,7 @@ def _merge_ai_adult_routes(cms_routes: list[dict],
 
 # P2 追加：TED（现显示为“教育”）（大小写不敏感，用小写匹配，见 classify）。
 _TED_KW = ("ted", "ted演讲", "tedx", "ted-ed", "ted演讲")
-# cat-core 新增：体育 / 少儿 / 戏曲 / 音乐（直播已切除）（判定顺序见 classify）。
+# cat-core 新增：体育 / 直播 / 少儿 / 戏曲 / 音乐（判定顺序见 classify）。
 # 体育与音乐必须在 _EXCLUDE_KW 判定之前（“体育/赛事”“音乐/MV”在排除表里）；
 # 音乐用小写匹配（nl），参考 ted 的写法；裸“晚会”不在音乐表里（与综艺重叠）。
 _SPORTS_KW = ("体育", "足球", "篮球", "赛事", "乒乓", "网球", "排球",
@@ -622,13 +620,13 @@ def classify(name: str) -> str | None:
     if _norm_in(n, _EDUCATION_KW):
         return "ted"
     # cat-core：新分类判定，统一在 ai_comic/ted 之后、_EXCLUDE_KW 之前——
-    # “体育/赛事”“音乐/MV”在排除表里，须先截获；“少儿动画”含“动画”、
-    # “音乐纪录片”含“纪录”，须先于 tv/anime/
+    # “体育/赛事”“音乐/MV”在排除表里，须先截获；“电视直播”含“电视”、
+    # “少儿动画”含“动画”、“音乐纪录片”含“纪录”，须先于 tv/anime/
     # documentary 判定；五类之间互不重叠，顺序不限。
     if _norm_in(n, _SPORTS_KW):
         return "sports"
     if _norm_in(n, _LIVE_KW):
-        return None  # 电视直播模块已切除：直播分类不建路由
+        return "live"
     if _norm_in(n, _KIDS_KW):
         return "kids"
     if _norm_in(n, _OPERA_KW):

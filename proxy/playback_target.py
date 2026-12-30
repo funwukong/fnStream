@@ -10,9 +10,6 @@ def mode(target: dict | None) -> str:
     """Return the next resolver mode without mutating the target."""
     if not isinstance(target, dict):
         return "none"
-    if target.get("zhibo"):
-        # 存量直播集：模块已切除，不可播（标记只作识别保留）。
-        return "none"
     if str(target.get("url") or "").startswith("poolpy://"):
         return "poolpy"
     if target.get("drpy"):
@@ -23,7 +20,7 @@ def mode(target: dict | None) -> str:
     if target.get("idj"):
         return "idj"
     if target.get("client_direct"):
-        # 客户端直连优先于 dblib 的代理判定：.db 库勾「直连」
+        # 客户端直连优先于 dblib/zhibo 的代理判定：.db 库勾「直连」
         # 后原始地址直给客户端，不经 preset/HLS 代理/去广告/竞速。
         return "client_direct"
     if target.get("dblib"):
@@ -31,6 +28,9 @@ def mode(target: dict | None) -> str:
         # 代理（preset/去广告），其余直链代理。
         if target.get("client_direct"):
             return "client_direct"
+        return "hls" if target.get("m3u8") else "direct"
+    if target.get("zhibo"):
+        # 直播直出流：m3u8 走 HLS 代理，其余走直链代理。
         return "hls" if target.get("m3u8") else "direct"
     if target.get("xsrc"):
         return "xsrc"

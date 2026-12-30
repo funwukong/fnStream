@@ -116,6 +116,10 @@ DEFAULT_SOURCES: list[dict] = [
     {"id": "xinlang", "name": "新狼资源", "api": "https://api.xinlangapi.com/xinlangapi.php/provide/vod/at/json", "enabled": True},
     {"id": "dytt", "name": "电影天堂", "api": "https://caiji.dyttzyapi.com/api.php/provide/vod/at/json", "enabled": True},
     {"id": "s360", "name": "360资源", "api": "https://360zy.com/api.php/provide/vod/at/json", "enabled": False},
+    # 直播频道（仅用户自定义订阅，无内置频道）：与影视库隔离，
+    # 只进独立库，不进分类/榜单/搜索；无可用订阅时库卡片不显示。
+    {"id": "zhibo", "name": "直播频道", "api": "zhibo://custom",
+     "kind": "zhibo", "enabled": True, "standalone": True, "builtin": True},
 ]
 # >>> PRIVATE:DDUO
 # 非标准源：多多影视，自研 JSON+WASM 解码，不是苹果CMS。默认关闭，在管理页勾选
@@ -135,6 +139,8 @@ _DRPY_DIR = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)),
 if features.DRPY:
     for _did, _dname, _dscript, _den in (
         ("drpy-txbei", "童学儿童", "txbei.js", True),
+        ("drpy-huya", "虎牙直播", "huya.js", False),
+        ("drpy-douyu", "斗鱼直播", "douyu.js", False),
     ):
         if _os.path.exists(_os.path.join(_DRPY_DIR, _dscript)):
             DEFAULT_SOURCES.append(
@@ -241,11 +247,11 @@ def ep_is_playable(ep) -> bool:
     """单集可播统一口径（dict/Episode 通用）：标记或 URL 形态任一
     命中；存量 pyspider 标记集不可播。集数/选集/集索引共用。"""
     if isinstance(ep, dict):
-        if ep.get("pyspider") or ep.get("zhibo"):
-            return False  # 存量直播集：模块已切除，不可播
+        if ep.get("pyspider"):
+            return False
         if (ep.get("direct") or ep.get("resolve") or ep.get("t4")
                 or ep.get("drpy") or ep.get("catvod") or ep.get("dblib")
-                or ep.get("idj")):
+                or ep.get("idj") or ep.get("zhibo")):
             return True
         # 无 url 的占位集（详情未加载）计入集数判 TV，集索引
         # 仍不收（store._playable_eps 按形态/标记），懒加载补齐。
@@ -301,6 +307,9 @@ class Episode:
     # 均传 id=seriesId）。旧实现把分集 id 同时当 id 传，部分插件
     #（如只读 id 的帝果）会拿错剧集而解不出流；此处由 _idj_map_* 填入。
     series_id: str = ""
+    # zhibo 直播：url 为直出流（m3u8/flv/mp4），走现有 HLS/直链代理；
+    # 标记用于不记续播进度与播放模式判定。
+    zhibo: bool = False
     # dblib 本地 .db 独立库：url 为库内 m3u8/mp4 直链，默认走现有
     # preset/HLS 代理与去广告链路；库勾「直连播放」时集上烘焙 /
     # 播放层动态打 client_direct 直给客户端。标记供播放模式判定。
@@ -3306,14 +3315,13 @@ async def fetch_title_detail(source: dict, vod_id: str,
     """按源类型拉一条 detail -> OnlineTitle|None（不入库）。
 
     CMS 走 MacCMS 标准 ac=detail&ids=<vod_id>（vod_play_url 全选集）；
-    idj/drpy 走 sidecar detail。t4/网盘不走此路（各自有链）；直播模块已切除。
+    idj/drpy 走 sidecar detail。t4/zhibo/网盘不走此路（各自有链）。
     """
     vod_id = str(vod_id or "").strip()
     if not vod_id or not source:
         return None
     if features.hongguo_source_blocked(source) \
-            or features.pyspider_source_blocked(source) \
-            or features.live_source_blocked(source):
+            or features.pyspider_source_blocked(source):
         return None
     kind = str(source.get("kind") or "")
     if kind == "dblib":
@@ -3479,7 +3487,7 @@ def _detail_candidates(brief: dict, sources) -> list[tuple[dict, str]]:
     聚合合并时各源 vod_id 记在 locator.origins（见 aggregate_search
     / catalog_dense 合并处）；无 origins 的存量 brief 回退
     online_id 的 provider:vod_id。只认标准 CMS 源（api http 且
-    非 t4/dblib/idj/drpy/网盘/xsrc/已切除直播），脚本源走各自懒加载。
+    非 t4/zhibo/dblib/idj/drpy/网盘/xsrc），脚本源走各自懒加载。
     """
     by_id = {}
     for s in sources or []:
@@ -4079,6 +4087,116 @@ async def standalone_window_cat(source: dict, cat, offset: int,
     return rows, total
 
 
+# ---------------- zhibo 直播频道（隔离独立库） ----------------
+# titles 版本缓存：键含直播数据版本/订阅指纹/enabled/hide_dead/
+# categories/全局UA/direct/ua_auto_proxy/overview 分钟维度
+# （zhibo.titles_cache_key）。命中时不重建 Episode、不重算
+# overview/类别；返回隔离拷贝，调用方改 titles 不污染缓存。
+_ZHIBO_TITLES_LOCK = threading.Lock()
+_ZHIBO_TITLES_CACHE: dict = {"key": None, "titles": []}
+
+
+def _copy_zhibo_title(t: OnlineTitle) -> OnlineTitle:
+    import copy as _copy
+    out = _copy.copy(t)
+    out.sources = {}
+    for name, eps in (t.sources or {}).items():
+        copied = []
+        for ep in eps:
+            ep_copy = _copy.copy(ep)
+            ep_copy.headers = dict(ep.headers or {})
+            copied.append(ep_copy)
+        out.sources[name] = copied
+    out.locator = dict(t.locator or {})
+    if isinstance(out.locator.get("origins"), list):
+        out.locator["origins"] = list(out.locator["origins"])
+    return out
+
+
+def zhibo_titles(source: dict | None = None) -> list[OnlineTitle]:
+    """频道 -> 伪剧集条目：每条线路一「集」，详情选集墙点哪条播哪条。
+
+    形态：单条播放线路「直播线路」下挂 N 集（线路1/线路2…，带
+    kbs 标注），而不是 N 条平行线路各 1 集——后者在客户端是
+    Directory 线路墙，点线只是竞速种子、仍自动赛马。单线路多集
+    时 store 按集序号确定性派生 episode_guid(og,"",i)，播放
+    target 只含该集那一条 url（target_lines/_episode_candidates
+    按集取线），不跨线竞速；播放中返回选集墙即可换线。
+    type_name 含「电视剧」使 inject.is_tv 判 TV（单线路频道也
+    出选集墙），locator.kind="zhibo" 供隔离判定（不进搜索/
+    分类/榜单、不记续播，收藏保留）。
+    provider 固定 "zhibo"，guid 走 make_guid 的 md5("on_zhibo_<频道id>")。
+    同版本重复调用走缓存（见 _ZHIBO_TITLES_CACHE），不全量重算。
+    """
+    import zhibo as _zb
+    with _ZHIBO_TITLES_LOCK:
+        key = _zb.titles_cache_key()
+        if _ZHIBO_TITLES_CACHE["key"] == key:
+            return [_copy_zhibo_title(t)
+                    for t in _ZHIBO_TITLES_CACHE["titles"]]
+        out = _build_zhibo_titles(_zb)
+        _ZHIBO_TITLES_CACHE["key"] = key
+        _ZHIBO_TITLES_CACHE["titles"] = out
+        return [_copy_zhibo_title(t) for t in out]
+
+
+def _build_zhibo_titles(_zb) -> list[OnlineTitle]:
+    out: list[OnlineTitle] = []
+    for row in _zb.channels():
+        cid = str(row.get("id") or "")
+        eps: list[Episode] = []
+        for ln in row.get("lines") or []:
+            url = str(ln.get("url") or "").strip()
+            if not url:
+                continue
+            # UA 优先级：线路自带 > 全局自定义/预设 > 默认
+            # （默认由代理层兜底）；Referer 线路自带一并注入。
+            headers = _zb.line_headers(ln)
+            i = len(eps)
+            try:
+                kbs = int(float(ln.get("kbs") or 0))
+            except (TypeError, ValueError):
+                kbs = 0
+            origin = str(ln.get("_origin") or "")
+            origin_label = {"guoapp": "guoapp", "custom": "自定义",
+                            "both": "guoapp+自定义"}.get(origin, "")
+            label = f"线路{i + 1}" + (f" · {origin_label}" if origin_label
+                                      else "") + (f" · {kbs}kbs" if kbs > 0
+                                                  else "")
+            eps.append(Episode(
+                title=label, url=url, direct=True, headers=headers,
+                play_from="zhibo", zhibo=True,
+                episode_key=f"zhibo|{cid}|{i}"))
+        if not eps:
+            continue
+        section = str(row.get("section") or "")
+        origins = [str(x) for x in (row.get("_origins") or [])]
+        source_label = ("guoapp+自定义订阅" if len(origins) > 1 else
+                        "guoapp直播" if origins == ["guoapp"] else
+                        "自定义订阅" if origins == ["custom"] else "")
+        cat_label = _zb.category_label(
+            row.get("_category") or _zb.category_of(row))
+        remarks = " · ".join(x for x in (
+            source_label, cat_label,
+            section if section != cat_label else "",
+            f"{len(eps)}条线路") if x)
+        out.append(OnlineTitle(
+            provider="zhibo", vod_id=cid,
+            title=str(row.get("name") or cid),
+            type_name="直播电视剧", year="", area=section,
+            updated="", remarks=remarks, score="",
+            poster=str(row.get("logo") or ""),
+            poster_candidates=list(row.get("logo_candidates") or []),
+            overview=_zb.overview_of(row), actor="", director="",
+            sources={"直播线路": eps}, duration=0,
+            locator={"kind": "zhibo", "source_id": "zhibo",
+                     "source_name": "直播频道", "vod_id": cid,
+                     "origins": origins,
+                     "section": section,
+                     "loaded_at": 1}))
+    return out
+
+
 # 每轮聚合搜索最多提交的 idj 插件数。sidecar 串行 + 5 秒预算下，
 # 超过这个数的提交只会排队堵锁、回不来还拖后续播放/详情。
 _IDJ_SEARCH_CAP = 10
@@ -4136,9 +4254,9 @@ async def search_all(keyword: str, sources=None,
     """
     from itertools import zip_longest
     sources = DEFAULT_SOURCES if sources is None else sources
-    # 电视直播模块已切除：存量直播源不进全局搜索。
+    # zhibo 直播与影视库隔离：不进全局搜索（只在独立库内浏览）。
     enabled = [s for s in sources if s.get("enabled")
-               and not features.live_source_blocked(s)]
+               and s.get("kind") != "zhibo"]
     # idj 插件全挤一个串行 sidecar：42 个一起提交只会排队堵锁（取消的
     # 线程仍会依次跑完），预算内真正能回的只有前几个。每轮限量轮转
     # （健康且快的排前面，窗口逐轮推进，人人有机会），其余本轮不提交。
@@ -4427,8 +4545,8 @@ async def _dispatch_search(client, source, keyword,
     # <<< PRIVATE:DDUO
     if source.get("kind") == "idj":
         return await idj_search_source(client, source, keyword)
-    if features.live_source_blocked(source):
-        return []  # 电视直播模块已切除
+    if source.get("kind") == "zhibo":
+        return []  # 隔离：直播不进全局搜索
     if source.get("kind") == "poolcat":
         # 源池分流库本地搜索（成人库 adult=True 已在聚合层隔离）
         import sourcepool as _pool

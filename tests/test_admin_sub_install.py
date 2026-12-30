@@ -43,7 +43,7 @@ class UnifiedSubInstallTests(unittest.TestCase):
     def test_existing_behaviors_kept(self):
         for token in ("新导入", "默认不启用", "每 24 小时自动检测更新",
                       "guoPickInstall", "安装失败，见上方原因",
-                      "idjUpdateSubs", "guoCheckUpdates"):
+                      "直播频道 zhibo", "idjUpdateSubs", "guoCheckUpdates"):
             self.assertIn(token, HTML)
 
 
@@ -51,19 +51,43 @@ if __name__ == "__main__":
     unittest.main()
 
 
-class LiveRemovedTests(unittest.TestCase):
-    def test_catalog_live_removed(self):
+class LiveRenameAndOriginTests(unittest.TestCase):
+    def test_catalog_live_renamed_guid_unchanged(self):
         import sys
         sys.path.insert(0, str(ROOT / "proxy"))
         import catalog
         import vlibs
-        self.assertNotIn("live", catalog.CATALOG_GUIDS)
-        self.assertNotIn("live", vlibs.CATALOG_CAT_LABEL)
-        self.assertIn("465e85f3a6cb1a4ce5d4e397de29384b",
-                      catalog.REMOVED_CATALOG_GUIDS)
-        self.assertIsNone(catalog.classify("电视直播"))
+        self.assertEqual(catalog.catalog_title("live"), "直播视频")
+        self.assertEqual(vlibs.CATALOG_CAT_LABEL["live"], "直播视频")
+        self.assertEqual(catalog.CATALOG_GUIDS["live"],
+                         "465e85f3a6cb1a4ce5d4e397de29384b")
+        self.assertEqual(catalog.classify("电视直播"), "live")
 
-    def test_admin_has_no_live_surface(self):
-        for token in ("直播频道", "zhibo", "loadZhibo", "channels_guoapp",
-                      "channels_custom"):
-            self.assertNotIn(token, HTML)
+    def test_merge_channels_origins_distinguished(self):
+        import sys
+        sys.path.insert(0, str(ROOT / "proxy"))
+        import zhibo
+        guo = [{"id": "g1", "name": "CCTV-1",
+                "lines": [{"url": "https://g.example/1.m3u8", "alive": 1}]},
+               {"id": "g2", "name": "湖南卫视",
+                "lines": [{"url": "https://g.example/hn.m3u8", "alive": 1}]}]
+        custom = [{"id": "c1", "name": "中央1台",
+                   "lines": [{"url": "https://c.example/1.m3u8",
+                              "alive": 1}]},
+                  {"id": "c2", "name": "北京卫视",
+                   "lines": [{"url": "https://c.example/bj.m3u8",
+                              "alive": 1}]}]
+        merged = zhibo.merge_channels([(guo, False, "guoapp"),
+                                       (custom, True, "custom")])
+        by_name = {r["name"]: r for r in merged}
+        self.assertEqual(by_name["CCTV-1"]["_origins"],
+                         ["guoapp", "custom"])
+        self.assertEqual(by_name["湖南卫视"]["_origins"], ["guoapp"])
+        self.assertEqual(by_name["北京卫视"]["_origins"], ["custom"])
+        line_origins = {ln["_origin"] for ln in by_name["CCTV-1"]["lines"]}
+        self.assertEqual(line_origins, {"guoapp", "custom"})
+
+    def test_admin_live_groups_and_labels(self):
+        for token in ("guoapp 安装的直播", "自定义订阅直播",
+                      "guoapp安装", "channels_guoapp", "channels_custom", "zhiboProbe"):
+            self.assertIn(token, HTML)

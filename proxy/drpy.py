@@ -4,7 +4,8 @@
 TVBox type=3 中 api 指向 drpy2 引擎（drpy2.min.js）、站点规则在 ext 的站点，
 由常驻 Node sidecar 执行（见 assets/drpy/README.md）。Python 经 JSONL 通信。
 
-与 catvod.py（JVM 纯 dex）平级；两者统一由 runner 调度。
+与 catvod.py（JVM 纯 dex）平级；两者统一由 runner 调度。直播站点（虎牙/斗鱼）
+主要用 home/category/search，播放可能依赖端上嗅探（见 drpy README 已知限制）。
 """
 from __future__ import annotations
 

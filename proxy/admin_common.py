@@ -229,3 +229,12 @@ def clean_source_tags(raw, known: set) -> dict:
             out[sid_s] = cleaned
     return out
 
+
+def _sync_guoapp_live_source() -> None:
+    """存量已装 guoapp zhibo 补登记直播托管订阅；公开构建无此模块时跳过。"""
+    try:
+        import guoapp as _guo
+        _guo.sync_live_source()
+    except (ImportError, AttributeError, TypeError, ValueError,
+            OSError, RuntimeError):
+        _log.debug("guoapp zhibo live sync failed", exc_info=True)

@@ -932,11 +932,11 @@ class Store:
         """可播集统一口径：标记命中，或存量标记全 False 时按 URL
         形态复判（vodplay 播放页/.mpd 等旧判定漏标，issue#27）；
         复判命中的集回填 direct/resolve 副本，下游播放链按标记走。
-        存量 pyspider/直播集一律排除。idj 占位集（direct=False、url 是
+        存量 pyspider 集一律排除。idj 占位集（direct=False、url 是
         vid token）不算可播，详情加载后 direct=True 才进。"""
         out = []
         for e in eps or []:
-            if not isinstance(e, dict) or e.get("pyspider") or e.get("zhibo"):
+            if not isinstance(e, dict) or e.get("pyspider"):
                 continue
             if (e.get("direct") or e.get("resolve") or e.get("t4")
                     or e.get("drpy") or e.get("catvod")

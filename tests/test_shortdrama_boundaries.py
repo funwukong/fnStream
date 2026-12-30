@@ -44,8 +44,8 @@ def test_explicit_type_boundaries():
     for type_name, expected in cases.items():
         assert catalog.classify(type_name) == expected
         assert libfilter.catalog_cat_for_type(type_name) == expected
-    # 直播已切除：classify 不建路由，libfilter 返回切除标记。
-    assert catalog.classify("直播") is None
+    # 直播已恢复：classify 建 live 路由。
+    assert catalog.classify("直播") == "live"
     assert libfilter.catalog_cat_for_type("直播") == "live"
 
 

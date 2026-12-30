@@ -7,7 +7,7 @@
   history.json / marks.json（history.py / marks.py，经 netutil 转发本层）
   follow.json（follow.py）/ skip_marks.json（skip_marks.py）
   chart_bindings.json（chartbind.py）/ subscriptions.json（subscriptions.py，
-  订阅 URL 可能带 token）
+  订阅 URL 可能带 token）/ zhibo_subscriptions.json（zhibo.py，同上）
 敏感凭据（0600，写前定权、无 replace 后 chmod 的竞态窗口）：
   pan_quark.json / pan_ali.json / pan_uc.json（pan*.py，网盘 cookie/token）
   catvod.local.json（catvod.py，proxy 目录，含小雅密码；此前 0644）
@@ -19,7 +19,7 @@
   ad_rules.json / charts.json / hot.json / catalog_routes.json /
   catalog_dense.json（bytes 快照）/ health.json（healthcheck.py）/
   hgdj/library.json / guoapp/catalog.json / guoapp/catalog_health.json /
-  t4_browse.json / xlib posters.json 与 {cat}.queue.json /
+  zhibo_meta.json / t4_browse.json / xlib posters.json 与 {cat}.queue.json /
   updater 的 /tmp/fnstream-update/state.json
 与降权 sidecar（nobody）共享目录（0644，0600 会让 sidecar 读不到）：
   state/idj/sub/plugins.json / subscriptions.json / health.json（idj.py，
@@ -30,7 +30,8 @@
   titles.db / titles.json.bak（store.py：已迁 SQLite，旧 JSON 迁移兼容）
   source_health.json（sourcehealth.py）/ linepredict_fast.json
   （linepredict.py，竞速链路）—— 写路径未动，后续可平移本层
-  xlib {cat}.jsonl（非 JSON 整文件，流式追加）
+  zhibo_channels.json / zhibo_epg.json（zhibo.py 仅遗留清理 unlink，
+  数据已不在此落盘）/ xlib {cat}.jsonl（非 JSON 整文件，流式追加）
   config 备份与 .fnstream-migrated.json（config.py 迁移机制内部）
 
 为什么不做物理合并（多文件并成一个）：各文件的写入频率（订阅/health

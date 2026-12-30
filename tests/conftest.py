@@ -102,6 +102,22 @@ def _isolate_sourcehealth_and_poster_neg():
 
 
 @pytest.fixture(autouse=True)
+def _isolate_zhibo_meta_network(monkeypatch):
+    """直播台标/EPG 兜底索引与测活绝不真拉网络（后台调度禁用）。"""
+    try:
+        import zhibo as _zhibo
+        import zhibo_probe as _zp
+    except Exception:  # noqa: BLE001
+        yield
+        return
+    monkeypatch.setattr(_zhibo, "_schedule_meta_refresh",
+                        lambda: None, raising=False)
+    monkeypatch.setattr(_zp, "schedule", lambda reason="": False,
+                        raising=False)
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _isolate_foreground_gate():
     """前台闸门/探活熔断/死源冷却均为进程级状态，每用例清零防串扰。"""
     def _reset():

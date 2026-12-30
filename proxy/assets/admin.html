@@ -1035,6 +1035,67 @@ body.has-savebar .main{padding-bottom:128px}
       </div>
 
       <div class="card">
+        <div class="card-title">📡 直播频道</div>
+        <p class="card-sub">不内置频道。两类来源分开管理、互不影响：<strong>guoapp 安装的直播</strong>（在「导入订阅」勾选安装「直播频道 zhibo」，自动登记带节目单，随模块启停/删除）与<strong>自定义订阅直播</strong>（下方添加你自己的订阅地址，单独启停/删除）。独立库，与影视库隔离，不进分类、榜单和全局搜索。未添加任何来源时不显示直播库。</p>
+        <label class="switch-row">
+          <input type="checkbox" id="zhiboEnabled" onchange="saveZhiboCfg()"/>
+          <span>启用直播频道</span>
+        </label>
+        <label class="switch-row">
+          <input type="checkbox" id="zhiboHideDead" onchange="saveZhiboCfg()"/>
+          <span>隐藏失效频道
+            <span class="sub">无可用线路的频道不进直播库</span></span>
+        </label>
+        <div style="margin:8px 0">
+          <span>播放方式：</span>
+          <label style="margin-right:14px"><input type="radio" name="zhiboPlayMode" id="zhiboModeProxy" value="proxy" onchange="saveZhiboCfg()"/> 代理</label>
+          <label><input type="radio" name="zhiboPlayMode" id="zhiboModeDirect" value="direct" checked onchange="saveZhiboCfg()"/> 直连</label>
+          <div class="hint">默认直连：播放地址直接给客户端原始线路，不经本机转发；http 明文线路直连可能播不了，播不了请切代理。</div>
+        </div>
+        <div style="margin:8px 0">
+          <span>全局 UA（预设或自定义）：</span>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px">
+            <select id="zhiboUaPreset" onchange="applyZhiboUaPreset()" style="max-width:190px">
+              <option value="">自定义 / 不使用</option>
+            </select>
+            <input type="text" id="zhiboUa" placeholder="清空 = 不用全局 UA" onchange="saveZhiboCfg()" style="flex:1;min-width:220px"/>
+          </div>
+          <div class="hint">选预设填入输入框，可再修改；订阅线路自带 UA 优先于全局，未设时用默认 Mozilla/5.0。</div>
+        </div>
+        <label class="switch-row">
+          <input type="checkbox" id="zhiboUaAutoProxy" onchange="saveZhiboCfg()"/>
+          <span>需 UA 线路自动走代理
+            <span class="sub">直连模式下带 UA/Referer 的线路或设了全局 UA 的频道自动走代理注入，其余仍直连；关掉则 UA 仅代理模式生效</span></span>
+        </label>
+        <label class="switch-row">
+          <input type="checkbox" id="zhiboProbe" onchange="saveZhiboCfg()"/>
+          <span>订阅后测活，只显示活线路
+            <span class="sub" id="zhiboProbeStatus">订阅添加/刷新成功后在本机测一轮，之后每 6 小时复测；测活期间显示上一轮活线</span></span>
+        </label>
+        <label class="switch-row">
+          <input type="checkbox" id="zhiboAutoRefresh" onchange="saveZhiboCfg()"/>
+          <span>订阅自动刷新（普通订阅 10 小时 / zhibo 节目单 15 分钟）
+            <span class="sub" id="zhiboLastRefresh"></span></span>
+        </label>
+        <div style="margin:8px 0">
+          <span>直播分类（测活后实际有活台的分类，勾的显示，没勾隐藏）：</span>
+          <div id="zhiboCategories" style="display:flex;gap:6px 14px;flex-wrap:wrap;margin-top:4px"></div>
+        </div>
+        <div class="btn-row">
+          <button class="small" onclick="refreshZhibo()">立即刷新订阅</button>
+          <button class="small" onclick="probeZhibo()">立即测活</button>
+        </div>
+        <div class="hint" id="zhiboStatus"></div>
+        <label class="field" style="margin-top:10px">
+          <span>你的直播订阅地址（json / m3u / txt 自动识别）</span>
+          <input type="url" id="zhiboSubUrl" placeholder="https://example.com/live.m3u"/>
+        </label>
+        <div class="btn-row">
+          <button class="small primary" onclick="addZhiboSub()">添加订阅</button>
+        </div>
+        <div id="zhiboSubs" style="margin-top:8px"></div>
+      </div>
+      <div class="card">
         <div class="card-title">观影统计</div>
         <p class="card-sub">近 30 天观看条数、时长、最常看。</p>
         <div class="btn-row"><button class="small" onclick="loadViewingStats()">刷新统计</button><button class="small" onclick="loadLibraryCheckup()">媒体库体检</button></div>
@@ -1359,7 +1420,7 @@ body.has-savebar .main{padding-bottom:128px}
           与 <strong>远程 JS 爬虫源（DRPY）</strong>
           <!-- <<< PRIVATE:DRPY -->
           能直接播放的<strong>自动启用</strong>；P2P/磁力/云盘等慢源与脚本暂未就绪的源导入后默认关闭，可在结果里开启或补传；
-          网盘/无法识别的源跳过并说明原因。</p>
+          网盘/直播/无法识别的源跳过并说明原因。</p>
         <div class="row"><input type="text" id="subUrl" placeholder="配置订阅 URL（支持 T4 / base64 / 多订阅聚合）" style="flex:2"/>
           <button class="primary small" onclick="importSubscription('url')">按 URL 导入</button>
         </div>
@@ -1625,12 +1686,12 @@ body.has-savebar .main{padding-bottom:128px}
           <input type="text" id="segDirectHosts" placeholder="cdn.example.com, another.example.com" style="width:100%"/><span class="sub">填 CDN 域名或后缀；子域自动命中（example.com 命中 a.example.com）</span></label>
         <label class="field" style="max-width:220px"><span>点播清单缓存（秒）</span>
           <input type="number" id="playlistTtlVod" min="60" max="3600" style="width:100%"/><span class="sub">带 ENDLIST 的点播清单缓存时长；默认 600。分片 URL 带时效签名的源调大前先实测签名有效期</span></label>
-        <label class="field" style="max-width:220px"><span>动态清单缓存（秒）</span>
-          <input type="number" id="playlistTtlLive" min="30" max="600" style="width:100%"/><span class="sub">动态清单（无结束标记）缓存时长；默认 120，一般不需要调</span></label>
+        <label class="field" style="max-width:220px"><span>直播清单缓存（秒）</span>
+          <input type="number" id="playlistTtlLive" min="30" max="600" style="width:100%"/><span class="sub">直播清单缓存时长；默认 120，一般不需要调</span></label>
         <label class="switch-row"><input type="checkbox" id="midPlaybackSwitch"/>
           <span>播放中静默换线<span class="sub">自动起播的线路在播放中变慢时，按已实测的分片耗时/吞吐静默切到同集更快的线，不打断播放；手动选线不受影响，30 秒内最多换一次</span></span></label>
         <label class="switch-row"><input type="checkbox" id="skipIntroEnabled"/>
-          <span>跳过片头<span class="sub">剧集点播时从播放清单剪掉片头分片，从片头后开始播；只对剧集生效，电影不剪；本页设置，保存后对全部客户端生效</span></span></label>
+          <span>跳过片头<span class="sub">剧集点播时从播放清单剪掉片头分片，从片头后开始播；只对剧集生效，电影/直播不剪；本页设置，保存后对全部客户端生效</span></span></label>
         <label class="field" style="max-width:260px"><span>片头跳过（秒，0-300）</span>
           <input type="number" id="skipIntroSeconds" min="0" max="300" style="width:100%"/></label>
         <label class="switch-row"><input type="checkbox" id="skipOutroEnabled"/>
@@ -1670,7 +1731,7 @@ body.has-savebar .main{padding-bottom:128px}
         <div id="adfStatus" class="muted sm" style="margin-top:6px">正在加载去广告规则…</div>
         <div style="margin-top:12px">
           <div style="font-size:13px;font-weight:600">我的去广告规则（自定义）</div>
-          <p class="muted sm" style="margin:4px 0">内置规则没去掉的广告，可以自己加规则：一行一条，保存后对新播放生效（正在播的不受影响）。动态清单不应用自定义规则。</p>
+          <p class="muted sm" style="margin:4px 0">内置规则没去掉的广告，可以自己加规则：一行一条，保存后对新播放生效（正在播的不受影响）。直播不应用自定义规则。</p>
           <textarea id="adfUserRules" rows="4" style="width:100%;font-family:monospace;font-size:12px" placeholder="一行一条，例如：domain:ads.example.com"></textarea>
           <div class="btn-row"><button class="primary small" onclick="saveAdUserRules()">保存我的规则</button>
             <button class="small" onclick="fillAdRuleExamples()">填入示例</button></div>
@@ -1803,7 +1864,7 @@ body.has-savebar .main{padding-bottom:128px}
       </header>
       <div class="card">
         <div class="card-title">🎬 飞流 fnStream</div>
-        <p class="card-sub">为飞牛影视注入多源在线影视与短剧，原生搜索、媒体库与播放器直接可用；支持源代理（socks5/socks5h/http/https）。不内置任何资源，内容由你自行添加的接口与订阅提供。</p>
+        <p class="card-sub">为飞牛影视注入多源在线影视、短剧与直播（自定义订阅），原生搜索、媒体库与播放器直接可用；支持源代理（socks5/socks5h/http/https）。不内置任何资源与频道，内容由你自行添加的接口与订阅提供。</p>
         <div class="stack sm muted">
           <div>开发作者：<a href="https://github.com/funwukong/fnStream" target="_blank" rel="noopener">funwukong</a></div>
         </div>
@@ -1817,7 +1878,7 @@ body.has-savebar .main{padding-bottom:128px}
 
       <div class="card">
         <div class="card-title">一键重置</div>
-        <p class="card-sub">「重置订阅数据」只清订阅/插件/独立库，回到最初安装状态，保留管理令牌、账号授权、TMDB Key、去广告订阅与你上传的 .db 独立库。「重置所有设置」清空全部设置与资源站列表（含 .db 独立库）。</p>
+        <p class="card-sub">「重置订阅数据」只清订阅/插件/独立库/直播订阅，回到最初安装状态，保留管理令牌、账号授权、TMDB Key、去广告订阅与你上传的 .db 独立库。「重置所有设置」清空全部设置与资源站列表（含 .db 独立库）。</p>
         <div class="btn-row">
           <button class="btn danger small" onclick="resetSubscriptions()">一键重置订阅数据</button>
           <button class="btn danger small" onclick="resetAll()">一键重置所有设置</button>
@@ -3218,6 +3279,7 @@ function renderLibrary(){
   if($("standaloneCatMax"))$("standaloneCatMax").value=CFG.standalone_cat_libs_max||60;
   if($("welfareEnabled"))$("welfareEnabled").checked=CFG.welfare_library_enabled===true;
   if($("t4Enabled"))$("t4Enabled").checked=CFG.t4_library_enabled!==false;
+  loadZhibo();
   if($("t4Libs"))$("t4Libs").innerHTML=LIBS.filter(x=>x.group==="t4").map(L=>libCardHtml(L,"📡")).join("");
   $("hotInterval").value=Math.round((CFG.hot_refresh_interval||21600)/3600);
   const c=STATUS.charts&&STATUS.charts.counts||{};
@@ -3279,6 +3341,127 @@ async function saveWelfareCfg(){
     if(r.code===0){Object.assign(CFG,body);toast(body.welfare_library_enabled?"已启用福利库":"已关闭福利库");}
     else{el.checked=!el.checked;toast(r.msg||"保存失败","fail");}
   }catch(e){el.checked=!el.checked;toast("保存失败","fail");}
+}
+async function loadZhibo(){
+  const el=$("zhiboStatus");if(!el)return;
+  try{
+    const r=await jget("/v/api/ext/zhibo/status");
+    if(r.code!==0)return;
+    const d=r.data||{};
+    if($("zhiboEnabled"))$("zhiboEnabled").checked=d.enabled!==false;
+    if($("zhiboHideDead"))$("zhiboHideDead").checked=d.hide_dead!==false;
+    if($("zhiboModeDirect"))$("zhiboModeDirect").checked=d.direct===true;
+    if($("zhiboModeProxy"))$("zhiboModeProxy").checked=d.direct!==true;
+    if($("zhiboUaAutoProxy"))$("zhiboUaAutoProxy").checked=d.ua_auto_proxy!==false;
+    if($("zhiboAutoRefresh"))$("zhiboAutoRefresh").checked=d.auto_refresh!==false;
+    const pr=d.probe||{};
+    if($("zhiboProbe"))$("zhiboProbe").checked=pr.enabled!==false;
+    const ps=$("zhiboProbeStatus");
+    if(ps)ps.textContent=pr.running?("测活中 "+(pr.done||0)+"/"+(pr.running_total||0)+"…"):
+      (pr.last_at?("上次测活 "+new Date(pr.last_at*1000).toLocaleString()+"，活线 "+(pr.alive||0)+"/"+(pr.total||0)+(pr.circuit_breaker?"，⚠️大面积失败已熔断保留上一轮":"")+"，每 "+(pr.interval_hours||6)+" 小时复测"):
+      "订阅添加/刷新成功后在本机测一轮，之后每 6 小时复测；首轮完成前显示未测线");
+    const uaInput=$("zhiboUa"),uaPreset=$("zhiboUaPreset");
+    if(uaPreset&&!uaPreset.dataset.loaded){
+      (d.ua_presets||[]).forEach(p=>{const o=document.createElement("option");o.value=p.value;o.textContent=p.name;uaPreset.appendChild(o);});
+      uaPreset.dataset.loaded="1";
+    }
+    if(uaInput){uaInput.value=d.ua||"";uaInput.dataset.loaded="1";}
+    if(uaPreset)uaPreset.value=(d.ua_presets||[]).some(p=>p.value===d.ua)?d.ua:"";
+    const lr=$("zhiboLastRefresh");
+    if(lr)lr.textContent=d.last_refresh_at?("上次刷新："+new Date(d.last_refresh_at*1000).toLocaleString()):"尚未刷新过";
+    const parts=[];
+    parts.push(d.enabled===false?"已关闭":((d.subscriptions||[]).length?("库内 "+(d.channels_visible||0)+" 个频道（guoapp直播 "+(d.channels_guoapp||0)+" · 自定义订阅 "+(d.channels_custom||0)+"，同台合并只出一张卡）"):"尚未添加订阅，添加后直播库会出现"));
+    if(d.channels_hidden_dead)parts.push("隐藏失效 "+d.channels_hidden_dead+" 个");
+    if(d.channels_hidden_category)parts.push("隐藏分类 "+d.channels_hidden_category+" 个");
+    if(d.channels_merged_same)parts.push("合并同台 "+d.channels_merged_same+" 个");
+    renderZhiboCategories(d.categories||[]);
+    if(d.last_ok===false&&(d.subscriptions||[]).length)parts.push("⚠️ 上次刷新失败，沿用旧数据");
+    if(d.subscriptions_failed)parts.push("⚠️ "+d.subscriptions_failed+" 个订阅拉取失败，沿用旧数据");
+    el.textContent=parts.join(" · ");
+    renderZhiboSubs(d.subscriptions||[]);
+  }catch(e){el.textContent="";}
+}
+const ZB_CAT_LABELS={"18频道":"测试频道"};
+function renderZhiboCategories(cats){
+  const box=$("zhiboCategories");if(!box)return;
+  box.innerHTML=cats.length?cats.map(c=>`<label><input type="checkbox" class="zhibo-cat" value="${esc(c.name)}" ${c.enabled?"checked":""} onchange="saveZhiboCfg()"/> ${esc(ZB_CAT_LABELS[c.name]||c.label||c.name)}<span class="sub">（${c.channels||0}）</span></label>`).join(""):'<span class="sub">暂无活台分类，订阅测活后按实际出现</span>';
+}
+function renderZhiboSubs(subs){
+  const box=$("zhiboSubs");if(!box)return;
+  if(!subs.length){box.innerHTML="";return;}
+  const row=s=>{
+    const epg=s.epg_channels?(" · 节目单 "+s.epg_channels+" 台"):"";
+    const st=s.enabled===false?"已停用":(s.last_ok===false?"⚠️ 拉取失败，沿用旧数据":((s.channels||0)+" 个频道"+epg+(s.format?" · "+esc(s.format):"")));
+    const tag=s.managed?'<span class="tag">guoapp安装</span>':'<span class="tag" style="color:#0a7">自定义订阅</span>';
+    const label=s.managed?esc(s.name||"直播频道 zhibo"):esc(s.url);
+    const ctl=s.managed
+      ? `<span class="sub">随 guoapp 模块启停/删除 · 每 ${s.refresh_minutes||15} 分钟刷新</span>`
+      : `<button class="small" onclick="toggleZhiboSub('${esc(s.id)}',${s.enabled===false})">${s.enabled===false?"启用":"停用"}</button>`;
+    const del=s.managed?"":`<button class="small" onclick="removeZhiboSub('${esc(s.id)}')">删除</button>`;
+    return `<div style="display:flex;gap:8px;align-items:center;margin:6px 0;flex-wrap:wrap">
+      <span style="flex:1;min-width:180px;word-break:break-all">${tag} ${label}<span class="sub"> ${st}</span></span>
+      ${ctl}
+      <button class="small" onclick="refreshZhiboSub('${esc(s.id)}')">刷新</button>
+      ${del}
+    </div>`;
+  };
+  const guo=subs.filter(x=>x.managed),custom=subs.filter(x=>!x.managed);
+  let h="";
+  if(guo.length)h+='<div class="card-title" style="margin-top:10px">guoapp 安装的直播</div>'+guo.map(row).join("");
+  if(custom.length)h+='<div class="card-title" style="margin-top:10px">自定义订阅直播</div>'+custom.map(row).join("");
+  box.innerHTML=h;
+}
+async function addZhiboSub(){
+  const url=($("zhiboSubUrl").value||"").trim();
+  if(!url){toast("请填写订阅地址","fail");return;}
+  const r=await jpost("/v/api/ext/zhibo/subscription/add",{url});
+  if(r.code===0){toast("订阅已添加，测活已开始");$("zhiboSubUrl").value="";loadZhibo();}
+  else toast(r.msg||"添加失败","fail");
+}
+async function toggleZhiboSub(id,enabled){
+  const r=await jpost("/v/api/ext/zhibo/subscription/toggle",{id,enabled});
+  if(r.code===0)loadZhibo();else toast(r.msg||"操作失败","fail");
+}
+async function refreshZhiboSub(id){
+  const r=await jpost("/v/api/ext/zhibo/subscription/refresh",{id});
+  if(r.code===0){toast("订阅已刷新");loadZhibo();}
+  else toast(r.msg||"刷新失败","fail");
+}
+async function removeZhiboSub(id){
+  const r=await jpost("/v/api/ext/zhibo/subscription/remove",{id});
+  if(r.code===0){toast("订阅已删除");loadZhibo();}
+  else toast(r.msg||"删除失败","fail");
+}
+function applyZhiboUaPreset(){
+  const preset=$("zhiboUaPreset"),input=$("zhiboUa");
+  if(!preset||!input)return;
+  input.value=preset.value;
+  input.dataset.loaded="1";
+  saveZhiboCfg();
+}
+async function saveZhiboCfg(){
+  const body={enabled:$("zhiboEnabled").checked,hide_dead:$("zhiboHideDead").checked,direct:!!($("zhiboModeDirect")&&$("zhiboModeDirect").checked)};
+  if($("zhiboUaAutoProxy"))body.ua_auto_proxy=$("zhiboUaAutoProxy").checked;
+  if($("zhiboAutoRefresh"))body.auto_refresh=$("zhiboAutoRefresh").checked;
+  if($("zhiboProbe"))body.probe_enabled=$("zhiboProbe").checked;
+  const uaInput=$("zhiboUa");
+  if(uaInput&&uaInput.dataset.loaded)body.ua=uaInput.value.trim();
+  const catBoxes=document.querySelectorAll(".zhibo-cat");
+  if(catBoxes.length)body.hidden_categories=[...catBoxes].filter(x=>!x.checked).map(x=>x.value);
+  const r=await jpost("/v/api/ext/zhibo/config",body);
+  if(r.code===0){toast("直播设置已保存");loadZhibo();}
+  else toast(r.msg||"保存失败","fail");
+}
+async function probeZhibo(){
+  const r=await jpost("/v/api/ext/zhibo/probe",{});
+  if(r.code===0){toast(r.data&&r.data.started?"测活已开始":"测活已在跑或未开启");loadZhibo();}
+  else toast(r.msg||"测活启动失败","fail");
+}
+async function refreshZhibo(){
+  const el=$("zhiboStatus");if(el)el.textContent="刷新中…";
+  const r=await jpost("/v/api/ext/zhibo/refresh",{});
+  if(r.code===0){toast("直播订阅已刷新");loadZhibo();}
+  else toast(r.msg||"刷新失败","fail");
 }
 function renderAdvanced(){
   if(!CFG)return;
@@ -4471,7 +4654,7 @@ function renderSubResult(d){
   if(dr && dr.error){h+='<div class="hint" style="color:var(--danger)">远程JS导入失败：'+esc(dr.error)+'</div>';}
   // 跳过
   if(skips.length){
-    h+='<details class="subgrp" style="margin-top:8px"><summary class="subgrp-t" style="cursor:pointer">⏭️ 跳过 '+ (d.skipped||skips.length) +' 个（网盘/无法识别/探测失败）</summary>';
+    h+='<details class="subgrp" style="margin-top:8px"><summary class="subgrp-t" style="cursor:pointer">⏭️ 跳过 '+ (d.skipped||skips.length) +' 个（网盘/直播/无法识别/探测失败）</summary>';
     const by={};skips.forEach(s=>{const r=s.reason||"其他";(by[r]=by[r]||[]).push(s.name);});
     Object.keys(by).forEach(r=>{h+='<div class="subrow muted"><span>'+esc(by[r].slice(0,10).join("、"))+(by[r].length>10?" 等":"")+'</span><span class="tag">'+esc(r)+'</span></div>';});
     h+='</details>';
@@ -4793,7 +4976,7 @@ function renderSubInstall(){
       +'" data-key="'+esc(r.key||"")+'" data-guo="'+esc(r.guoId||"")
       +'" data-name="'+esc(r.name)+'" title="勾选批量操作" '
       +'style="width:14px;height:14px;accent-color:var(--accent)"/> ':'';
-    const compat=r.kind==="guoapp"?'<span class="tag" style="opacity:.7">'+esc(r.compat)+'</span>':'';
+    const compat=r.kind==="guoapp"?'<span class="tag" style="opacity:.7">'+esc(r.compat)+'</span>'+(r.live?'<span class="tag">直播库·节目单</span>':''):'';
     let ctl="";
     if(r.installed){
       const tag=r.enabled?'<span class="tag">已启用</span>'
@@ -5640,7 +5823,7 @@ async function resetAll(){
   }catch(e){$("resetMsg").textContent="重置失败："+e.message;toast("重置失败："+e.message,"fail");}
 }
 async function resetSubscriptions(){
-  if(!confirm("确定重置订阅数据？\n\n将清空全部订阅、插件、独立库，回到最初安装状态。\n管理令牌、账号授权、TMDB Key、去广告订阅保留。\n你上传的 .db 独立库保留，不会被删。"))return;
+  if(!confirm("确定重置订阅数据？\n\n将清空全部订阅、插件、独立库与直播订阅，回到最初安装状态。\n管理令牌、账号授权、TMDB Key、去广告订阅保留。\n你上传的 .db 独立库保留，不会被删。"))return;
   if(!confirm("再次确认：订阅与插件清空后不可恢复（.db 独立库保留），继续？"))return;
   try{
     const j=await jpost("/v/api/ext/config/reset-subscriptions",{confirm:true});
@@ -5772,7 +5955,7 @@ const LAY_ADVANCED=/高级设置|运行缓存清理|源健康画像|免责声明
 const LAY_GROUPS={
   overview:[["状态概览",/飞流服务|片库健康检查|版本更新|统计|虚拟媒体库/],
             ["设置与诊断",/界面与排序|实时播放诊断|运行诊断/]],
-  library:[["媒体库开关",/热门资源|海量片库|其他注入库|福利|T4 选片/],
+  library:[["媒体库开关",/热门资源|海量片库|其他注入库|福利|T4 选片|直播频道/],
            ["排序、权限与统计",/虚拟库位置|子账号可见权限|观影统计/]],
   sources:[["资源站",/资源站列表|T4 远程源/],
            ["质量与健康",/片源质量优先级|各源质量权重|源健康画像/],

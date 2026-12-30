@@ -444,6 +444,24 @@ def trim_pansou(level: int = 1) -> dict:
             "pansou_state_dropped": state_dropped}
 
 
+def trim_zhibo(level: int = 1) -> dict:
+    """直播独立库 briefs/titles 单条大缓存：level1 清 briefs，
+    level2 两者都清（下次打开重建）。原地重置不重绑。"""
+    dropped = 0
+    _sl = _loaded("standalone_libs")
+    cache = _sl._ZHIBO_BRIEFS_CACHE if _sl is not None else {}
+    if cache.get("briefs"):
+        dropped += len(cache["briefs"])
+        cache.update({"key": None, "briefs": [], "store_refs": ()})
+    if level >= 2:
+        _pv = _loaded("providers")
+        tcache = _pv._ZHIBO_TITLES_CACHE if _pv is not None else {}
+        if tcache.get("titles"):
+            dropped += len(tcache["titles"])
+            tcache.update({"key": None, "titles": []})
+    return {"zhibo_dropped": dropped}
+
+
 def trim_dblib(level: int = 1) -> dict:
     """本地 .db 全库索引（批C 优化6 新注册）：level1 丢最旧一半
     库索引、level2 索引+meta 全清，下次访问懒重建。未加载
@@ -473,6 +491,7 @@ _DEFAULT_TRIMS = (
     ("item_list", trim_item_list),
     ("mediadb", trim_mediadb),
     ("pansou", trim_pansou),
+    ("zhibo", trim_zhibo),
     ("dblib", trim_dblib),
     ("chartbind", trim_chartbind),
 )

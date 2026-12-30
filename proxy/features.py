@@ -80,33 +80,5 @@ def pyspider_source_blocked(source: dict | None) -> bool:
     return str(source.get("api") or "").startswith("pyspider://")
 
 
-def live_source_blocked(source: dict | None) -> bool:
-    """电视直播模块已切除：存量直播源行只忽略不删除。
-
-    判定：kind/id/api 为 zhibo、虎牙/斗鱼 drpy 直播源、idj/guoapp
-    的 live/zhibo/iptv 类型插件、guoapp 直播频道模块行。普通 CMS
-    影视源（哪怕名字含直播）不命中。回退旧包时原始行仍在。
-    """
-    if not isinstance(source, dict):
-        return False
-    kind = str(source.get("kind") or "")
-    sid = str(source.get("id") or "")
-    api = str(source.get("api") or "")
-    if kind == "zhibo" or sid in ("zhibo", "drpy-huya", "drpy-douyu"):
-        return True
-    if api.startswith("zhibo://") or api in ("drpy://huya.js", "drpy://douyu.js"):
-        return True
-    if kind == "idj" and str(source.get("type") or "").strip().lower() in (
-            "live", "zhibo", "iptv"):
-        return True
-    if str(source.get("guoapp_module_id") or source.get("module_id")
-           or "") == "zhibo":
-        return True
-    if str(source.get("engine") or "") == "guoapp" and str(
-            source.get("name") or "").strip() in ("直播频道", "zhibo"):
-        return True
-    return False
-
-
 def names() -> tuple[str, ...]:
     return ("DDUO", "ADULT", "DRPY", "IDJ", "HONGGUO")

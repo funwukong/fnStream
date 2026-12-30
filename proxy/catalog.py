@@ -45,7 +45,6 @@ from catalog_routes import (CATALOG_SCHEMA_VERSION, CLASS_REFRESH,
                             _gather_partial, _log_background_task)
 from catalog_defs import (HTTP_TIMEOUT, PAGE_SIZE,
     CATALOG_GUIDS,
-    REMOVED_CATALOG_GUIDS,
     CATALOG_DEFS,
     CATALOG_CATEGORIES,
     AGG_SCOPE,
@@ -534,9 +533,7 @@ class Catalog(RouteRefreshMixin, DenseWindowMixin):
         with self._lock:
             for cl in self._classes.get(source_id, []) or []:
                 if str(cl.get("type_id")) == tid:
-                    cat = cl.get("cat") or None
-                    # 电视直播模块已切除：存量 live 路由不补 catalog_route。
-                    return None if cat == "live" else cat
+                    return cl.get("cat") or None
         return None
 
     def status(self) -> dict[str, Any]:
