@@ -24,6 +24,7 @@ fnStream 1.7.8 已配合 **FnKoreplay** 手机 app 实测：手机端导入 fnSt
 
 - FnKoreplay 项目地址：https://github.com/funwukong/FnKoreplay
 - 用法：在 FnKoreplay 设置的接口配置中填入 fnStream 配置地址，站源选「飞牛 fnStream」、直播选「飞牛直播」即可。配置地址含设备令牌，请勿外发。
+- 手机实测视频：[▶ 观看 FnKoreplay 手机实测](docs/assets/fnkoreplay-mobile-test.mp4)
 
 ## Star History
 
