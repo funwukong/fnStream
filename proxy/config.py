@@ -634,16 +634,19 @@ DEFAULTS = {
     # guoapp zhibo 托管订阅另带 origin/module_id/epg_urls/
     # refresh_minutes=15。数据落 state/zhibo_subscriptions.json。
     "zhibo_subscriptions": [],
-    # 频道类别勾选显示（默认除测试频道外全勾，含 4K/国外；内部键 18频道；
-    # 没勾的类别不进直播库）。zhibo_categories_v2 为老配置迁移
-    # 标记（补勾 4K/国外只跑一次，见 zhibo.enabled_categories）。
+    # 老固定类勾选/隐藏集：仅存量迁移种子与回退旧包双写，
+    # 不再是显示口径（见 zhibo_selected_categories）。
     "zhibo_categories": ["4K频道", "国外频道", "央视频道", "港澳台",
                          "卫视频道", "少儿", "体育", "影视剧场",
                          "地方频道", "其他"],
     "zhibo_categories_v2": False,
-    # 动态分类隐藏集：测活实际分类（订阅分组优先）在管理台隐藏的
-    # 分类名，持久化；隐藏不进直播库与 TV 接口，恢复显示即移出。
     "zhibo_hidden_categories": [],
+    # 实际分组显式勾选集（勾选后显示）：订阅实际分组名，
+    # ""=订阅未分组；新分组不在集内即未勾选不进直播库/TV。
+    # zhibo_groups_v3_migrated 为存量迁移标记（只跑一次，
+    # 已显示分组种子为已勾选，见 zhibo._ensure_groups_migrated）。
+    "zhibo_selected_categories": [],
+    "zhibo_groups_v3_migrated": False,
 }
 
 # 已废弃、需从旧配置里清除的键
@@ -1705,6 +1708,11 @@ class Config:
                               if s.get("id") != _retired_id] + dblib_rows
             cfg["removed_ids"] = []
             cfg["zhibo_subscriptions"] = []
+            # 直播分组勾选随订阅重置清掉并落迁移标记：重新添加
+            # 订阅的分组是新分组，默认未勾选、勾选后显示。
+            cfg["zhibo_selected_categories"] = []
+            cfg["zhibo_hidden_categories"] = []
+            cfg["zhibo_groups_v3_migrated"] = True
             cfg["source_user_order"] = []
             cfg["source_priority"] = {}
             self._persist(cfg)

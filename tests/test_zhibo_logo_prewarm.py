@@ -21,6 +21,9 @@ _PLACEHOLDER_KEYS = ("queue", "circuit", "fetch_fail", "neg_hit",
 _ZHIBO_CFG_KEYS = ("zhibo_enabled", "zhibo_hide_dead",
                    "zhibo_direct", "zhibo_subscriptions",
                    "zhibo_categories", "zhibo_categories_v2",
+                   "zhibo_hidden_categories",
+                   "zhibo_selected_categories",
+                   "zhibo_groups_v3_migrated",
                    "zhibo_ua", "zhibo_ua_auto_proxy",
                    "zhibo_auto_refresh")
 
@@ -217,6 +220,9 @@ https://a.example/2.m3u8
     zhibo.add_subscription("https://seed.example/live.m3u",
                            lambda url: text)
     assert scheduled == []
+    # 新分组默认未勾选：勾选央视与空分组后刷新才预热首屏台标。
+    config.save({"zhibo_selected_categories": ["央视", ""],
+                 "zhibo_groups_v3_migrated": True})
     # 真实刷新路径（fetcher=None）刷新后调度首屏台标预热
     monkeypatch.setattr(zhibo, "_fetch_text",
                         lambda url, fetcher=None: text)

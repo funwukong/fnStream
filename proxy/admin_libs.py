@@ -98,13 +98,14 @@ def _virtual_lib_list() -> list[dict]:
                     "scanned": bool(getattr(catalog, "_updated", 0))})
     for s in standalone_sources_active():
         _is_db = str(s.get("kind") or "") == "dblib"
+        _count = int(s.get("db_count") or 0) if _is_db else 0
         out.append({"guid": standalone_lib_guid(s["id"]),
                     "key": vlibsmod.make_key(vlibsmod.K_STANDALONE, s["id"]),
                     "title": standalone_lib_name(s), "kind": "standalone",
                     "group": "standalone",
                     "enabled": True if _is_db else
                     catalog.standalone_available(s["id"]),
-                    "count": int(s.get("db_count") or 0) if _is_db else 0})
+                    "count": _count})
     # >>> PRIVATE:CATVOD
     try:
         import xlib

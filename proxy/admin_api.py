@@ -88,6 +88,7 @@ import admin_health as _admin_health_mod
 import admin_dblib as _admin_dblib_mod
 import admin_sourcepool as _admin_sourcepool_mod
 import admin_device as _admin_device_mod
+import admin_fongmi as _admin_fongmi_mod
 from admin_device import (ext_device_accounts, ext_device_code,  # noqa: F401
                           ext_device_devices, ext_device_pair,
                           ext_device_revoke)
@@ -309,36 +310,41 @@ async def ext_zhibo_config(request: Request):
                 1, min(72, int(body["probe_interval_hours"])))
         except (TypeError, ValueError):
             _log.debug("zhibo probe interval parse failed", exc_info=True)
-    if isinstance(body, dict) and isinstance(body.get("categories"), list):
-        # 显示名（测试频道）映射回内部键（18频道）再存，防勾选丢失。
-        _label_to_key = {v: k for k, v in _zb.CATEGORY_LABELS.items()}
-        picked = {_label_to_key.get(str(x), str(x))
-                  for x in body["categories"]}
-        patch["zhibo_categories"] = [c for c in _zb.CATEGORIES
-                                     if c in picked]
-        # 用户显式保存类别即完成迁移，取消勾选 4K/国外不再补回。
-        patch["zhibo_categories_v2"] = True
-    if isinstance(body, dict) and isinstance(
-            body.get("hidden_categories"), list):
-        # 动态分类隐藏集：实际分组名原样持久化（截断/去重/限量，
-        # 显示名映射回内部键）；空列表=全部显示。
-        _label_to_key = {v: k for k, v in _zb.CATEGORY_LABELS.items()}
-        hidden = []
-        for x in body["hidden_categories"][:256]:
-            name = _label_to_key.get(
-                str(x or "").strip().replace("\r", " ")
-                .replace("\n", " "),
-                str(x or "").strip().replace("\r", " ")
-                .replace("\n", " "))[:64].strip()
-            if name and name not in hidden:
-                hidden.append(name)
+    if isinstance(body, dict) and any(
+            isinstance(body.get(k), list) for k in
+            ("selected_categories", "hidden_categories", "categories")):
+        # 勾选后显示：新管理台发 selected_categories（勾选的
+        # 实际分组，""=订阅未分组）+ present_categories（全部
+        # 勾选框）；旧客户端发 hidden_categories（未勾清单）或
+        # categories（勾选清单）同样翻译为勾选集。未呈现的
+        # 存量勾选保留，hidden/固定类双写供回退旧包。
+        _zb._ensure_groups_migrated()
+        present = body.get("present_categories")
+        present = present[:4096] if isinstance(present, list) else None
+        if isinstance(body.get("selected_categories"), list):
+            submitted = body["selected_categories"][:4096]
+        elif isinstance(body.get("categories"), list):
+            submitted = body["categories"][:4096]
+            if present is None:
+                present, _c = _zb._live_category_counts(
+                    _zb._pool_snapshot()["rows"],
+                    hide_dead=_zb.hide_dead())
+                present = list(present) + list(submitted)
+        else:
+            if present is None:
+                present, _c = _zb._live_category_counts(
+                    _zb._pool_snapshot()["rows"],
+                    hide_dead=_zb.hide_dead())
+            hidden_norms = _zb._hidden_norms(
+                body["hidden_categories"][:4096])
+            submitted = [x for x in present
+                         if _zb._category_norm(x) not in hidden_norms]
+        selected, hidden = _zb.merge_selected_save(submitted, present)
+        patch["zhibo_selected_categories"] = selected
+        patch["zhibo_groups_v3_migrated"] = True
         patch["zhibo_hidden_categories"] = hidden
-        if "categories" not in body:
-            # 双轨同步：动态勾选的固定类补回/移出老勾选集，
-            # 勾回测试频道等固定类才真显示（见 zhibo 同名函数）。
-            patch["zhibo_categories"] = \
-                _zb.fixed_categories_after_hidden_save(hidden)
-            patch["zhibo_categories_v2"] = True
+        patch["zhibo_categories"] = _zb.legacy_fixed_categories(selected)
+        patch["zhibo_categories_v2"] = True
     if patch:
         await cfgmod.config.save_async(patch)
     return {"code": 0, "msg": "", "data": _zb.status()}
@@ -481,3 +487,5 @@ admin_router.include_router(_admin_dblib_mod.router)
 admin_router.include_router(_admin_sourcepool_mod.router)
 # 设备配对域（admin_device）：配对换令牌 + 管理端点（显式令牌门）。
 admin_router.include_router(_admin_device_mod.router)
+# FongMi 插件路线域（admin_fongmi）：配置/直播/EPG 出口+合并。
+admin_router.include_router(_admin_fongmi_mod.router)

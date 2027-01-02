@@ -137,7 +137,7 @@ async def _ensure_playable(picked: dict, request: Request,
     if not picked or not picked.get("online_guid"):
         return picked
     if playback_mode(picked) == "client_direct":
-        return picked  # .db 直连：不竞速、不探活、不故障切换
+        return picked  # .db 直连单线：不竞速、不探活、不换线
     # idj1 插件不竞速：插件 play() 是串行 sidecar 调用，竞速测不出
     # 真实流速，反而把多个插件调用排进队列拖慢起播；跳过预测直出与
     # 并行竞速，只按顺序探活当前线，失败再顺序故障切换（下方 _find_playable）。

@@ -4169,21 +4169,22 @@ def _build_zhibo_titles(_zb) -> list[OnlineTitle]:
                 episode_key=f"zhibo|{cid}|{i}"))
         if not eps:
             continue
-        section = str(row.get("section") or "")
+        section = str(row.get("_dyn_category") or "")
         origins = [str(x) for x in (row.get("_origins") or [])]
         source_label = ("guoapp+自定义订阅" if len(origins) > 1 else
                         "guoapp直播" if origins == ["guoapp"] else
                         "自定义订阅" if origins == ["custom"] else "")
+        # 卡片分类与管理台/TV 同口径：订阅实际分组名（多少
+        # 分组显示多少，空分组明示订阅未分组）。
         cat_label = _zb.category_label(
-            row.get("_category") or _zb.category_of(row))
+            row.get("_dyn_category") or _zb.dynamic_category(row))
         remarks = " · ".join(x for x in (
             source_label, cat_label,
-            section if section != cat_label else "",
             f"{len(eps)}条线路") if x)
         out.append(OnlineTitle(
             provider="zhibo", vod_id=cid,
             title=str(row.get("name") or cid),
-            type_name="直播电视剧", year="", area=section,
+            type_name="直播电视剧", year="", area=cat_label,
             updated="", remarks=remarks, score="",
             poster=str(row.get("logo") or ""),
             poster_candidates=list(row.get("logo_candidates") or []),

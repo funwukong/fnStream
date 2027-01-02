@@ -5,7 +5,6 @@ centralizes mode detection so callers stop duplicating boolean-field precedence.
 """
 from __future__ import annotations
 
-
 def mode(target: dict | None) -> str:
     """Return the next resolver mode without mutating the target."""
     if not isinstance(target, dict):

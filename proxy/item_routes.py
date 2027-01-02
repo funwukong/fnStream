@@ -2029,7 +2029,9 @@ async def _item_list_impl_inner(request: Request):
     sscope = standalone_source_of(aguid) if aguid else None
     if sscope is not None and \
             any(s["id"] == sscope for s in standalone_sources_active()):
-        src = next((s for s in config.all_sources() if s["id"] == sscope), {})
+        src = next((s for s in standalone_sources_active()
+                    if s["id"] == sscope), {}) or next(
+            (s for s in config.all_sources() if s["id"] == sscope), {})
         lib_name = standalone_lib_name(src)
         if str(src.get("kind") or "") == "poolcat":
             # 源池聚合分流库：当前池该分类本地分页（零网络）。
@@ -3177,7 +3179,7 @@ async def item_detail_impl(guid: str, request: Request):
     # .db 有真海报时以库内元数据为准不外查；无海报且非成人库时
     # TMDB 优先补真海报（补不到保留本地占位图），成人库不外查。
     _loc = brief.get("locator") or {}
-    _is_dblib = _loc.get("kind") == "dblib"
+    _is_dblib = _loc.get("kind") == "dblib"  # 本地库成人不外查
     _dblib_no_poster = _is_dblib and not _loc.get("adult") and \
         not str(brief.get("poster") or "").strip()
     if config.read("tmdb_enabled", False) and \

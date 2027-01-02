@@ -152,7 +152,7 @@ def _forward_body(client: socket.socket, remote: socket.socket,
     return True, buf
 
 
-def _rewrite_request(head: bytes) -> bytes:
+def _rewrite_request(head: bytes, marker: str = "") -> bytes:
     lines = head.split(b"\r\n")
     parts = lines[0].split()
     if len(parts) >= 2:
@@ -170,9 +170,13 @@ def _rewrite_request(head: bytes) -> bytes:
     rebuilt = [lines[0]]
     for line in lines[1:]:
         name = line.split(b":", 1)[0].strip().lower()
-        if name in (b"expect", b"connection", b"proxy-connection"):
+        if name in (b"expect", b"connection", b"proxy-connection",
+                    b"x-fnstream-gateway"):
             continue
         rebuilt.append(line)
+    if marker:
+        # 本机标记：证明经桌面网关转发，主应用凭此才信 X-Trim-* 身份头
+        rebuilt.append(b"X-Fnstream-Gateway: " + marker.encode("ascii"))
     # 每请求一条上游连接并明示 close：响应以分帧/关闭收尾，
     # 客户端 keep-alive 由本网关逐请求循环承接（见 _handle）。
     rebuilt.append(b"Connection: close")
@@ -328,7 +332,7 @@ def _wants_close(head: bytes) -> bool:
     return version.upper() != "HTTP/1.1"
 
 
-def _handle(client: socket.socket, upstream_sock: Path) -> None:
+def _handle(client: socket.socket, upstream_sock: Path, marker: str = "") -> None:
     """逐请求循环：客户端 keep-alive 复用同一连接时每个请求都
     重新改写前缀、单独连上游；请求体流式转发与响应转发并发
     （大上传时上游提前回错误也不死锁）。"""
@@ -362,7 +366,7 @@ def _handle(client: socket.socket, upstream_sock: Path) -> None:
                                 "fnStream 服务重启中或未就绪，请稍后刷新")
                     return
                 try:
-                    remote.sendall(_rewrite_request(head))
+                    remote.sendall(_rewrite_request(head, marker))
                     result: dict = {}
 
                     def _relay() -> None:
@@ -406,7 +410,7 @@ def _handle(client: socket.socket, upstream_sock: Path) -> None:
             pass
 
 
-def serve(gateway_sock: Path, upstream_sock: Path) -> None:
+def serve(gateway_sock: Path, upstream_sock: Path, marker: str = "") -> None:
     gateway_sock.parent.mkdir(parents=True, exist_ok=True)
     try:
         gateway_sock.unlink()
@@ -427,14 +431,19 @@ def serve(gateway_sock: Path, upstream_sock: Path) -> None:
     print(f"[fnstream-gateway] {gateway_sock} -> {upstream_sock}", flush=True)
     while True:
         client, _ = server.accept()
-        threading.Thread(target=_handle, args=(client, upstream_sock), daemon=True).start()
+        threading.Thread(target=_handle, args=(client, upstream_sock, marker), daemon=True).start()
 
 
 def main(argv: list[str] | None = None) -> int:
     args = argv if argv is not None else sys.argv[1:]
     repo = Path(args[0]) if args else Path(__file__).resolve().parent.parent
     upstream = Path(args[1]) if len(args) > 1 else Path("/var/run/trim_media.sock")
-    serve(gateway_socket_path(repo), upstream)
+    try:
+        import gateway_marker
+        marker = gateway_marker.ensure_marker(repo)
+    except (ImportError, OSError):
+        marker = ""
+    serve(gateway_socket_path(repo), upstream, marker)
     return 0
 
 

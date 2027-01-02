@@ -1306,7 +1306,9 @@ async def mdb_detail_impl(guid: str, request: Request):
     # 单源独立媒体库
     sscope = standalone_source_of(guid)
     if sscope and any(s["id"] == sscope for s in standalone_sources_active()):
-        src = next((s for s in config.all_sources() if s["id"] == sscope), {})
+        src = next((s for s in standalone_sources_active()
+                    if s["id"] == sscope), {}) or next(
+            (s for s in config.all_sources() if s["id"] == sscope), {})
         if str(src.get("kind") or "") == "dblib":
             import dblib as _dblib
             posters = [inj._poster(x) for x in await asyncio.to_thread(

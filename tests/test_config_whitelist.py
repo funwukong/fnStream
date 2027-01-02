@@ -99,7 +99,8 @@ DEDICATED = {
     "zhibo_enabled", "zhibo_auto_refresh", "zhibo_hide_dead",
     "zhibo_direct", "zhibo_ua", "zhibo_ua_auto_proxy",
     "zhibo_subscriptions", "zhibo_categories", "zhibo_categories_v2",
-    "zhibo_hidden_categories",
+    "zhibo_hidden_categories", "zhibo_selected_categories",
+    "zhibo_groups_v3_migrated",
     "zhibo_probe_enabled", "zhibo_probe_interval_hours",
 }
 
@@ -201,7 +202,8 @@ def test_defaults_fully_classified():
     # 119 → 116：红果模块移除，删 hgdj_enabled/hgdj_url/hgdj_cache_max_mb。
     # 117 → 119：独立库按分类建库开关/上限 2 键
     # 119 → 121：资源站置顶/标签 source_pinned / source_tags 2 键
-    assert len(keys) == 131  # 130 +动态分类隐藏集 1 键
+    # 137 → 133：剔除自用接入 4 键（enabled/download_dir/uid/is_admin）
+    assert len(keys) == 133  # 131 +直播实际分组勾选集/迁移标记 2 键
     assert WHITELIST & DEDICATED == set()
     assert WHITELIST & NOT_WRITABLE == set()
     assert DEDICATED & NOT_WRITABLE == set()

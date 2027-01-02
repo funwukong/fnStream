@@ -1699,6 +1699,7 @@ async def hgdj_media_proxy(series_guid: str, request: Request):
                              headers=headers_out)
 
 
+
 @play_router.get(f"{ONLINE_PREFIX}/{{mg}}/direct")
 async def direct_proxy(mg: str, request: Request):
     """mp4 等非 HLS 直链代理：同源、带 Range 支持（播放器 seek）。"""

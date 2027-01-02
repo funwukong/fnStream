@@ -661,6 +661,8 @@ _MEDIADB_CFG_KEYS = (
     "lib_hidden", "lib_order", "lib_placement", "lib_anchor",
     "acl_default_visible", "pinned_libs",
     "zhibo_subscriptions", "zhibo_categories",
-    "zhibo_hidden_categories", "zhibo_hide_dead", "zhibo_direct", "zhibo_ua",
+    "zhibo_hidden_categories", "zhibo_selected_categories",
+    "zhibo_groups_v3_migrated",
+    "zhibo_hide_dead", "zhibo_direct", "zhibo_ua",
     "zhibo_ua_auto_proxy", "zhibo_auto_refresh",
 )

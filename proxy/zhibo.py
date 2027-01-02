@@ -26,15 +26,23 @@ _NON_CMS_KINDS + providers.search_all 排除），只出现在 standalone
 （config.zhibo_hide_dead，管理台可关）。订阅线路没有探活数据
 （alive 未知）时不因此被隐藏。
 
-频道类别：测活后按实际动态出——有活台的分类才出现，有多少
-出多少。分类名优先用订阅实际分组（group-title/#genre#），无分组
-时按频道名关键词归入 11 类兜底（测试频道内部键 18频道默认隐藏，
-老配置 zhibo_categories 勾选继续生效）。管理台每分类可隐藏/显示，
-隐藏集持久化 config.zhibo_hidden_categories；隐藏匹配归一化
-（去 emoji/符号/空白），频道任一分组/动态分类/固定类命中隐藏
-即不进飞牛直播库与 TV 接口，收藏回放仍可取。广告分类/频道名
-（软件作者/捐赠获取等整串命中）整条过滤，不进测活/分类/TV/直播库。全死分类测活后自动消失，
-不占勾选位；隐藏过的分类日后有活台仍保持隐藏直到手动显示。
+频道分组：订阅测活实际有多少分组就显示多少分组——管理台分组
+列表、飞牛直播库分类、TV 接口 group/category 只用订阅实际分组名
+（group-title/#genre#/json 的 group/section 原名），原来的固定
+11 类、泛称回落固定类、json 映射分区固定类全部去掉，不再发明
+分组名。订阅没给分组的频道归实际空分组（name=""，界面明示
+「订阅未分组」）。勾选后显示：显式勾选集持久化
+config.zhibo_selected_categories，新分组默认未勾选，未勾选分组
+不进直播库/TV；同台多分组须全部勾选才显示（AND，防隐藏泄漏）。
+存量迁移只跑一次（zhibo_groups_v3_migrated）：迁移时已显示的
+实际分组种子为已勾选，已隐藏/测试成人未勾的不种子，之后出现
+的新分组一律默认未勾选。测试/成人默认隐藏不变：成人/测试标记
+频道须其实际成人/测试分组被勾选才显示，无成人分组的成人标记
+频道保持隐藏。央视/中央/CCTV 类分组排最上、卫视类其次、其余
+按订阅出现序，测试/成人组与空分组靠后。广告分类/频道名
+（软件作者/捐赠获取等整串命中）整条过滤，不进测活/分组/TV/直播库。
+全死分组测活后自动消失（已勾选/已隐藏的暂无活台分组仍列出
+可改勾选）；收藏回放不受勾选影响。
 
 同台归一：中央1台/CCTV1/央视一套等别名归一到标准名合并显示，
 线路汇入选集；北京卫视≠北京台、新闻≠综合不误合并，管理台
@@ -91,24 +99,23 @@ from urllib.parse import quote, urlsplit
 _log = logging.getLogger(__name__)
 
 SOURCE_ID = "zhibo"
-SECTIONS = ("央卫视", "地方台", "港澳台", "影视")
-DEFAULT_SECTIONS = ["央卫视", "港澳台"]
-# 频道类别（管理台勾选显示顺序 = 判定顺序，见 category_of）：
-# 18 > 4K > 国外 > 央视 > 港澳台 > 卫视 > 少儿 > 体育 >
-# 影视剧场 > 地方 > 其他。保证 CCTV-4K/凤凰4K 归 4K、
-# CGTN 归央视、凤凰/Now 归港澳台、北京/湖南卫视归卫视、
-# CCTV5 归央视。测试频道（内部键 18频道）默认不勾（隐藏），手动勾才显示。
+# 旧固定 11 类只保留作内部判定（成人/测试门控、央视排序、存量
+# 迁移与回退双写），不再是任何显示表面：管理台/直播库/TV 只出
+# 订阅实际分组名。判定顺序 18 > 4K > 国外 > 央视 > 港澳台 >
+# 卫视 > 少儿 > 体育 > 影视剧场 > 地方 > 其他（见 category_of）。
 CATEGORIES = ("18频道", "4K频道", "国外频道", "央视频道", "港澳台",
               "卫视频道", "少儿", "体育", "影视剧场", "地方频道", "其他")
-# 新装默认勾选：除测试频道外全部（含 4K/国外）。
+# 老口径默认勾选（仅存量迁移/回退双写用，新分组默认未勾选）。
 DEFAULT_CATEGORIES = [c for c in CATEGORIES if c != "18频道"]
-# 显示名映射：内部键/老配置仍用「18频道」，对外统一显示「测试频道」。
-CATEGORY_LABELS = {"18频道": "测试频道"}
+# 显示名映射：老配置内部键「18频道」显示「测试频道」；实际空
+# 分组 name="" 明示「订阅未分组」，不发明固定类名冒充订阅分组。
+CATEGORY_LABELS = {"18频道": "测试频道", "": "订阅未分组"}
 
 
 def category_label(category: str) -> str:
-    """类别显示名（内部键不变，老配置兼容）。"""
-    return CATEGORY_LABELS.get(str(category or ""), str(category or ""))
+    """分组显示名：实际分组原名，空分组明示订阅未分组。"""
+    name = str(category or "")
+    return CATEGORY_LABELS.get(name, name)
 # 老配置迁移时自动补勾的新类（不补测试频道）。
 _MIGRATE_ADD_CATEGORIES = ("4K频道", "国外频道")
 # 订阅自动刷新间隔（小时）：普通订阅固定 10 小时，管理台只开关
@@ -432,13 +439,12 @@ def _classify_text(text: str) -> str | None:
 
 
 def category_of(row, group: str = "", section: str = "") -> str:
-    """频道归类：名称关键词优先，订阅分组/section 兜底，未命中归其他。
+    """内部固定类判定（成人门控/排序/存量迁移用，不是显示分组）。
 
-    一频道只归一类。判定顺序：18 > 4K > 国外 > 央视 > 港澳台 >
-    卫视 > 少儿 > 体育 > 影视剧场 > 地方 > 其他（CCTV-4K/凤凰4K
-    归 4K；CGTN 归央视、凤凰/Now 归港澳台；凤凰卫视含「卫视」
-    但先命中港澳台；CCTV5 体育先命中央视；湖南/北京卫视命中
-    卫视而非地方；上海五星体育命中体育而非地方）。
+    名称关键词优先，订阅分组/section 兜底，未命中归其他；判定
+    顺序 18 > 4K > 国外 > 央视 > 港澳台 > 卫视 > 少儿 > 体育 >
+    影视剧场 > 地方 > 其他。显示表面只用实际分组，见
+    _row_dynamic_categories。
     """
     groups: list[str] = []
     if isinstance(row, dict):
@@ -448,8 +454,6 @@ def category_of(row, group: str = "", section: str = "") -> str:
         groups = [str(g or "") for g in row.get("_groups") or []]
     else:
         name = str(row or "")
-    # 订阅明确标了测试频道分组时以分组为准（优先于台名关键词）：
-    # 台名含 Sport/国际等词也会被名称判定抢走，整组散掉。
     if _is_test_group(group) or _is_test_group(section) \
             or any(_is_test_group(g) for g in groups):
         return "18频道"
@@ -458,18 +462,15 @@ def category_of(row, group: str = "", section: str = "") -> str:
 
 
 def enabled_categories() -> list[str]:
-    """管理台勾选显示的类别（默认除 18 外全勾；空列表=全部隐藏）。
+    """老固定类勾选（仅存量迁移/回退双写读，不是显示口径）。
 
-    老配置迁移（zhibo_categories_v2 标记，只跑一次）：已存勾选
-    列表自动补勾 4K频道+国外频道，不补 18频道；之后用户在管理台
-    取消勾选 4K/国外不再被补回（保存时置标记）。
+    老配置迁移（zhibo_categories_v2，只跑一次）：已存勾选自动
+    补勾 4K频道+国外频道，不补 18频道。
     """
     raw = _cfg_read("zhibo_categories", None)
     if not isinstance(raw, list):
         return list(DEFAULT_CATEGORIES)
-    # 显示名映射回内部键：配置里若存了「测试频道」（改名后任何
-    # 一处按 label 保存），不映射则勾了也永远隐藏。
-    _label_to_key = {v: k for k, v in CATEGORY_LABELS.items()}
+    _label_to_key = {"测试频道": "18频道"}
     picked = {_label_to_key.get(str(x), str(x)) for x in raw}
     if not _cfg_read("zhibo_categories_v2", False):
         picked |= set(_MIGRATE_ADD_CATEGORIES)
@@ -485,49 +486,209 @@ def enabled_categories() -> list[str]:
     return [c for c in CATEGORIES if c in picked]
 
 
-# 订阅分组里无分类意义的泛称：出现时回落关键词归类，不单独立类。
-_GENERIC_GROUPS = {"", "自定义", "直播", "直播频道", "频道", "其他",
-                   "央卫视", "地方台", "影视", "默认", "未分类"}
+def _clean_group(text) -> str:
+    return str(text or "").replace("\r", " ").replace(
+        "\n", " ")[:64].strip()
+
+
+def _row_dynamic_categories(row) -> list[str]:
+    """频道所属全部订阅实际分组（勾选与显示的唯一真源）。
+
+    有多少分组列多少：同台多分组全部保留，emoji/简繁变体按
+    归一键合并为一个勾选框（显示首个实际写法）；泛称分组
+    （直播/其他/默认等）是订阅写明的实际分组，原样出组，不再
+    回落固定类；json 只有 section 时 section 原名即实际分组
+    （央卫视/地方台/港澳台/影视不再映射成固定类）；订阅没给
+    分组返回 [""] 实际空分组（界面明示订阅未分组），不塞
+    固定类。存量行 section="自定义" 是旧代码发明的默认值，
+    按空分组处理（m3u/txt 显式 group="自定义" 仍是实际分组）。
+    """
+    raw: list = []
+    if isinstance(row, dict):
+        raw = [row.get("group"), *(row.get("_groups") or [])]
+        if not any(str(g or "").strip() for g in raw):
+            section = _clean_group(row.get("section"))
+            raw = [section] if section and section != "自定义" else []
+    out: list[str] = []
+    seen: set[str] = set()
+    for g in raw:
+        name = _clean_group(g)
+        if not name:
+            continue
+        norm = _category_norm(name)
+        if not norm or norm in seen:
+            continue
+        seen.add(norm)
+        out.append(name)
+    return out or [""]
+
+
+# 实际分组别名（新口径命名；dynamic 旧名保留兼容调用方）。
+actual_groups = _row_dynamic_categories
+
+
+def _row_actual_group_names(row) -> list[str]:
+    """非空实际分组名清单（合并池记 _groups 用，空分组不记名）。"""
+    return [g for g in _row_dynamic_categories(row) if g]
+
+
+def _is_adult_group(name) -> bool:
+    """实际分组名本身是测试/成人分组（勾选它才放行成人标记台）。"""
+    text = _clean_group(name)
+    return bool(text) and (_is_test_group(text)
+                           or _classify_text(text) == "18频道")
+
+
+def _is_adult_row(row) -> bool:
+    """成人/测试标记频道（内部判定，不发明显示分组）。"""
+    if isinstance(row, dict) and "_adult" in row:
+        return bool(row["_adult"])
+    return category_of(row) == "18频道"
+
+
+def _group_rank(name) -> int:
+    """分组排序档：央视/中央/CCTV 最上，卫视其次，其余订阅原序，
+    测试/成人组靠后，空分组最后。"""
+    text = _clean_group(name)
+    if not text:
+        return 4
+    if _is_adult_group(text):
+        return 3
+    norm = _category_norm(text)
+    if "cctv" in norm or "cgtn" in norm or "央视" in text \
+            or "中央" in text or text.startswith("央卫"):
+        return 0
+    if "卫视" in text:
+        return 1
+    return 2
+
+
+def _primary_group(groups: list[str]) -> str:
+    """主分组（直播库/TV 显示名）：央视类优先，其余按原序首个；
+    测试/成人组不抢主位（同台普通分组作显示名，勾选仍 AND）。"""
+    return min(enumerate(groups),
+               key=lambda x: (_group_rank(x[1]), x[0]))[1]
 
 
 def dynamic_category(row) -> str:
-    """测活实际分类：订阅实际分组优先，无分组按关键词归类兜底。
+    """主实际分组名（空分组返回 ""，显示名见 category_label）。"""
+    if isinstance(row, dict) and row.get("_actual_groups"):
+        return _primary_group(list(row["_actual_groups"]))
+    return _primary_group(_row_dynamic_categories(row))
 
-    测试频道（成人）恒归内部键 18频道，不被订阅分组名洗白；
-    分组名截断防超长/注入撑爆管理台。
-    """
-    fixed = category_of(row)
-    if fixed == "18频道":
-        return fixed
-    group = ""
-    if isinstance(row, dict):
-        group = str(row.get("group") or "").strip()
-        if not group:
-            for g in row.get("_groups") or []:
-                if str(g or "").strip():
-                    group = str(g).strip()
-                    break
-        if not group:
-            group = str(row.get("section") or "").strip()
-    group = group.replace("\r", " ").replace("\n", " ")[:64].strip()
-    if group and group not in _GENERIC_GROUPS and group not in SECTIONS:
-        return group
-    return fixed
+
+def _clean_group_list(raw, *, limit: int = 4096) -> list[str]:
+    """勾选/呈现/隐藏清单清洗：保空分组 ""，按归一键去重。"""
+    out: list[str] = []
+    seen: set[str] = set()
+    for x in list(raw or [])[:limit]:
+        name = _clean_group(x)
+        norm = _category_norm(name)
+        if norm in seen:
+            continue
+        seen.add(norm)
+        out.append(name)
+    return out
 
 
 def hidden_categories() -> list[str]:
-    """管理台隐藏的动态分类（持久化；显示名映射回内部键）。"""
+    """老隐藏集（存量迁移种子与回退双写；新口径以勾选集为准）。
+
+    显示名「测试频道」映射回内部键「18频道」保老匹配；空分组
+    "" 原样保留。
+    """
     raw = _cfg_read("zhibo_hidden_categories", [])
     if not isinstance(raw, list):
         return []
-    _label_to_key = {v: k for k, v in CATEGORY_LABELS.items()}
     out = []
-    for x in raw:
-        name = _label_to_key.get(str(x or "").strip(),
-                                 str(x or "").strip())[:64]
-        if name and name not in out:
+    for name in _clean_group_list(raw):
+        if name == "测试频道":
+            name = "18频道"
+        if name not in out:
             out.append(name)
     return out
+
+
+def selected_categories() -> list[str]:
+    """显式勾选的实际分组（勾选后显示的真源；""=空分组）。
+
+    未迁移时先按存量已显示分组种子迁移（见
+    _ensure_groups_migrated），之后新分组不在集内即未勾选。
+    """
+    if not _cfg_read("zhibo_groups_v3_migrated", False):
+        _ensure_groups_migrated()
+    raw = _cfg_read("zhibo_selected_categories", [])
+    return _clean_group_list(raw) if isinstance(raw, list) else []
+
+
+def _selected_norms(selected=None) -> frozenset:
+    if selected is None:
+        selected = selected_categories()
+    return frozenset(_category_norm(x) for x in selected)
+
+
+def _ensure_groups_migrated(rows=None) -> list[str]:
+    """存量迁移（只跑一次）：已显示实际分组种子为已勾选。
+
+    种子口径：实际分组不在老隐藏集内、且老口径下曾显示——
+    普通实际分组老默认显示故种子；实际分组名恰为固定类时按
+    老固定勾选；测试/成人分组按老 18 勾选（默认不种子）；
+    空分组曾有非成人台显示过才种子（整组同进同出）。订阅已
+    配置但数据尚未到达（池为空）时不落迁移标记，等数据到达
+    再种子，避免存量分组被误判新分组全未勾；无订阅时直接
+    落标记，之后添加的订阅分组全是新分组默认未勾选。添加/
+    刷新订阅前调用本函数，先种子旧分组再进新分组。
+    返回种子勾选集（已迁移时返回现勾选集）。
+    """
+    if _cfg_read("zhibo_groups_v3_migrated", False):
+        raw = _cfg_read("zhibo_selected_categories", [])
+        return _clean_group_list(raw) if isinstance(raw, list) else []
+    if rows is None:
+        rows = _pool_snapshot()["rows"]
+    if not rows and subscriptions():
+        return []  # 数据未到，不落标记（显示暂空，种子待数据）
+    picked_fixed = set(enabled_categories())
+    hidden_norms = _hidden_norms()
+    adult_ticked = "18频道" in picked_fixed \
+        and _category_norm("18频道") not in hidden_norms
+    seeded: list[str] = []
+    seen: set[str] = set()
+    empty_shown = False
+    for r in rows:
+        if _is_ad_row(r):
+            continue
+        for name in _row_dynamic_categories(r):
+            norm = _category_norm(name)
+            if norm in seen:
+                continue
+            if not name:
+                if not _is_adult_row(r) \
+                        and category_of(r) in picked_fixed \
+                        and _category_norm(category_of(r)) \
+                        not in hidden_norms:
+                    empty_shown = True
+                continue
+            seen.add(norm)
+            if norm in hidden_norms:
+                continue
+            if _is_adult_group(name):
+                if adult_ticked:
+                    seeded.append(name)
+            elif name in CATEGORIES:
+                if name in picked_fixed:
+                    seeded.append(name)
+            else:
+                seeded.append(name)
+    if empty_shown and "" not in hidden_norms:
+        seeded.append("")
+    try:
+        from config import config
+        config.save({"zhibo_selected_categories": seeded,
+                     "zhibo_groups_v3_migrated": True})
+    except (ImportError, OSError, TypeError, ValueError):
+        _log.debug("zhibo groups v3 migration save failed",
+                   exc_info=True)
+    return seeded
 
 
 # 分类名归一化：去 emoji/符号/空白、全半角与大小写统一、常见繁体
@@ -581,88 +742,161 @@ def _is_ad_row(row) -> bool:
 
 
 def _hidden_norms(hidden=None) -> frozenset:
+    """老隐藏集归一键（含空分组 ""，供迁移/回退/旧隐藏门控）。"""
     if hidden is None:
         hidden = hidden_categories()
-    return frozenset(n for n in (_category_norm(x) for x in hidden) if n)
+    return frozenset(_category_norm(x) for x in hidden)
 
 
 def _row_category_norms(row) -> frozenset:
-    """频道全部可隐藏分类键：动态分类+固定类+每组分组名及其固定
-    归类。同台合并多分组时任一分组被隐藏即整台隐藏（修多分组
-    泄漏：旧逻辑只比首个动态分类，藏了第二分组仍以首组出现）。"""
-    vals: list = []
-    if isinstance(row, dict):
-        vals += [row.get("_dyn_category") or dynamic_category(row),
-                 row.get("_category") or category_of(row),
-                 row.get("group"), row.get("section")]
-        vals += list(row.get("_groups") or [])
-    out = set()
-    for v in vals:
-        if not str(v or "").strip():
-            continue
-        out.add(_category_norm(v))
-        out.add(_category_norm(category_label(str(v))))
-        fixed = _classify_text(str(v))
-        if fixed:
-            out.add(_category_norm(fixed))
-    out.discard("")
-    return frozenset(out)
+    """频道全部实际分组归一键（含空分组 ""）。同台多分组任一
+    未勾选即整台不显示（AND，修多分组隐藏泄漏）。"""
+    groups = row.get("_actual_groups") if isinstance(row, dict) else None
+    if not groups:
+        groups = _row_dynamic_categories(row)
+    return frozenset(_category_norm(g) for g in groups)
 
 
-def _row_hidden(row, hidden_norms) -> bool:
-    if not hidden_norms:
-        return False
+def _row_selected(row, selected_norms, legacy_fixed_hidden=None) -> bool:
+    """勾选后显示：全部实际分组都勾选，且成人门控放行。
+
+    成人/测试标记频道还须有实际成人/测试分组（该分组已在
+    AND 内被勾选才放行）；无成人分组的成人标记台保持隐藏，
+    不发明 18频道勾选框。老隐藏集里的固定类名（如卫视频道）
+    在用户下一次改勾选前仍作行级门控，存量隐藏不泄漏；改
+    勾选保存时该旧门控被清除（见 merge_selected_save）。
+    """
     norms = row.get("_cat_norms") if isinstance(row, dict) else None
     if not norms:
         norms = _row_category_norms(row)
-    return bool(norms & hidden_norms)
+    if not norms <= selected_norms:
+        return False
+    if _is_adult_row(row):
+        groups = row.get("_actual_groups") \
+            if isinstance(row, dict) else None
+        if not groups:
+            groups = _row_dynamic_categories(row)
+        if not any(_is_adult_group(g) for g in groups):
+            return False
+    if legacy_fixed_hidden is None:
+        legacy_fixed_hidden = _hidden_norms() & {
+            _category_norm(c) for c in CATEGORIES}
+    fixed_norm = _category_norm(
+        row.get("_category") if isinstance(row, dict) else None
+        or category_of(row))
+    if legacy_fixed_hidden and fixed_norm in legacy_fixed_hidden:
+        # 实际分组名恰为该固定类且已被勾选时不挡（勾选保存会
+        # 同步清掉隐藏记录，此处防双写未清的中间态误挡）。
+        if fixed_norm not in norms:
+            return False
+    return True
 
 
-def fixed_categories_after_hidden_save(hidden) -> list[str]:
-    """管理台保存隐藏集时同步固定类勾选（修双轨不一致）。
+def merge_selected_save(submitted, present=None) -> tuple[list, list]:
+    """保存勾选集，返回 (selected, hidden 双写)。
 
-    动态分类里出现的固定类：勾显示（不在隐藏集）补回
-    zhibo_categories、勾隐藏移出；当前无活台的固定类不动
-    （18频道默认隐藏不因保存其它设置被误开）。旧逻辑保存只写
-    隐藏集，勾回测试频道仍被固定类未勾挡住，永远显示不了。
+    present 为本次管理台呈现的全部勾选框（前端提交；缺省按
+    当前活台分组）：呈现过且未勾的移出勾选集，未呈现的存量
+    勾选原样保留（暂无活台分组不因保存其他设置被抹掉，修
+    「隐藏记录被抹掉」同类病灶）。hidden 双写供回退旧包：
+    呈现未勾 + 未呈现存量隐藏；勾选真变化时清掉老固定类
+    隐藏门控（新口径下以实际分组勾选为准）。
     """
-    picked = set(enabled_categories())
-    norms = _hidden_norms(hidden)
-    dyn_order, _counts = _live_category_counts(_pool_snapshot()["rows"])
-    for cat in dyn_order:
-        if cat not in CATEGORIES:
+    _ensure_groups_migrated()
+    if present is None:
+        present, _counts = _live_category_counts(
+            _pool_snapshot()["rows"], hide_dead=hide_dead())
+    present = _clean_group_list(present)
+    present_norms = {_category_norm(x) for x in present}
+    submitted = _clean_group_list(submitted)
+    stored = selected_categories()
+    selected: list[str] = []
+    seen: set[str] = set()
+    for name in submitted + stored:
+        norm = _category_norm(name)
+        if norm in seen:
             continue
-        if _category_norm(cat) in norms:
-            picked.discard(cat)
-        else:
-            picked.add(cat)
-    return [c for c in CATEGORIES if c in picked]
+        if name not in submitted and norm in present_norms:
+            continue  # 本次呈现过且未勾 = 用户取消勾选
+        seen.add(norm)
+        selected.append(name)
+    selected_norms = {_category_norm(x) for x in selected}
+    changed = selected_norms != {_category_norm(x) for x in stored}
+    hidden: list[str] = []
+    hseen: set[str] = set()
+    for name in present:
+        norm = _category_norm(name)
+        if norm not in selected_norms and norm not in hseen:
+            hseen.add(norm)
+            hidden.append("18频道" if name == "测试频道" else name)
+    for name in hidden_categories():
+        norm = _category_norm(name)
+        if norm in hseen or norm in present_norms \
+                or norm in selected_norms:
+            continue
+        if changed and name in CATEGORIES:
+            continue  # 新口径改勾选后老固定类隐藏门控清除
+        hseen.add(norm)
+        hidden.append(name)
+    return selected, hidden
 
 
-def _live_category_counts(rows) -> tuple[list[str], dict]:
-    """有活台（可显示线）的动态分类及台数，出现序。
+def legacy_fixed_categories(selected) -> list[str]:
+    """回退双写老固定勾选：非成人固定类全勾（旧包靠隐藏集挡
+    未勾实际分组），测试/成人实际分组已勾才补 18频道。"""
+    out = list(DEFAULT_CATEGORIES)
+    if any(_is_adult_group(x) for x in selected):
+        out.insert(0, "18频道")
+    return out
 
-    固定类按 CATEGORIES 序在前，订阅实际分组按首次出现序跟后。
-    全死/无活线分类不出现（测活实际有多少出多少）。
+
+def merge_hidden_save(submitted, present=None) -> list[str]:
+    """兼容旧保存形态：hidden 提交翻译为勾选后返回 hidden 双写。
+
+    新管理台走 selected_categories；旧客户端只发 hidden 时，
+    呈现分组中未隐藏的视为勾选。
+    """
+    if present is None:
+        present, _counts = _live_category_counts(
+            _pool_snapshot()["rows"], hide_dead=hide_dead())
+    present = _clean_group_list(present)
+    hidden_norms = _hidden_norms(submitted)
+    submitted_selected = [x for x in present
+                          if _category_norm(x) not in hidden_norms]
+    _selected, hidden = merge_selected_save(submitted_selected, present)
+    return hidden
+
+
+def _live_category_counts(rows, *, hide_dead: bool = True
+                          ) -> tuple[list[str], dict]:
+    """测活实际分组及成员台数，央视类最上、卫视其次、其余原序。
+
+    同台多分组每组都计数（各组之和可大于频道总数），emoji/
+    简繁变体合并一个分组，空分组以 "" 计数。全死分组不出现
+    （测活实际有多少出多少）；hide_dead 关时失效台照样进库，
+    其分组同样列出可勾选。
     """
     counts: dict[str, int] = {}
+    display: dict[str, str] = {}
     seen: list[str] = []
     for r in rows:
-        if not r.get("_visible") or r.get("_probe_dead") \
-                or _is_ad_row(r):
+        if r.get("_probe_dead") or _is_ad_row(r) \
+                or (hide_dead and not r.get("_visible")):
             continue
-        cat = str(r.get("_dyn_category") or dynamic_category(r))
-        if cat not in counts:
-            counts[cat] = 0
-            seen.append(cat)
-        counts[cat] += 1
-    fixed = [c for c in CATEGORIES if c in counts]
-    rest = [c for c in seen if c not in CATEGORIES]
-    return fixed + rest, counts
+        for cat in _row_dynamic_categories(r):
+            norm = _category_norm(cat)
+            if norm not in display:
+                display[norm] = cat
+                counts[cat] = 0
+                seen.append(cat)
+            counts[display[norm]] += 1
+    order = sorted(enumerate(seen),
+                   key=lambda x: (_group_rank(x[1]), x[0]))
+    return [name for _i, name in order], counts
 
 
 def sections() -> list[str]:
-    """兼容旧状态字段：不再按分区过滤自定义订阅，恒返回空。"""
+    """兼容旧状态字段：不再按分区过滤，恒返回空。"""
     return []
 
 
@@ -787,23 +1021,9 @@ def _derived_id(name: str) -> str:
         _norm_name(canonical_name(name)).encode("utf-8")).hexdigest()[:12]
 
 
-def map_section(group: str, default: str = "自定义") -> str:
-    """订阅分组名 -> section。命中常见分区关键词的归入对应分区，
-    其余保留原分组名作 section（体育/少儿/新闻等不硬塞地方台）。"""
-    g = str(group or "").strip()
-    if not g:
-        return default
-    if g in SECTIONS:
-        return g
-    if any(w in g for w in ("港澳台", "港台", "香港", "澳门", "台湾")):
-        return "港澳台"
-    if any(w in g for w in ("央视", "央卫", "中央", "卫视")):
-        return "央卫视"
-    if any(w in g for w in ("影视", "电影", "电视剧", "影院")):
-        return "影视"
-    if any(w in g for w in ("地方", "省台", "市台", "县台")):
-        return "地方台"
-    return g
+def map_section(group: str, default: str = "") -> str:
+    """订阅分组原名（兼容旧名）：不再映射分区，写什么显示什么。"""
+    return str(group or "").strip() or default
 
 
 def _alive_of(value):
@@ -887,7 +1107,7 @@ def _logo_of(row: dict) -> str:
     return ""
 
 
-def _norm_channel(row, *, default_section: str = "自定义") -> dict | None:
+def _norm_channel(row, *, default_section: str = "") -> dict | None:
     """任意来源的频道行 -> 统一形态 {id,name,section,group,logo,lines}。"""
     if not isinstance(row, dict):
         return None
@@ -899,8 +1119,10 @@ def _norm_channel(row, *, default_section: str = "自定义") -> dict | None:
     if not lines:
         return None
     cid = str(row.get("id") or "").strip() or _derived_id(name)
-    section = map_section(str(row.get("section") or row.get("group") or ""),
-                          default_section)
+    # section/group 原名保留，不映射分区；无分组 section 为空
+    # （实际空分组），不发明「自定义」。
+    section = str(row.get("section") or row.get("group")
+                  or default_section or "").strip()
     out = {"id": cid, "name": name, "section": section,
            "group": str(row.get("group") or ""),
            "logo": _logo_of(row),
@@ -960,8 +1182,7 @@ def merge_channels(groups: list[tuple]) -> list[dict]:
             row = _norm_channel(raw)
             if row is None:
                 continue
-            # 广告分类/频道整条过滤：原始行与归一后都查（section
-            # 映射会把「最新港澳台直播」洗成「港澳台」丢信号）。
+            # 广告分类/频道整条过滤：原始行与归一后都查。
             # 在合并池入口过滤，测活/status/TV/直播库全表面一致。
             if _is_ad_row(raw) or _is_ad_row(row):
                 continue
@@ -970,11 +1191,11 @@ def merge_channels(groups: list[tuple]) -> list[dict]:
             if cur is None:
                 cur = dict(row, name=canon, lines=[], _custom=is_custom,
                            _origins=[origin],
-                           _groups=list(dict.fromkeys(
-                               g for g in (row.get("group"),
-                                           row.get("section"),
-                                           *(row.get("_groups") or []))
-                               if g)),
+                           # 只记实际分组：有 group/_groups 时
+                           # section 不另造幻影分组（存量行 section
+                           # 可能是旧映射名）；无 group 时 section
+                           # 原名即实际分组（json 分区原名）。
+                           _groups=_row_actual_group_names(row),
                            _ids=list(row.get("_ids") or [row["id"]]),
                            _logo_n=len(row["lines"]) if row.get("logo") else 0)
                 out.append(cur)
@@ -989,8 +1210,7 @@ def merge_channels(groups: list[tuple]) -> list[dict]:
                         cur["_ids"].append(_i)
                 # 同台多订阅分组全保留：先到普通分组、后到测试频道
                 # 分组时，分类判定仍能看到测试标记（不被首组吞掉）。
-                for _g in (row.get("group"), row.get("section"),
-                           *(row.get("_groups") or [])):
+                for _g in _row_actual_group_names(row):
                     if _g and _g not in cur.setdefault("_groups", []):
                         cur["_groups"].append(_g)
                 if row.get("logo") and len(row["lines"]) > cur.get("_logo_n", 0):
@@ -1137,7 +1357,7 @@ def parse_m3u(text: str) -> list[dict]:
         if pending["name"] and url:
             rows.append({
                 "name": pending["name"], "logo": pending["logo"],
-                "section": map_section(pending["group"]),
+                "section": pending["group"],
                 "group": pending["group"],
                 "lines": [{"url": url, "ua": pending["ua"] or ua,
                            "referer": pending["referer"] or referer}],
@@ -1184,7 +1404,7 @@ def parse_txt(text: str) -> list[dict]:
                               "referer": referer})
         if lines:
             rows.append({"name": name, "logo": "",
-                         "section": map_section(group), "group": group,
+                         "section": group, "group": group,
                          "lines": lines})
     if not rows:
         raise ValueError("txt 解析无频道")
@@ -1641,7 +1861,7 @@ def data_version() -> int:
 def titles_cache_key(now: float | None = None) -> tuple:
     """titles/briefs 缓存键：数据版本 + 全部失效面。
 
-    含订阅指纹与 EPG（数据版本）、enabled/hide_dead/categories、
+    含订阅指纹与 EPG（数据版本）、enabled/hide_dead/勾选分组、
     全局 UA/direct/ua_auto_proxy（播放形态相关设置一变就重建，
     不让旧 headers/直连口径滞留），以及 overview 的分钟维度
     （节目单「正在播/下一个」按分钟换新，不每请求重算）。
@@ -1653,7 +1873,8 @@ def titles_cache_key(now: float | None = None) -> tuple:
         version = int(_cache.get("version") or 0)
     minute = int((time.time() if now is None else float(now)) // 60)
     return (version, _enabled_subs_fingerprint(subs), enabled(),
-            hide_dead(), tuple(enabled_categories()),
+            hide_dead(), tuple(selected_categories()),
+            bool(_cfg_read("zhibo_groups_v3_migrated", False)),
             tuple(hidden_categories()), global_ua(),
             direct(), ua_auto_proxy(), probe_enabled(), minute)
 
@@ -1835,6 +2056,7 @@ def refresh_subscriptions(fetcher=None, only_id: str = "",
     当前状态（不重复拉取、不清空旧数据）。due_only 只刷到期
     订阅（普通 10 小时/托管 15 分钟）；only_id 手动单刷不受限。
     """
+    _ensure_groups_migrated()  # 先种子存量分组，刷新进的新分组默认未勾
     if not _REFRESH_LOCK.acquire(blocking=False):
         return subscription_status()
     try:
@@ -1964,6 +2186,7 @@ def add_subscription(url: str, fetcher=None) -> dict:
     url = str(url or "").strip()
     if urlsplit(url).scheme not in ("http", "https") or not urlsplit(url).netloc:
         raise ValueError("订阅地址需为 http/https URL")
+    _ensure_groups_migrated()  # 先种子存量，新订阅分组默认未勾选
     subs = subscriptions()
     sid = _sub_id(url)
     existing = next((s for s in subs if s["url"] == url), None)
@@ -1981,6 +2204,7 @@ def add_subscription(url: str, fetcher=None) -> dict:
 
 
 def set_subscription_enabled(sub_id: str, enabled_flag: bool) -> dict:
+    _ensure_groups_migrated()
     subs = subscriptions()
     hit = False
     for sub in subs:
@@ -2013,6 +2237,7 @@ def _drop_subscription_data(sub_id: str) -> None:
 
 
 def remove_subscription(sub_id: str) -> dict:
+    _ensure_groups_migrated()
     subs = subscriptions()
     target = next((s for s in subs if s["id"] == sub_id), None)
     if target is None:
@@ -2042,6 +2267,7 @@ def upsert_managed_subscription(*, sub_id: str, name: str, url: str,
         "epg_urls": _url_list(epg_urls),
         "refresh_minutes": int(refresh_minutes or 0),
     }
+    _ensure_groups_migrated()
     subs = subscriptions()
     for i, sub in enumerate(subs):
         if sub["id"] == want["id"]:
@@ -2065,6 +2291,7 @@ def upsert_managed_subscription(*, sub_id: str, name: str, url: str,
 
 def remove_managed_subscription(sub_id: str) -> bool:
     """移除托管订阅及其落盘频道/EPG（模块删除/未安装同步时）。"""
+    _ensure_groups_migrated()
     subs = subscriptions()
     if not any(s["id"] == sub_id and s.get("origin") for s in subs):
         return False
@@ -2097,6 +2324,14 @@ def epg_now_next(channel_id: str, now_ms: int | None = None) -> tuple[dict | Non
             nxt = item
             break
     return cur, nxt
+
+
+def epg_snapshot() -> dict:
+    """EPG 全量快照（FongMi xmltv 出口用）：{channel_id: rows} 拷贝。"""
+    with _LOCK:
+        _load_disk_locked()
+        return {str(k): list(v or [])
+                for k, v in (_cache.get("epg") or {}).items()}
 
 
 def _hhmm(ms: int) -> str:
@@ -2141,7 +2376,7 @@ def overview_of(row: dict, now_ms: int | None = None) -> str:
                      f"{_hhmm(cur['start_ms'])}–{_hhmm(cur['end_ms'])}")
     if nxt:
         parts.append(f"下一个：{nxt['title']} {_hhmm(nxt['start_ms'])}")
-    return " · ".join(parts) or str(row.get("section") or "直播")
+    return " · ".join(parts) or category_label(dynamic_category(row))
 
 
 def _copy_channel(row: dict) -> dict:
@@ -2155,31 +2390,25 @@ def _copy_channel(row: dict) -> dict:
         out["_origins"] = list(row["_origins"])
     if isinstance(row.get("_groups"), list):
         out["_groups"] = list(row["_groups"])
+    if isinstance(row.get("_actual_groups"), list):
+        out["_actual_groups"] = list(row["_actual_groups"])
     return out
 
 
 def _pool_stats(rows) -> dict:
-    """合并池统计随池一并缓存，status() 不再逐台重算类别/可见性。"""
-    cat_all = {c: 0 for c in CATEGORIES}
-    cat_visible = {c: 0 for c in CATEGORIES}
+    """合并池统计随池一并缓存，status() 不再逐台重算可见性。"""
     dead = visible_count = 0
     for r in rows:
-        cat_all[r["_category"]] += 1
         if r["_visible"]:
             visible_count += 1
-            cat_visible[r["_category"]] += 1
         else:
             dead += 1
     return {
-        # 同台合并数：每台合并来源数-1 之和（解析期已合并的也算）。
         "merged_same": sum(max(0, len(r.get("_ids") or [1]) - 1)
                            for r in rows),
         "dead": dead,
         "visible_count": visible_count,
-        "cat_all": cat_all,
-        "cat_visible": cat_visible,
         "custom": sum(1 for r in rows if r.get("_custom")),
-        # 分来源计数：同台两边都有时两边各计一次（合并后仍是一张卡）。
         "guoapp": sum(1 for r in rows
                       if "guoapp" in (r.get("_origins") or [])),
         "custom_origin": sum(1 for r in rows
@@ -2195,8 +2424,8 @@ _EMPTY_POOL_STATS = _pool_stats(())
 def _pool_snapshot() -> dict:
     """合并池同源版本缓存：同版本+同启用订阅指纹只 merge 一次。
 
-    channels/total/status/channel 共用同一快照；类别与可见性在
-    建池时逐台算好存 _category/_visible，后续过滤/计数不再重算。
+    channels/total/status/channel 共用同一快照；实际分组与可见性
+    在建池时逐台算好存 _actual_groups/_visible，后续不再重算。
     返回内部快照（rows 为内部引用，调用方只读、对外须拷贝）。
     """
     subs = subscriptions()
@@ -2235,8 +2464,10 @@ def _pool_snapshot() -> dict:
         pool = merge_channels(groups)
         _apply_probe_overlay(pool)
         for row in pool:
-            row["_category"] = category_of(row)
-            row["_dyn_category"] = dynamic_category(row)
+            row["_category"] = category_of(row)  # 内部判定，非显示分组
+            row["_actual_groups"] = _row_dynamic_categories(row)
+            row["_dyn_category"] = _primary_group(row["_actual_groups"])
+            row["_adult"] = row["_category"] == "18频道"
             row["_visible"] = _channel_visible(row)
             row["_cat_norms"] = _row_category_norms(row)
             # 修 bug「电视直播库无台标」：订阅没给 tvg-logo 的频道
@@ -2259,17 +2490,44 @@ def _pool_snapshot() -> dict:
 
 
 def _merged_pool(section_filter: list[str] | None = None) -> list[dict]:
-    """启用自定义订阅合并去重后的频道池（无内置频道，版本缓存）。
+    """启用订阅合并池（无内置频道，版本缓存，隔离拷贝）。
 
-    section_filter 显式给出时按分区过滤（详情回放传全部分区
-    等价不过滤）；默认不过滤，用户订阅的分组原样保留。
-    返回隔离拷贝，改返回值不污染缓存。
+    section_filter 兼容旧参数：按实际分组名过滤（归一匹配）。
     """
     rows = _pool_snapshot()["rows"]
     if section_filter is not None:
-        rows = tuple(r for r in rows if r.get("section") in section_filter
-                     or r.get("section") not in SECTIONS)
+        wanted = {_category_norm(x) for x in section_filter}
+        rows = tuple(r for r in rows
+                     if _row_category_norms(r) & wanted)
     return [_copy_channel(r) for r in rows]
+
+
+def _cctv_channel_rank(row) -> int:
+    """组内央视台优先：CCTV/CGTN/央视/中央电视台台名排前。"""
+    name = str(row.get("name") or "").upper()
+    return 0 if ("CCTV" in name or "CGTN" in name or "央视" in name
+                 or "中央电视台" in name) else 1
+
+
+def _sort_channel_rows(rows, pool, *, hide_dead: bool = True) -> tuple:
+    """直播库/TV 频道序：央视类分组最上、卫视其次、其余订阅
+    原序（分组序同管理台），组内央视台优先、其余合并原序。"""
+    dyn_order, _counts = _live_category_counts(pool, hide_dead=hide_dead)
+    group_order = {_category_norm(c): i for i, c in enumerate(dyn_order)}
+    appearance: dict[str, int] = {}
+    for r in pool:
+        for g in _row_dynamic_categories(r):
+            appearance.setdefault(_category_norm(g), len(appearance))
+    pool_index = {id(r): i for i, r in enumerate(pool)}
+
+    def _key(r):
+        primary_norm = _category_norm(r.get("_dyn_category") or "")
+        return (group_order.get(
+                    primary_norm,
+                    len(group_order) + appearance.get(primary_norm, 9999)),
+                _cctv_channel_rank(r), pool_index.get(id(r), 9999))
+
+    return tuple(sorted(rows, key=_key))
 
 
 def _channels_rows(section_filter: list[str] | None = None,
@@ -2277,46 +2535,39 @@ def _channels_rows(section_filter: list[str] | None = None,
                    include_category_hidden: bool = False) -> tuple:
     """channels 过滤结果（内部引用元组，变体缓存；对外拷贝）。
 
-    失效面：池版本/订阅指纹（池 key）+ hide_dead + categories +
-    过滤参数。enabled 关时直接空，不进缓存。
+    勾选后显示：全部实际分组勾选（AND）+成人门控才进库；
+    include_category_hidden 显式绕过勾选（收藏/内部用）。
+    失效面：池 key + hide_dead + 勾选集/迁移标记/老隐藏集。
     """
     if not enabled():
         return ()
     hide = hide_dead()
-    picked = (None if include_category_hidden
-              else tuple(enabled_categories()))
-    hidden_dyn = (() if include_category_hidden
-                  else tuple(hidden_categories()))
     snap = _pool_snapshot()
-    key = (snap["key"], hide, picked, hidden_dyn, include_dead,
-           include_category_hidden,
+    _ensure_groups_migrated(snap["rows"])
+    selected = (() if include_category_hidden
+                else tuple(selected_categories()))
+    hidden_dyn = tuple(hidden_categories())
+    migrated = bool(_cfg_read("zhibo_groups_v3_migrated", False))
+    key = (snap["key"], hide, selected, migrated, hidden_dyn,
+           include_dead, include_category_hidden,
            tuple(section_filter) if section_filter is not None else None)
     with _LOCK:
         hit = _cache["channels_cache"].get(key)
         if hit is not None:
             return hit
-    picked_set = set(picked) if picked is not None else None
-    hidden_norms = _hidden_norms(hidden_dyn)
-
-    def _picked_ok(r) -> bool:
-        # 双轨收口：订阅实际分组作动态分类时以管理台动态勾选
-        # （隐藏集）为准，固定类老勾选不再挡已勾显示的分组；
-        # 动态分类即固定类时才看固定类勾选（18 默认隐藏靠此）。
-        # 显式隐藏任一分组/固定类仍整台隐藏（_row_hidden）。
-        if picked_set is None:
-            return True
-        dyn = str(r.get("_dyn_category") or "")
-        return dyn not in CATEGORIES or dyn in picked_set
-
+    selected_norms = _selected_norms(selected)
+    legacy_fixed_hidden = _hidden_norms(hidden_dyn) & {
+        _category_norm(c) for c in CATEGORIES}
+    wanted = None if section_filter is None else {
+        _category_norm(x) for x in section_filter}
     rows = tuple(
         r for r in snap["rows"]
-        if (section_filter is None
-            or r.get("section") in section_filter
-            or r.get("section") not in SECTIONS)
+        if (wanted is None or _row_category_norms(r) & wanted)
         and (include_dead or not hide or r["_visible"])
         and (include_dead or not r.get("_probe_dead"))
-        and _picked_ok(r)
-        and not _row_hidden(r, hidden_norms))
+        and (include_category_hidden
+             or _row_selected(r, selected_norms, legacy_fixed_hidden)))
+    rows = _sort_channel_rows(rows, snap["rows"], hide_dead=hide)
     with _LOCK:
         if len(_cache["channels_cache"]) >= 16:
             _cache["channels_cache"].clear()
@@ -2327,11 +2578,10 @@ def _channels_rows(section_filter: list[str] | None = None,
 def channels(section_filter: list[str] | None = None,
              *, include_dead: bool = False,
              include_category_hidden: bool = False) -> list[dict]:
-    """直播库频道（自定义订阅合并，线路已排序，版本缓存）。
+    """直播库频道（央视分组最上，勾选分组才显示，隔离拷贝）。
 
-    开关关时返回空；默认隐藏全失效频道（hide_dead 开且未显式
-    include_dead 时），且只显示管理台勾选的频道类别（显式
-    include_category_hidden 时不过滤类别）。返回隔离拷贝。
+    开关关返回空；默认隐藏全失效频道；显式
+    include_category_hidden 时不过滤勾选。
     """
     return [_copy_channel(r) for r in _channels_rows(
         section_filter, include_dead=include_dead,
@@ -2389,16 +2639,57 @@ def status() -> dict:
     pool = snap_pool["rows"] if snap_pool else ()
     stats = snap_pool["stats"] if snap_pool else _EMPTY_POOL_STATS
     hide = hide_dead()
-    picked = enabled_categories()
+    if is_enabled:
+        _ensure_groups_migrated(pool)
+    if is_enabled:
+        selected = selected_categories()
+    elif _cfg_read("zhibo_groups_v3_migrated", False):
+        _raw_sel = _cfg_read("zhibo_selected_categories", [])
+        selected = _clean_group_list(_raw_sel) \
+            if isinstance(_raw_sel, list) else []
+    else:
+        selected = []
+    selected_norms = _selected_norms(selected)
     hidden_dyn = set(hidden_categories())
-    # 动态分类：只列测活后实际有活台的分类（有多少出多少），
-    # 台数只数活台；隐藏中的分类仍列出以便手动恢复显示。
-    dyn_order, dyn_counts = _live_category_counts(pool)
+    # 实际分组：测活后有多少列多少（含同台第二分组、空分组），
+    # 央视类最上；暂无活台的已勾选/已隐藏分组仍列出（stale）
+    # 可改勾选，不 silently 丢。老固定类隐藏名不作分组列出。
+    dyn_order, dyn_counts = _live_category_counts(pool, hide_dead=hide)
     base_rows = [r for r in pool
                  if (not hide or r["_visible"])
                  and not r.get("_probe_dead")]
-    visible = len(_channels_rows()) if is_enabled else 0
+    visible_rows = _channels_rows() if is_enabled else ()
+    visible = len(visible_rows)
     hidden_category = max(0, len(base_rows) - visible)
+    _vis_order, _vis_raw = _live_category_counts(
+        visible_rows, hide_dead=hide)
+    vis_counts = {_category_norm(k): v for k, v in _vis_raw.items()}
+    _present_norms = {_category_norm(c) for c in dyn_order}
+    categories = [{"name": c, "label": category_label(c),
+                   "enabled": _category_norm(c) in selected_norms,
+                   "channels": dyn_counts[c],
+                   "visible": vis_counts.get(_category_norm(c), 0),
+                   "stale": False} for c in dyn_order]
+    stale_names: list[str] = []
+    for name in list(selected) + sorted(hidden_dyn):
+        if _category_norm(name) in _present_norms:
+            continue
+        if name in CATEGORIES and _category_norm(name) \
+                not in selected_norms:
+            continue  # 老固定类隐藏门控名不冒充实际分组
+        if _category_norm(name) not in {
+                _category_norm(x) for x in stale_names}:
+            stale_names.append(name)
+    for name in stale_names:
+        categories.append({
+            "name": name, "label": category_label(name),
+            "enabled": _category_norm(name) in selected_norms,
+            "channels": 0, "visible": 0, "stale": True})
+    _dyn_index = {name: i for i, name in enumerate(dyn_order)}
+    categories.sort(key=lambda c: (_group_rank(c["name"]),
+                                   c["stale"],
+                                   _dyn_index.get(c["name"], 9999),
+                                   c["name"]))
     subs = subs_all
     # 上次刷新时间：内存记录优先，重启后用各订阅落盘 fetched_at 最大值。
     last_fetch = snap["last_fetch_at"] or max(
@@ -2407,7 +2698,6 @@ def status() -> dict:
     return {
         "enabled": is_enabled,
         "sections": sections(),
-        "all_sections": list(SECTIONS),
         "hide_dead": hide,
         "direct": direct(),
         "ua": global_ua(),
@@ -2421,11 +2711,8 @@ def status() -> dict:
         "channels_visible": visible if is_enabled else 0,
         "channels_dead": stats["dead"],
         "channels_hidden_dead": stats["dead"] if hide else 0,
-        "categories": [{"name": c, "label": category_label(c),
-                        "enabled": _category_norm(c)
-                        not in _hidden_norms(hidden_dyn) and (
-                            c not in CATEGORIES or c in picked),
-                        "channels": dyn_counts[c]} for c in dyn_order],
+        "categories": categories,
+        "selected_categories": selected,
         "hidden_categories": sorted(hidden_dyn),
         "channels_hidden_category": hidden_category,
         "custom_channels": stats["custom"],
@@ -2591,7 +2878,8 @@ def _apply_probe_overlay(pool: list[dict]) -> None:
 
 
 def raw_lines() -> list[dict]:
-    """全部启用订阅的原始线路（测活输入，不受显示过滤影响）。"""
+    """全部启用订阅的原始线路（测活输入，不受勾选过滤影响）。"""
+    _ensure_groups_migrated()
     subs = subscriptions()
     with _LOCK:
         _load_disk_locked()
@@ -2616,18 +2904,15 @@ def raw_lines() -> list[dict]:
 def tv_channels() -> dict:
     """fnStream TV 直播列表：稳定顺序、每频道多条活线有序。
 
-    顺序：按测活实际动态分类分组（固定类在前、订阅分组按出现序），
-    组内保持订阅合并序；隐藏分类不进本接口；
+    顺序同直播库：央视/中央/CCTV 类实际分组最上、卫视其次、
+    其余订阅原序，组内央视台优先；未勾选分组不进本接口，
+    group/category 只用订阅实际分组名（空分组明示订阅未分组）；
     index 为 1 起连续频道号，TV 上下换台按 index ±1（首尾循环
     由 TV 端做），左右切 lines[index]。只含活线（测活开启且
     首轮完成后）；测活关/首轮未完成时 lines 为现有线路并在
     probe 字段明示状态，TV 不得把未测当已验活。
     """
-    rows = channels() if enabled() else []
-    dyn_order, _counts = _live_category_counts(rows)
-    order = {c: i for i, c in enumerate(dyn_order)}
-    rows = sorted(rows, key=lambda r: order.get(
-        str(r.get("_dyn_category") or ""), len(order)))
+    rows = channels() if enabled() else []  # 已按分组序排好
     out = []
     for i, row in enumerate(rows, 1):
         lines = []
@@ -2645,15 +2930,12 @@ def tv_channels() -> dict:
         out.append({
             "index": len(out) + 1, "id": str(row.get("id") or ""),
             "name": str(row.get("name") or ""),
-            # group 与 category 统一动态分类名：TV 按 group 分组
-            # 时与管理台勾选分类对得上（旧 group 是原始分组，
-            # 与 category 不一致导致隐藏了 TV 仍按原组显示）。
+            # group 与 category 统一主实际分组名，与管理台勾选
+            # 分组对得上；空分组明示「订阅未分组」。
             "category": category_label(
-                str(row.get("_dyn_category")
-                    or row.get("_category") or "")),
+                str(row.get("_dyn_category") or "")),
             "group": category_label(
-                str(row.get("_dyn_category")
-                    or row.get("_category") or "")),
+                str(row.get("_dyn_category") or "")),
             "logo": str(row.get("logo") or ""),
             "epg_now": (now or {}).get("title", ""),
             "epg_next": (nxt or {}).get("title", ""),

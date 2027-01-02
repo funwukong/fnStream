@@ -695,6 +695,15 @@ async def ext_set_config(request: Request):
         # 否则打开开关后扩展库卡要等下次路由过期才出现。
         _schedule_routes_refresh()
     if "welfare_library_enabled" in patch:
+        # 福利库开关保存后立即出卡/消失：清 mediadb
+        # list+sum 短缓存（缓存键已含该开关，此为同秒兜底）。
+        try:
+            import mediadb_list as _mediadb_list
+            _mediadb_list._invalidate_mediadb_list_cache()
+        except (ImportError, AttributeError):
+            _log.debug("welfare mediadb cache invalidate failed",
+                       exc_info=True)
+    if "welfare_library_enabled" in patch:
         # 源池成人分流库随福利开关即时启用/停用（关=不分流不显示），
         # 不等 60 秒周期同步；失败只记日志，周期同步仍会兜底。
         try:

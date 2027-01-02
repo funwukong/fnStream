@@ -276,7 +276,17 @@ BASELINE_ROUTES = [
     (('POST',), '/v/api/ext/device/code'),
     (('GET',), '/v/api/ext/device/devices'),
     (('POST',), '/v/api/ext/device/revoke'),
+    # 飞牛连接扫码推送（admin_device）：建会话/轮询/领取/取消/
+    # 手机推送/确认页
     (('POST',), '/v/api/ext/device/tmdb'),
+    # FongMi 插件路线（admin_fongmi）：配置/直播/EPG 出口+合并
+    (('GET',), '/v/api/ext/fongmi/config.json'),
+    (('GET',), '/v/api/ext/fongmi/live.m3u'),
+    (('GET',), '/v/api/ext/fongmi/live.txt'),
+    (('GET',), '/v/api/ext/fongmi/epg.xml'),
+    (('GET',), '/v/api/ext/fongmi/spider.jar'),
+    (('POST',), '/v/api/ext/fongmi/merge'),
+    (('POST',), '/v/api/ext/fongmi/config-url'),
     # v1.2.28：Web 版虚拟库 user/getData 本地拦截（必须在 catch_all 之前）
     (('POST',), '/v/api/v1/user/getData'),
     (('DELETE', 'GET', 'HEAD', 'OPTIONS', 'PATCH', 'POST', 'PUT'), '/{full_path:path}'),
@@ -313,7 +323,7 @@ def test_split_modules_import_standalone():
         return sum(_count(r.original_router.routes)
                    if getattr(r, "original_router", None) is not None else 1
                    for r in rs)
-    assert _count(admin_api.admin_router.routes) == 208  # +3 直播测活/TV列表； +5 设备配对； +24 源池（含快照池源删除/纠错/完整性/线路规则）； +1 海报诊断； 上游139 +7 zhibo 直播 +1 自定义令牌 +7 guoapp +1 订阅批量 +5 片库健康检查 +1 单脚本URL导入 +2 资源站清理/重复检测 +6 本地.db独立库（Python 站源 7 路由已下线）
+    assert _count(admin_api.admin_router.routes) == 215  # 222 -6 飞牛连接扫码推送（已去掉）-1 自用接入状态路由（已剔除）；原 +6 扫码推送 +7 FongMi 出口； +3 直播测活/TV列表； +5 设备配对； +24 源池（含快照池源删除/纠错/完整性/线路规则）； +1 海报诊断； 上游139 +7 zhibo 直播 +1 自定义令牌 +7 guoapp +1 订阅批量 +5 片库健康检查 +1 单脚本URL导入 +2 资源站清理/重复检测 +6 本地.db独立库（Python 站源 7 路由已下线）
     assert panmatch._pan_match is appmod._pan_match
     assert lib_inject._all_virtual_lib_guids is appmod._all_virtual_lib_guids
     assert hls_race._ensure_playable is appmod._ensure_playable

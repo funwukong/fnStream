@@ -363,6 +363,12 @@ class GuoappTests(unittest.TestCase):
         self.assertTrue(live["registered"])
         self.assertEqual(live["channels"], 1)
         self.assertEqual(live["epg_channels"], 1)
+        # 新分组默认未勾选：勾选实际分组后才进直播库。
+        self.assertEqual(zhibomod.channels(), [])
+        _groups = [c["name"] for c in zhibomod.status()["categories"]
+                   if not c["stale"]]
+        cfgmod.config.save({"zhibo_selected_categories": _groups,
+                            "zhibo_groups_v3_migrated": True})
         self.assertIn("CCTV-1", [c["name"] for c in zhibomod.channels()])
         cur, nxt = zhibomod.epg_now_next("live_cctv1")
         self.assertEqual(cur["title"], "正在播节目")

@@ -46,6 +46,9 @@ CHANNELS = dict(CHANNELS, epg=EPG)
 _ZHIBO_CFG_KEYS = ("zhibo_enabled", "zhibo_hide_dead",
                    "zhibo_direct", "zhibo_subscriptions",
                    "zhibo_categories", "zhibo_categories_v2",
+                   "zhibo_hidden_categories",
+                   "zhibo_selected_categories",
+                   "zhibo_groups_v3_migrated",
                    "zhibo_ua", "zhibo_ua_auto_proxy",
                    "zhibo_auto_refresh",
                    "acl_default_visible", "acl_default_online")
@@ -74,10 +77,28 @@ def _fetcher(url):
     return CHANNELS
 
 
+def _tick_all_groups():
+    """模拟用户在管理台勾选全部实际分组（新分组默认未勾选）。"""
+    names = []
+    for r in zhibo._pool_snapshot()["rows"]:
+        for g in r.get("_actual_groups") or [""]:
+            if g not in names and not zhibo._is_adult_group(g):
+                names.append(g)
+    config.save({"zhibo_selected_categories": names,
+                 "zhibo_groups_v3_migrated": True,
+                 "zhibo_hidden_categories": []})
+    return zhibo.status()
+
+
+def _add(url, fetcher=None):
+    zhibo.add_subscription(url, fetcher)
+    return _tick_all_groups()
+
+
 def _seed(payload=None):
-    """以用户自定义 json 订阅形态注入频道（无内置源）。"""
-    return zhibo.add_subscription(
-        SEED_URL, lambda url: CHANNELS if payload is None else payload)
+    """以用户自定义 json 订阅形态注入频道（无内置源）并勾选分组。"""
+    return _add(SEED_URL,
+                lambda url: CHANNELS if payload is None else payload)
 
 
 def test_no_builtin_channels_empty_without_subscription():
@@ -173,7 +194,7 @@ def test_titles_mapping_and_guid():
         "http://a.example/cctv1.m3u8"]
     assert all(e.zhibo and e.direct for e in eps)
     assert eps[2].headers == {"User-Agent": "TestUA/1.0"}
-    assert t.remarks == "自定义订阅 · 央视频道 · 央卫视 · 3条线路"
+    assert t.remarks == "自定义订阅 · 央卫视 · 3条线路"  # json 实际分组名与管理台/TV 同口径
     from store import make_guid
     assert make_guid(t) == hashlib.md5(b"on_zhibo_live_cctv1").hexdigest()
 
@@ -335,11 +356,11 @@ def test_parse_m3u_merge_group_logo():
     assert set(by_name) == {"CCTV-1", "体育台", "凤凰卫视"}
     cctv = by_name["CCTV-1"]          # 同名多条合并多线路
     assert len(cctv["lines"]) == 2
-    assert cctv["section"] == "央卫视"  # 分组「央视」映射分区
+    assert cctv["section"] == "央视"  # 分组原名，不映射分区
     assert cctv["logo"] == "https://logo.example/cctv1.png"
     assert cctv["lines"][1]["ua"] == "SubUA/2.0"
     assert by_name["体育台"]["section"] == "体育频道"  # 未映射保留分组名
-    assert by_name["凤凰卫视"]["section"] == "港澳台"
+    assert by_name["凤凰卫视"]["section"] == "香港"  # 原名保留
 
 
 def test_parse_txt_merge_group():
@@ -348,10 +369,10 @@ def test_parse_txt_merge_group():
     by_name = {r["name"]: r for r in rows}
     assert set(by_name) == {"CCTV-1", "湖南卫视", "地方新闻", "体育台"}
     assert len(by_name["CCTV-1"]["lines"]) == 2   # 同名多行合并
-    assert by_name["CCTV-1"]["section"] == "央卫视"
+    assert by_name["CCTV-1"]["section"] == "央视"
     assert by_name["CCTV-1"]["lines"][1]["url"] == \
         "https://txt2.example/cctv1.m3u8"          # $备注已剥
-    assert by_name["湖南卫视"]["section"] == "央卫视"
+    assert by_name["湖南卫视"]["section"] == "央视"
     assert by_name["地方新闻"]["section"] == "地方台"
     assert len(by_name["体育台"]["lines"]) == 2    # 一行多地址
     assert by_name["体育台"]["section"] == "体育"
@@ -383,7 +404,7 @@ def _sub_fetcher(mapping):
 def test_custom_subscription_merge_dedupe_sort():
     _seed()
     url = "https://sub.example/live.m3u"
-    st = zhibo.add_subscription(url, _sub_fetcher({url: M3U_TEXT}))
+    st = _add(url, _sub_fetcher({url: M3U_TEXT}))
     assert st["subscriptions"][1]["format"] == "m3u"
     assert st["subscriptions"][1]["channels"] == 3
     names = [c["name"] for c in zhibo.channels()]
@@ -409,8 +430,8 @@ def test_custom_txt_and_json_merge():
     txt_url = "https://sub.example/live.txt"
     json_url = "https://sub.example/channels.json"
     fetch = _sub_fetcher({txt_url: TXT_TEXT, json_url: CUSTOM_JSON})
-    zhibo.add_subscription(txt_url, fetch)
-    st = zhibo.add_subscription(json_url, fetch)
+    _add(txt_url, fetch)
+    st = _add(json_url, fetch)
     assert [s["format"] for s in st["subscriptions"]] == ["json", "txt", "json"]
     names = [c["name"] for c in zhibo.channels()]
     assert "湖南卫视" in names and "Json台" in names
@@ -427,7 +448,7 @@ def test_custom_txt_and_json_merge():
 def test_subscription_toggle_remove():
     _seed()
     url = "https://sub.example/live.txt"
-    st = zhibo.add_subscription(url, _sub_fetcher({url: TXT_TEXT}))
+    st = _add(url, _sub_fetcher({url: TXT_TEXT}))
     sid = st["subscriptions"][1]["id"]
     assert "湖南卫视" in [c["name"] for c in zhibo.channels()]
     st = zhibo.set_subscription_enabled(sid, False)
@@ -447,7 +468,7 @@ def test_subscription_toggle_remove():
 def test_subscription_failure_keeps_old_data():
     _seed()
     url = "https://sub.example/live.m3u"
-    zhibo.add_subscription(url, _sub_fetcher({url: M3U_TEXT}))
+    _add(url, _sub_fetcher({url: M3U_TEXT}))
     assert "体育台" in [c["name"] for c in zhibo.channels()]
     st_list = zhibo.refresh_subscriptions(
         _sub_fetcher({url: OSError("network down")}))
@@ -468,7 +489,7 @@ def test_subscription_failure_keeps_old_data():
 def test_subscription_data_persisted_and_reloaded(tmp_path):
     _seed()
     url = "https://sub.example/live.txt"
-    zhibo.add_subscription(url, _sub_fetcher({url: TXT_TEXT}))
+    _add(url, _sub_fetcher({url: TXT_TEXT}))
     assert (tmp_path / "zhibo_subscriptions.json").exists()
     # 配置里落了订阅（id/url/enabled），数据原子落盘 state/。
     saved = config.read("zhibo_subscriptions", [])
@@ -625,7 +646,7 @@ def test_play_link_proxy_vs_direct_modes():
 
 def test_subscription_url_masked_in_status():
     url = "https://sub.example/live.txt?token=secret123"
-    st = zhibo.add_subscription(url, _sub_fetcher({url: TXT_TEXT}))
+    st = _add(url, _sub_fetcher({url: TXT_TEXT}))
     assert st["subscriptions"][0]["url"] == \
         "https://sub.example/live.txt?***"
     assert zhibo.subscriptions_missing_data() is False
@@ -698,48 +719,55 @@ def _seed_categories():
         {"id": "c4", "name": "凤凰卫视", "section": "港澳台",
          "lines": [{"url": "https://a.example/4.m3u8", "alive": 1}]},
     ]}
-    return zhibo.add_subscription(SEED_URL, lambda url: payload)
+    return _add(SEED_URL, lambda url: payload)
 
 
 def test_category_filter_hide_and_status():
+    """实际分组勾选后显示：只列订阅分组，取消勾选整组隐藏。"""
     _seed_categories()
-    assert zhibo.total() == 4  # 默认全勾
-    config.save({"zhibo_categories": ["央视频道", "卫视频道"]})
+    assert zhibo.total() == 4  # helper 已勾选全部实际分组
+    config.save({"zhibo_selected_categories": ["央卫视"],
+                 "zhibo_groups_v3_migrated": True,
+                 "zhibo_hidden_categories": ["地方台", "港澳台"]})
     assert [r["name"] for r in zhibo.channels()] == ["CCTV-1", "湖南卫视"]
     assert zhibo.total() == 2
     st = zhibo.status()
     assert st["channels_visible"] == 2
     assert st["channels_hidden_category"] == 2
     cats = {c["name"]: c for c in st["categories"]}
-    assert cats["央视频道"] == {"name": "央视频道", "label": "央视频道",
-                                "enabled": True, "channels": 1}
-    assert cats["地方频道"]["enabled"] is False
-    assert cats["地方频道"]["channels"] == 1
+    # 只出实际分组（央卫视/地方台/港澳台），无固定类表面。
+    assert set(cats) == {"央卫视", "地方台", "港澳台"}, cats
+    assert cats["央卫视"]["enabled"] is True
+    assert cats["央卫视"]["channels"] == 2
+    assert cats["央卫视"]["visible"] == 2
+    assert cats["地方台"]["enabled"] is False
     assert cats["港澳台"]["channels"] == 1
-    # 收藏回放不受类别隐藏影响。
+    # 央视类分组排最上。
+    assert st["categories"][0]["name"] == "央卫视"
+    # 收藏回放不受未勾选影响。
     assert zhibo.channel("c3")["name"] == "广东新闻"
-    # 显式 include_category_hidden 不过滤。
     assert len(zhibo.channels(include_category_hidden=True)) == 4
     # 全部不勾：无可见频道，直播卡不显示（total=0）。
-    config.save({"zhibo_categories": []})
+    config.save({"zhibo_selected_categories": []})
     assert zhibo.channels() == []
     assert zhibo.total() == 0
     assert zhibo.channel("c1") is not None
 
 
 def test_category_config_endpoint_sanitizes():
+    """旧 categories 提交翻译为实际分组勾选集并双写回退字段。"""
     import asyncio
     from admin_api import ext_zhibo_config
 
     class _Req:
         async def json(self):
-            return {"categories": ["体育", "不存在的类", "央视频道"]}
+            return {"categories": ["体育", "央视", "体育", ""]}
 
     r = asyncio.run(ext_zhibo_config(_Req()))
     assert r["code"] == 0
-    # 只保留已知类别，按 CATEGORIES 顺序持久化。
-    assert config.read("zhibo_categories") == ["央视频道", "体育"]
-    assert zhibo.enabled_categories() == ["央视频道", "体育"]
+    assert config.read("zhibo_selected_categories") == ["体育", "央视", ""]
+    assert config.read("zhibo_groups_v3_migrated") is True
+    assert "18频道" not in config.read("zhibo_categories")
 
 
 def test_canonical_name_cctv_aliases():
@@ -896,44 +924,47 @@ def test_categories_migration_adds_4k_foreign_not_18():
 
 
 def test_18_hidden_by_default_manual_check_shows():
+    """成人默认隐藏：无成人分组的成人台勾空分组也不放行；
+    实际测试分组勾选后才显示，固定类不作分组表面。"""
     payload = {"channels": [
-        {"id": "c1", "name": "CCTV-1",
+        {"id": "c1", "name": "CCTV-1", "section": "央视",
          "lines": [{"url": "https://a.example/1.m3u8", "alive": 1}]},
         {"id": "x1", "name": "成人频道",
          "lines": [{"url": "https://a.example/x.m3u8", "alive": 1}]},
-        {"id": "k1", "name": "CCTV-4K",
+        {"id": "x2", "name": "深夜台", "section": "测试频道",
+         "lines": [{"url": "https://a.example/x2.m3u8", "alive": 1}]},
+        {"id": "k1", "name": "CCTV-4K", "section": "4K专区",
          "lines": [{"url": "https://a.example/k.m3u8", "alive": 1}]},
-        {"id": "f1", "name": "CNN",
+        {"id": "f1", "name": "CNN", "section": "国际",
          "lines": [{"url": "https://a.example/f.m3u8", "alive": 1}]},
     ]}
-    config.save({"zhibo_categories": list(zhibo.DEFAULT_CATEGORIES),
-                 "zhibo_categories_v2": True})
-    _seed(payload)
+    _seed(payload)  # helper 勾普通实际分组，不勾测试分组
     names = [r["name"] for r in zhibo.channels()]
-    assert "成人" not in names               # 18 默认隐藏
+    assert "成人" not in names and "深夜台" not in names
     assert "CCTV 4K" in names and "CNN" in names
-    # 收藏回放不受隐藏影响。
-    assert zhibo.channel("x1") is not None
+    assert zhibo.channel("x1") is not None  # 收藏回放不受影响
     st = zhibo.status()
     cats = {c["name"]: c for c in st["categories"]}
-    assert cats["18频道"]["enabled"] is False
-    assert cats["18频道"]["channels"] == 1
-    # 显示名改测试频道，内部键/老配置仍 18频道。
-    assert cats["18频道"]["label"] == "测试频道"
-    # 管理台勾选显示名不依赖后端 label：前端兜底映射，value 仍内部键。
+    # 只出实际分组：央视/空分组/测试频道/4K专区/国际，无 18频道/央视频道等固定类。
+    assert set(cats) == {"央视", "", "测试频道", "4K专区", "国际"}, cats
+    assert cats[""]["label"] == "订阅未分组"
+    assert cats["测试频道"]["enabled"] is False
+    assert cats["测试频道"]["channels"] == 1
+    assert st["categories"][0]["name"] == "央视"  # 央视排最上
+    assert zhibo.category_label("") == "订阅未分组"
+    assert zhibo.category_label("央视") == "央视"
+    # 管理台勾选集提交（selected_categories），不发旧 hidden。
     from pathlib import Path
     _html = (Path(__file__).resolve().parent.parent
              / "proxy" / "assets" / "admin.html").read_text(encoding="utf-8")
-    assert 'ZB_CAT_LABELS={"18频道":"测试频道"}' in _html
-    assert "ZB_CAT_LABELS[c.name]||c.label||c.name" in _html
-    assert 'value="${esc(c.name)}"' in _html
-    assert zhibo.category_label("18频道") == "测试频道"
-    assert zhibo.category_label("央视频道") == "央视频道"
-    assert cats["4K频道"]["channels"] == 1
-    assert cats["国外频道"]["channels"] == 1
-    # 手动勾选 18 后显示。
-    config.save({"zhibo_categories": list(zhibo.CATEGORIES)})
-    assert "成人" in [r["name"] for r in zhibo.channels()]
+    assert "body.selected_categories=" in _html
+    assert "ZB_CAT_LABELS" not in _html
+    # 勾选测试分组后深夜台显示；无成人分组的成人台仍隐藏。
+    config.save({"zhibo_selected_categories":
+                 list(config.read("zhibo_selected_categories"))
+                 + ["测试频道"]})
+    names = [r["name"] for r in zhibo.channels()]
+    assert "深夜台" in names and "成人" not in names
 
 
 # ---------------- 全局 UA / 自动代理 / Referer ----------------
@@ -1114,6 +1145,9 @@ def test_managed_subscription_channels_and_epg():
     assert _upsert_managed() is False  # 无变化不反复落盘
     zhibo.refresh_subscriptions(_managed_fetcher(),
                                 only_id="guoapp_zhibo")
+    # 新分组默认未勾选：勾选实际分组后才进直播库。
+    assert zhibo.channels() == []
+    _tick_all_groups()
     names = [c["name"] for c in zhibo.channels()]
     assert "CCTV-1" in names
     cur, nxt = zhibo.epg_now_next("live_cctv1", NOW_MS)
@@ -1207,7 +1241,7 @@ def _p0_payload(epg_title="节目一", extra=False):
         {"id": "live_hunan", "name": "湖南卫视", "section": "央卫视",
          "logo": "", "lines": [{"url": "https://a.example/hunan.m3u8",
                                 "alive": 0, "kbs": 100}]},
-        {"id": "live_adult", "name": "成人台", "section": "自定义",
+        {"id": "live_adult", "name": "成人台", "section": "测试频道",
          "logo": "", "lines": [{"url": "https://a.example/adult.m3u8",
                                 "alive": 1, "kbs": 100}]},
     ]
@@ -1253,7 +1287,9 @@ def test_pool_channels_total_status_share_version_cache(monkeypatch):
     # 配置失效面：hide_dead/categories/enabled 只重过滤，池不重 merge。
     config.save({"zhibo_hide_dead": False})
     assert zhibo.total() == 2
-    config.save({"zhibo_categories": list(zhibo.CATEGORIES)})
+    config.save({"zhibo_selected_categories":
+                 list(config.read("zhibo_selected_categories"))
+                 + ["测试频道"]})
     assert zhibo.total() == 3
     config.save({"zhibo_enabled": False})
     assert zhibo.channels() == [] and zhibo.total() == 0
@@ -1362,8 +1398,10 @@ def test_titles_briefs_cache_no_rebuild_and_config_invalidation(monkeypatch):
     config.save({"zhibo_ua_auto_proxy": False})
     appmod._zhibo_briefs()
     assert len(remember_calls) == 4  # ua_auto_proxy 变化失效
-    config.save({"zhibo_categories": list(zhibo.CATEGORIES)})
-    assert len(appmod._zhibo_briefs()) == 2   # 成人台放出，死台仍隐藏
+    config.save({"zhibo_selected_categories":
+                 list(config.read("zhibo_selected_categories"))
+                 + ["测试频道"]})
+    assert len(appmod._zhibo_briefs()) == 2   # 勾测试分组放出成人台
     assert len(remember_calls) == 5
     config.save({"zhibo_hide_dead": False})
     assert len(appmod._zhibo_briefs()) == 3   # 死台放出

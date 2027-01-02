@@ -703,3 +703,5 @@ async def _test_mediadb_upstream_budget_stale_impl(env, monkeypatch):
 
 def test_mediadb_upstream_budget_stale(env, monkeypatch):
     asyncio.run(_test_mediadb_upstream_budget_stale_impl(env, monkeypatch))
+
+
