@@ -12,6 +12,7 @@ fpk 布局（对照官方 fpk 实测确认）：
         app.tgz           内层 tar.gz：repo/ + ui/ + config/
         ICON.PNG          应用图标
         ICON_256.PNG
+        ICON_128.PNG
         cmd/               生命周期脚本（main / *_init / *_callback / _common）
         config/privilege   {"defaults": {"run-as": "root"}}
         config/resource    {"api-scope": []}
@@ -245,7 +246,7 @@ def build_fpk(stage: Path, manifest_text: str, out_path: Path) -> Path:
 
         add_bytes("manifest", final_manifest.encode("utf-8"))
         add_bytes("app.tgz", app_blob)
-        for icon in ("ICON.PNG", "ICON_256.PNG"):
+        for icon in ("ICON.PNG", "ICON_256.PNG", "ICON_128.PNG"):
             src = stage / icon
             if src.is_file():
                 add_bytes(icon, src.read_bytes())

@@ -150,7 +150,7 @@ echo "[fpk] 构建戳: ${VERSION} ${BUILD_TIME} ${BUILD_SHA} dirty=${BUILD_DIRTY
 
 MANIFEST_VER="$(echo "${VERSION}" | sed -E 's/([0-9]+\.[0-9]+\.[0-9]+).*/\1/')"
 sed "s/@VERSION@/${MANIFEST_VER}/" "${FPK_DIR}/manifest.in" > "${STAGE}/manifest"
-cp "${FPK_DIR}/ICON.PNG" "${FPK_DIR}/ICON_256.PNG" "${STAGE}/" 2>/dev/null || true
+cp "${FPK_DIR}/ICON.PNG" "${FPK_DIR}/ICON_256.PNG" "${FPK_DIR}/ICON_128.PNG" "${STAGE}/" 2>/dev/null || true
 cp -a --no-preserve=ownership "${FPK_DIR}/app/ui/." "${STAGE}/app/ui/"
 cp -a --no-preserve=ownership "${FPK_DIR}/cmd" "${STAGE}/cmd"
 cp -a --no-preserve=ownership "${FPK_DIR}/config" "${STAGE}/config"
