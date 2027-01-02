@@ -18,11 +18,11 @@ R8="$TOOL_DIR/r8.jar"
 KS="${BRIDGE_KEYSTORE:-$TOOL_DIR/bridge.keystore}"
 
 # 经 Clash 代理下载（github/google 直连受限）
-PROXY="${HTTPS_PROXY:-${https_proxy:-http://Clash:zE3UQEDI@192.168.31.198:7893}}"
+PROXY="${BUILD_PROXY:-${HTTPS_PROXY:-${https_proxy:-}}}"  # 代理地址含凭证时经环境变量传入，勿写进脚本
 
 fetch() { # url out
   echo "下载 $2"
-  curl -fSL -m300 -x "$PROXY" -o "$2" "$1"
+  if [ -n "$PROXY" ]; then curl -fSL -m300 -x "$PROXY" -o "$2" "$1"; else curl -fSL -m300 -o "$2" "$1"; fi
 }
 
 mkdir -p "$TOOL_DIR" "$HERE/build"
