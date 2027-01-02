@@ -2,8 +2,9 @@
 """直播线路测活（NAS 本地一轮探活，只显示活线路）。
 
 口径（管理台/清单明示）：
-- 触发：订阅添加/刷新/启用成功后自动一轮；手动「立即测活」；
-  定时复测默认每 6 小时（zhibo_probe_interval_hours，可配 1-72）。
+- 触发：只有勾「订阅后测活」时订阅添加/刷新/启用成功后自动
+  一轮并定时复测（默认每 6 小时）；未勾订阅后不测活。
+  「立即测活」为手动测活，不受该开关限制。
 - 判定：http(s) 线路 GET（带线路 UA/Referer，Range 首段）跟随
   重定向逐跳 SSRF 校验（私网遵循 allow_private_sources /
   private_source_hosts 既有口径，局域网线路需开私网源开关）；
@@ -148,11 +149,15 @@ async def run_round(lines: list[dict] | None = None) -> dict:
         _state["running"] = False
 
 
-def schedule(reason: str = "") -> bool:
-    """订阅成功后调度一轮（事件循环内调用；已在跑则跳过）。"""
+def schedule(reason: str = "", *, manual: bool = False) -> bool:
+    """调度一轮测活（事件循环内调用；已在跑则跳过）。
+
+    自动触发（订阅后/定时）只有勾「订阅后测活」才跑；
+    manual=True 为「立即测活」手动测活，不受开关限制。
+    """
     global _task
     import zhibo as zb
-    if not zb.probe_enabled() or _state["running"]:
+    if _state["running"] or (not manual and not zb.probe_enabled()):
         return False
     try:
         loop = asyncio.get_running_loop()

@@ -616,9 +616,12 @@ DEFAULTS = {
     # 旧键 zhibo_sections / zhibo_refresh_hours 已删（见 _DEPRECATED）。
     "zhibo_enabled": True,
     "zhibo_auto_refresh": True,
-    # 订阅成功后 NAS 本地测活一轮、只显示活线路（默认开）；
-    # 复测间隔小时（1-72，默认 6）。关掉则恢复旧口径（未测线也显示）。
-    "zhibo_probe_enabled": True,
+    # 订阅后测活（默认不勾）：只有勾选后订阅添加/刷新/启用才
+    # 自动测活并只显示活线路；不勾订阅后不测活、未测线照常显示，
+    # 「立即测活」手动测不受此开关限制。optin 标记区分存量默认开
+    # 与用户亲手勾选：无标记时一律按未勾（升级后不自动测活）。
+    "zhibo_probe_enabled": False,
+    "zhibo_probe_optin": False,
     "zhibo_probe_interval_hours": 6,
     # 隐藏全失效频道（无 alive=1 线路）：默认开，管理台可关。
     "zhibo_hide_dead": True,

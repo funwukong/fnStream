@@ -2768,7 +2768,9 @@ _PROBE_CACHE: dict = {"loaded": False, "data": {}}
 
 
 def probe_enabled() -> bool:
-    return bool(_cfg_read("zhibo_probe_enabled", True))
+    """勾「订阅后测活」才为真；存量默认开（无 optin 标记）按未勾。"""
+    return bool(_cfg_read("zhibo_probe_optin", False)) and bool(
+        _cfg_read("zhibo_probe_enabled", False))
 
 
 def probe_interval_s() -> int:
@@ -2853,15 +2855,17 @@ def probe_status() -> dict:
 def _apply_probe_overlay(pool: list[dict]) -> None:
     """建池时套测活结果：完成过一轮后只保留活线。
 
-    未完成首轮（无落盘结果）不滤线；关测活不滤线（旧口径）。
-    每台记 _lines_total/_lines_alive，_visible 按活线重算。
+    未完成首轮（无落盘结果）不滤线。每台记
+    _lines_total/_lines_alive，_visible 按保留线重算。
+    勾「订阅后测活」：只显示活线路（未测线也隐藏，订阅后会
+    自动测一轮补上）。未勾（手动测活后）：隐藏已知死线，
+    未测新线照常显示，订阅后不测活也能立即看到。
     """
-    if not probe_enabled():
-        return
     data = _probe_data()
     results = data.get("results") or {}
     if not data.get("completed_at") or not results:
         return
+    strict = probe_enabled()
     for row in pool:
         lines = row.get("lines") or []
         kept = []
@@ -2869,6 +2873,8 @@ def _apply_probe_overlay(pool: list[dict]) -> None:
             r = results.get(_url_key(str(ln.get("url") or "")))
             if isinstance(r, dict) and r.get("alive") == 1:
                 ln = dict(ln, alive=1, lat_ms=r.get("lat_ms"))
+                kept.append(ln)
+            elif not strict and not isinstance(r, dict):
                 kept.append(ln)
         row["_lines_total"] = len(lines)
         row["_lines_alive"] = len(kept)

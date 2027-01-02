@@ -1070,7 +1070,7 @@ body.has-savebar .main{padding-bottom:128px}
         <label class="switch-row">
           <input type="checkbox" id="zhiboProbe" onchange="saveZhiboCfg()"/>
           <span>订阅后测活，只显示活线路
-            <span class="sub" id="zhiboProbeStatus">订阅添加/刷新成功后在本机测一轮，之后每 6 小时复测；测活期间显示上一轮活线</span></span>
+            <span class="sub" id="zhiboProbeStatus">默认不勾：订阅后不测活，未测线照常显示；勾选后订阅添加/刷新才测活、只显示活线路。「立即测活」为手动测活，不受此开关限制</span></span>
         </label>
         <label class="switch-row">
           <input type="checkbox" id="zhiboAutoRefresh" onchange="saveZhiboCfg()"/>
@@ -1082,7 +1082,7 @@ body.has-savebar .main{padding-bottom:128px}
           <div id="zhiboCategories" style="display:flex;gap:6px 14px;flex-wrap:wrap;margin-top:4px"></div>
         </div>
         <div class="btn-row">
-          <button class="small" onclick="refreshZhibo()">立即刷新订阅</button>
+          <button class="small" onclick="refreshZhiboGroups()">分组频道刷新</button>
           <button class="small" onclick="probeZhibo()">立即测活</button>
         </div>
         <div class="hint" id="zhiboStatus"></div>
@@ -3355,11 +3355,11 @@ async function loadZhibo(){
     if($("zhiboUaAutoProxy"))$("zhiboUaAutoProxy").checked=d.ua_auto_proxy!==false;
     if($("zhiboAutoRefresh"))$("zhiboAutoRefresh").checked=d.auto_refresh!==false;
     const pr=d.probe||{};
-    if($("zhiboProbe"))$("zhiboProbe").checked=pr.enabled!==false;
+    if($("zhiboProbe"))$("zhiboProbe").checked=pr.enabled===true;
     const ps=$("zhiboProbeStatus");
     if(ps)ps.textContent=pr.running?("测活中 "+(pr.done||0)+"/"+(pr.running_total||0)+"…"):
-      (pr.last_at?("上次测活 "+new Date(pr.last_at*1000).toLocaleString()+"，活线 "+(pr.alive||0)+"/"+(pr.total||0)+(pr.circuit_breaker?"，⚠️大面积失败已熔断保留上一轮":"")+"，每 "+(pr.interval_hours||6)+" 小时复测"):
-      "订阅添加/刷新成功后在本机测一轮，之后每 6 小时复测；首轮完成前显示未测线");
+      (pr.last_at?("上次测活 "+new Date(pr.last_at*1000).toLocaleString()+"，活线 "+(pr.alive||0)+"/"+(pr.total||0)+(pr.circuit_breaker?"，⚠️大面积失败已熔断保留上一轮":"")+(pr.enabled?"，每 "+(pr.interval_hours||6)+" 小时复测，只显示活线路":"，已知死线隐藏、未测线照常显示")):
+      (pr.enabled?"已勾订阅后测活：订阅添加/刷新后测一轮，只显示活线路":"未勾订阅后测活：订阅后不测活；点「立即测活」手动测一轮"));
     const uaInput=$("zhiboUa"),uaPreset=$("zhiboUaPreset");
     if(uaPreset&&!uaPreset.dataset.loaded){
       (d.ua_presets||[]).forEach(p=>{const o=document.createElement("option");o.value=p.value;o.textContent=p.name;uaPreset.appendChild(o);});
@@ -3383,7 +3383,7 @@ async function loadZhibo(){
 }
 function renderZhiboCategories(cats){
   const box=$("zhiboCategories");if(!box)return;
-  box.innerHTML=cats.length?cats.map(c=>`<label><input type="checkbox" class="zhibo-cat" value="${esc(c.name)}" ${c.enabled?"checked":""} onchange="saveZhiboCfg()"/> ${esc(c.label||c.name||"订阅未分组")}<span class="sub">（${c.stale?"暂无活台":((c.visible!=null&&c.visible<(c.channels||0))?("显示 "+c.visible+"/共 "+(c.channels||0)):(c.channels||0))}）</span></label>`).join(""):'<span class="sub">暂无活台分组，订阅测活后按实际分组出现，勾选后显示</span>';
+  box.innerHTML=cats.length?cats.map(c=>`<label><input type="checkbox" class="zhibo-cat" value="${esc(c.name)}" ${c.enabled?"checked":""} onchange="saveZhiboCfg()"/> ${esc(c.label||c.name||"订阅未分组")}<span class="sub">（${c.stale?"暂无活台":((c.visible!=null&&c.visible<(c.channels||0))?("显示 "+c.visible+"/共 "+(c.channels||0)):(c.channels||0))}）</span></label>`).join(""):'<span class="sub">暂无分组，添加订阅后点「分组频道刷新」按实际分组出现，勾选后显示</span>';
 }
 function renderZhiboSubs(subs){
   const box=$("zhiboSubs");if(!box)return;
@@ -3414,7 +3414,7 @@ async function addZhiboSub(){
   const url=($("zhiboSubUrl").value||"").trim();
   if(!url){toast("请填写订阅地址","fail");return;}
   const r=await jpost("/v/api/ext/zhibo/subscription/add",{url});
-  if(r.code===0){toast("订阅已添加，测活已开始");$("zhiboSubUrl").value="";loadZhibo();}
+  if(r.code===0){toast($("zhiboProbe")&&$("zhiboProbe").checked?"订阅已添加，测活已开始":"订阅已添加，不自动测活；点「分组频道刷新」看分组");$("zhiboSubUrl").value="";loadZhibo();}
   else toast(r.msg||"添加失败","fail");
 }
 async function toggleZhiboSub(id,enabled){
@@ -3453,14 +3453,15 @@ async function saveZhiboCfg(){
 }
 async function probeZhibo(){
   const r=await jpost("/v/api/ext/zhibo/probe",{});
-  if(r.code===0){toast(r.data&&r.data.started?"测活已开始":"测活已在跑或未开启");loadZhibo();}
+  if(r.code===0){toast(r.data&&r.data.started?"手动测活已开始":"测活已在跑");loadZhibo();}
   else toast(r.msg||"测活启动失败","fail");
 }
-async function refreshZhibo(){
-  const el=$("zhiboStatus");if(el)el.textContent="刷新中…";
-  const r=await jpost("/v/api/ext/zhibo/refresh",{});
-  if(r.code===0){toast("直播订阅已刷新");loadZhibo();}
-  else toast(r.msg||"刷新失败","fail");
+async function refreshZhiboGroups(){
+  // 分组频道刷新：只重读分组/频道状态，不拉订阅、不测活
+  // （每条订阅下方已有「刷新」拉订阅）。
+  const el=$("zhiboStatus");if(el)el.textContent="分组频道刷新中…";
+  await loadZhibo();
+  toast("分组频道已刷新");
 }
 function renderAdvanced(){
   if(!CFG)return;

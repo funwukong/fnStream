@@ -304,6 +304,8 @@ async def ext_zhibo_config(request: Request):
         patch["zhibo_auto_refresh"] = bool(body["auto_refresh"])
     if isinstance(body, dict) and "probe_enabled" in body:
         patch["zhibo_probe_enabled"] = bool(body["probe_enabled"])
+        # 亲手勾/取消即记 optin，存量默认开不再冒充已勾选。
+        patch["zhibo_probe_optin"] = True
     if isinstance(body, dict) and "probe_interval_hours" in body:
         try:
             patch["zhibo_probe_interval_hours"] = max(
@@ -435,7 +437,7 @@ async def ext_zhibo_probe(request: Request):
     """手动立即测活一轮（异步跑，状态看 zhibo/status.probe）。"""
     import zhibo as _zb
     import zhibo_probe as _zp
-    started = _zp.schedule("manual")
+    started = _zp.schedule("manual", manual=True)
     return {"code": 0, "msg": "", "data": {
         "started": started, "probe": _zb.probe_status()}}
 
