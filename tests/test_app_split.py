@@ -286,7 +286,6 @@ BASELINE_ROUTES = [
     (('GET',), '/v/api/ext/fongmi/epg.xml'),
     (('GET',), '/v/api/ext/fongmi/spider.jar'),
     (('POST',), '/v/api/ext/fongmi/merge'),
-    (('POST',), '/v/api/ext/fongmi/config-url'),
     # v1.2.28：Web 版虚拟库 user/getData 本地拦截（必须在 catch_all 之前）
     (('POST',), '/v/api/v1/user/getData'),
     (('DELETE', 'GET', 'HEAD', 'OPTIONS', 'PATCH', 'POST', 'PUT'), '/{full_path:path}'),

@@ -18,6 +18,13 @@
 | 安装包 | 完整版 + public 版，见 Releases |
 | 许可证 | MIT |
 
+## 配合 FnKoreplay 手机实测
+
+fnStream 1.7.8 已配合 **FnKoreplay** 手机 app 实测：手机端导入 fnStream 配置后，点播、直播均可正常播放。
+
+- FnKoreplay 项目地址：https://github.com/funwukong/FnKoreplay
+- 用法：在 FnKoreplay 设置的接口配置中填入 fnStream 配置地址，站源选「飞牛 fnStream」、直播选「飞牛直播」即可。配置地址含设备令牌，请勿外发。
+
 ## Star History
 
 [![Star History Chart](https://api.star-history.com/svg?repos=funwukong/fnStream&type=Date)](https://star-history.com/#funwukong/fnStream&Date)
